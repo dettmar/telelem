@@ -1,0 +1,128 @@
+#!/bin/bash
+# Offline build of the listener-free compiled runtime artifact (M2a staged runtime,
+# first slice). See scripts/runtime/README.md.
+#
+#   scripts/runtime/build --image-id sha256:HEX64 --commit HEX40 --out DIR \
+#       [--hex-cache DIR]
+#
+#   --image-id   full local ID of the approved runner image; used by ID with
+#                --pull never. Refused if absent locally under exactly that ID.
+#   --commit     full 40-hex commit of this checkout; the app source is exported from
+#                it with `git archive` (mix.exs, mix.lock, lib/ only). The working
+#                tree's copies of those paths are never used; the only working-tree
+#                source is the new files listed, by digest, in source-overlay.
+#   --out        new directory (must not exist; its parent must). Receives
+#                rt/ (the artifact), PROVENANCE (scripts/runtime/provenance output),
+#                MANIFEST.sha256 (PROVENANCE + rt/), work/ (build tree).
+#   --hex-cache  directory with the Hex tarballs (default: .cache/hex/packages/hexpm of
+#                this checkout). Only the packages in scripts/runtime/hex-closure are
+#                staged, each after its SHA-256 matched both that file and the pinned
+#                commit's mix.lock outer checksum (checked by scripts/runtime/provenance).
+#
+# Everything after argument checks runs without network: one `docker run` with
+# --network none, a read-only rootfs, no capabilities, no-new-privileges, the
+# caller's uid/gid and `env -i` with a fixed environment. Mix and the Elixir compiler
+# run only in that build container; the artifact is booted later by plain `erl -boot`.
+#
+# This builds and checks an artifact. It does not start the gateway, open a
+# listener, touch a route store, take the store lock or authorize startup.
+#
+# Exit: 0 built and statically checked; 2 usage or host precondition (stderr
+# "rt-build:"); 3 a build or check refusal (stdout/stderr "rt-build: REFUSED ...");
+# docker's own codes otherwise.
+set -euo pipefail
+
+ME=rt-build
+die() { printf '%s: %s\n' "$ME" "$*" >&2; exit 2; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+
+image_id= commit= out= hex_cache=
+while (($#)); do
+  case $1 in
+    --image-id | --commit | --out | --hex-cache)
+      (($# >= 2)) || die "$1 needs a value"
+      v=${1#--}; v=${v//-/_}
+      [[ -z ${!v} ]] || die "$1 given twice"
+      printf -v "$v" '%s' "$2"
+      shift 2 ;;
+    *) die "usage: build --image-id sha256:HEX64 --commit HEX40 --out DIR [--hex-cache DIR]" ;;
+  esac
+done
+[[ -n $image_id && -n $commit && -n $out ]] || die "--image-id, --commit and --out are required"
+[[ ! -v TELELEM_IMAGE ]] || die "TELELEM_IMAGE is not used; pass --image-id"
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "--image-id must be a full local image ID (sha256:<64 hex>)"
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit must be a full 40-hex commit"
+hex_cache=${hex_cache:-$ROOT/.cache/hex/packages/hexpm}
+
+[[ $out == /* && $out != / ]] || die "--out must be an absolute path other than /"
+[[ ! -e $out && ! -L $out ]] || die "--out already exists: $out"
+parent=$(dirname -- "$out")
+[[ -d $parent && ! -L $parent ]] || die "parent of --out is not an existing directory: $parent"
+[[ $(realpath -e -- "$parent") == "$parent" ]] || die "parent of --out is not canonical: $parent"
+[[ $out != "$ROOT" && $out != "$ROOT"/* ]] || die "--out must be outside the checkout"
+[[ $out != *[,\"]* && $out != *[[:cntrl:]]* && $HERE != *[,\"]* && $HERE != *[[:cntrl:]]* ]] ||
+  die "paths must not contain a comma, a double quote or a control character"
+
+# --- pinned source and expected provenance (before anything is created) --------------
+got=$(git -C "$ROOT" rev-parse --verify --quiet "$commit^{commit}") || die "commit $commit not found"
+[[ $got == "$commit" ]] || die "commit does not resolve to itself: $commit"
+prov_text=$("$HERE/provenance" "$commit" "$image_id") || die "provenance refused (see above)"
+
+# --- approved image, by ID, never pulled ----------------------------------------------
+command -v docker >/dev/null 2>&1 || die "docker CLI not found"
+got=$(docker image inspect --format '{{.Id}}' "$image_id" 2>/dev/null) || got=
+[[ $got == "$image_id" ]] || die "approved image $image_id is not present locally under that exact ID"
+vols=$(docker image inspect --format '{{json (index .Config "Volumes")}}' "$image_id" 2>/dev/null) ||
+  die "cannot read the VOLUME configuration of $image_id"
+[[ $vols == null || $vols == '{}' ]] || die "approved image $image_id declares VOLUME paths"
+
+# --- stage: fresh dirs, archived source + overlay, digest-checked tarballs ------------
+umask 077
+mkdir -- "$out"
+work=$out/work
+mkdir -p "$work/src" "$work/tarballs" "$work/home/hex"
+printf '%s\n' "$prov_text" >"$out/PROVENANCE"
+git -C "$ROOT" archive --format=tar "$commit" mix.exs mix.lock lib | tar -x -C "$work/src" --no-same-owner
+
+# Overlay: new files only, copied and then re-hashed (provenance checked the source).
+while read -r _ sha path; do
+  [[ ! -e $work/src/$path ]] || die "overlay $path already exists in the archive"
+  mkdir -p -- "$(dirname -- "$work/src/$path")"
+  cp -- "$ROOT/$path" "$work/src/$path"
+  [[ $(sha256sum -- "$work/src/$path" | cut -d' ' -f1) == "$sha" ]] || die "overlay $path changed while copying"
+done < <(grep '^overlay ' "$out/PROVENANCE")
+
+# Tarballs: exactly the hex lines of PROVENANCE (provenance checked them against the
+# pinned mix.lock); each cached file must have the outer digest.
+while read -r _ outer file; do
+  tar_=$hex_cache/$file
+  [[ -f $tar_ && ! -L $tar_ ]] || die "missing Hex tarball $tar_"
+  cp -- "$tar_" "$work/tarballs/$file"
+  [[ $(sha256sum -- "$work/tarballs/$file" | cut -d' ' -f1) == "$outer" ]] || die "Hex tarball digest mismatch: $tar_"
+done < <(grep '^hex ' "$out/PROVENANCE")
+
+# --- offline build ---------------------------------------------------------------------
+docker run --rm --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user "$(id -u):$(id -g)" --workdir / --no-healthcheck \
+  --label telelem.runtime=build \
+  --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 \
+  --mount "type=bind,source=$HERE,target=/tools,readonly,bind-recursive=disabled,bind-propagation=private" \
+  --mount "type=bind,source=$work,target=/build,bind-recursive=disabled,bind-propagation=private" \
+  --entrypoint /usr/bin/env "$image_id" -i \
+  PATH=/usr/local/bin:/usr/bin:/bin HOME=/build/home LANG=C.UTF-8 \
+  MIX_HOME=/opt/mix MIX_REBAR3=/usr/local/bin/rebar3 HEX_HOME=/build/home/hex HEX_OFFLINE=1 \
+  MIX_ENV=prod ERL_CRASH_DUMP_SECONDS=0 \
+  /bin/sh /tools/build.sh
+
+# --- publish: artifact beside (not inside) the build tree, read-only, manifested ------
+# MANIFEST.sha256 covers PROVENANCE and every file of rt/ (paths relative to OUT). Its
+# own SHA-256 is the artifact identity that verify requires to be supplied separately.
+mv -- "$work/rt" "$out/rt"
+chmod -R a-w "$out/rt"
+(cd "$out" && { sha256sum PROVENANCE; find rt -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }) \
+  >"$out/MANIFEST.sha256"
+chmod a-w "$out/PROVENANCE" "$out/MANIFEST.sha256"
+echo "$ME: built $out/rt"
+echo "$ME: artifact identity (sha256 of MANIFEST.sha256) $(sha256sum -- "$out/MANIFEST.sha256" | cut -d' ' -f1)"

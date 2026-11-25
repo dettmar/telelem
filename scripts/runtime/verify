@@ -1,0 +1,237 @@
+#!/bin/bash
+# Offline verification of a compiled runtime artifact made by scripts/runtime/build.
+# See scripts/runtime/README.md.
+#
+#   scripts/runtime/verify --image-id sha256:HEX64 --commit HEX40 \
+#       --manifest-sha256 HEX64 --out DIR
+#
+#   --image-id         the approved runner image ID (must be present locally under it).
+#   --commit           the reviewed source commit the artifact must have been built from.
+#   --manifest-sha256  the artifact identity, supplied independently of DIR (e.g. noted
+#                      by whoever built or approved it): the SHA-256 of
+#                      DIR/MANIFEST.sha256, which covers DIR/PROVENANCE and every file
+#                      of DIR/rt.
+#   --out              the build's --out directory. Only a new DIR/verify.XXXXXX
+#                      scratch directory is written; rt/ is mounted read-only.
+#
+# Identity, before any container runs:
+#   1. sha256(MANIFEST.sha256) equals --manifest-sha256; the manifest, recomputed
+#      from DIR, equals MANIFEST.sha256 byte for byte; DIR has nothing else of
+#      kind other than files and directories under rt/.
+#   2. PROVENANCE equals, byte for byte, what scripts/runtime/provenance prints now
+#      for --commit and --image-id: the reviewed source (commit objects + the new
+#      overlay files by digest), this directory's tool files by digest, and the Hex
+#      tarball digests. So the artifact was built from exactly the reviewed snapshot
+#      that this verifier is.
+#   3. The image is present locally under exactly --image-id.
+#   This establishes identity (this is the artifact whose digest was supplied, built
+#   from these inputs). It does not establish reproducibility: an independent rebuild
+#   gives a different manifest digest (README "Identity and reproducibility").
+#
+# Then, each container with --pull never, --network none, read-only rootfs, no
+# capabilities, no-new-privileges, caller's uid/gid, env -i with a fixed set:
+#   4. static: telelem_rt_build:check/1 re-derives the closure, .app/.rel/script/boot
+#      and sys.config claims from rt/ alone; probe_boot/1 writes the two
+#      verification boots.
+#   5. treated boot (artifact + probe), the ONLY qualifying run: stdout exactly
+#      TREATED. Every qualifying fact comes from that one VM: all .rel applications
+#      started with the hook running, the hook/containment/Diagnostics code equal to
+#      the artifact beams, primary none, no handler, no module level, and a fresh call
+#      of the unchanged Diagnostics.check/0 returning ok.
+#   6. untreated refusal control (hook loaded, not started; no containment): stdout
+#      exactly UNTREATED, i.e. the ssl logger state and Diagnostics refusing.
+#   7. config refusal control: the unmodified artifact boot with the Sol kernel-only
+#      control config instead of sys.config. The containment step sees a state that
+#      is not the pinned one and the hook halts the boot: exit exactly 5, empty stdout
+#      and stderr (the hook writes nothing).
+#   8. non-qualifying observation: the unmodified artifact boot with sys.config and
+#      `-s init stop`. Its exit status and output are printed only. They are not part
+#      of the verdict: exit 0 with no output would also be seen if the hook had not
+#      started at all (init ignores application start failures), so it shows nothing
+#      about containment.
+#   All runs are made before the verdict.
+#
+# The probe's lines are post-start observations in one VM each. They are not a claim
+# that nothing is printed or logged during boot, and not a startup authorization: a
+# future listener must be bound in the same VM, after it has itself required the hook
+# running and a fresh Diagnostics.check/0 == ok (README). They show behaviour of this
+# image on this host's docker and kernel; they attest neither the host nor the image.
+#
+# Exit: 0 VERIFY_PASS; 1 a verification mismatch ("rt-verify: FAIL ..."); 2 usage or
+# host precondition; docker's own codes otherwise.
+set -euo pipefail
+
+ME=rt-verify
+die() { printf '%s: %s\n' "$ME" "$*" >&2; exit 2; }
+fail() { printf '%s: FAIL %s\n' "$ME" "$*"; exit 1; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+image_id= commit= manifest_sha256= out=
+while (($#)); do
+  case $1 in
+    --image-id | --commit | --manifest-sha256 | --out)
+      (($# >= 2)) || die "$1 needs a value"
+      v=${1#--}; v=${v//-/_}
+      [[ -z ${!v} ]] || die "$1 given twice"
+      printf -v "$v" '%s' "$2"
+      shift 2 ;;
+    *) die "usage: verify --image-id sha256:HEX64 --commit HEX40 --manifest-sha256 HEX64 --out DIR" ;;
+  esac
+done
+[[ -n $image_id && -n $commit && -n $manifest_sha256 && -n $out ]] ||
+  die "--image-id, --commit, --manifest-sha256 and --out are required"
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "--image-id must be a full local image ID"
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit must be 40 hex"
+[[ $manifest_sha256 =~ ^[0-9a-f]{64}$ ]] || die "--manifest-sha256 must be 64 lowercase hex"
+[[ $out == /* && -d $out && ! -L $out && $(realpath -e -- "$out") == "$out" ]] ||
+  die "--out must be an existing canonical directory"
+[[ $out != *[,\"]* && $out != *[[:cntrl:]]* && $HERE != *[,\"]* && $HERE != *[[:cntrl:]]* ]] ||
+  die "paths must not contain a comma, a double quote or a control character"
+rt=$out/rt
+[[ -d $rt && ! -L $rt && -f $out/MANIFEST.sha256 && ! -L $out/MANIFEST.sha256 &&
+   -f $out/PROVENANCE && ! -L $out/PROVENANCE ]] || die "$out is not a build output"
+
+manifest() { (cd "$out" && { sha256sum PROVENANCE; find rt -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }); }
+
+# --- 1.-3. identity -------------------------------------------------------------------
+[[ $(sha256sum -- "$out/MANIFEST.sha256" | cut -d' ' -f1) == "$manifest_sha256" ]] ||
+  fail "identity: sha256(MANIFEST.sha256) is not the supplied --manifest-sha256"
+[[ $(manifest) == "$(cat "$out/MANIFEST.sha256")" ]] || fail "identity: rt/ or PROVENANCE differ from MANIFEST.sha256"
+[[ -z $(find "$rt" ! -type f ! -type d) ]] || fail "identity: rt/ has entries that are not files or directories"
+want_prov=$("$HERE/provenance" "$commit" "$image_id") || fail "identity: provenance refused for this checkout"
+[[ $(cat "$out/PROVENANCE") == "$want_prov" ]] ||
+  fail "identity: PROVENANCE is not the reviewed snapshot (commit, overlay, tools, Hex) for --commit/--image-id"
+command -v docker >/dev/null 2>&1 || die "docker CLI not found"
+got=$(docker image inspect --format '{{.Id}}' "$image_id" 2>/dev/null) || got=
+[[ $got == "$image_id" ]] || fail "identity: approved image $image_id is not present locally under that exact ID"
+echo "$ME: ok identity: manifest $manifest_sha256 (supplied) matches rt/ + PROVENANCE;" \
+  "PROVENANCE = reviewed snapshot of $commit; image $image_id present"
+
+umask 077
+v=$(mktemp -d "$out/verify.XXXXXX")
+mkdir "$v/probe" "$v/ctl"
+# Sol two-VM control file (kernel-only), byte for byte.
+printf '[{kernel, [{logger_level, none}, {error_logger, silent}]}].\n' >"$v/ctl/control.config"
+[[ $(sha256sum <"$v/ctl/control.config" | cut -d' ' -f1) == \
+   2444a6b5855dc58817e639676303b1521f75c70d54b79a8402e1cfd9ea11642c ]] || fail control_config_bytes
+chmod -R a+rX "$v"
+
+base=(docker run --rm --pull never --network none --read-only --cap-drop ALL
+      --security-opt no-new-privileges --user "$(id -u):$(id -g)" --workdir / --no-healthcheck
+      --label telelem.runtime=verify --entrypoint /usr/bin/env)
+ro() { printf 'type=bind,source=%s,target=%s,readonly,bind-recursive=disabled,bind-propagation=private' "$1" "$2"; }
+env_=(-i PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 ERL_CRASH_DUMP_SECONDS=0)
+
+# --- 4. static check, probe and verification boots (never into rt/) --------------------
+"${base[@]}" --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+  --mount "$(ro "$HERE" /tools)" --mount "$(ro "$rt" /rt)" \
+  --mount "type=bind,source=$v/probe,target=/probe,bind-recursive=disabled,bind-propagation=private" \
+  "$image_id" "${env_[@]}" /bin/sh -c '
+    set -eu
+    mkdir /tmp/rtb
+    erlc -Werror -o /tmp/rtb /tools/telelem_rt_build.erl
+    erlc -Werror -o /probe /tools/telelem_rt_probe.erl
+    erl -noshell -noinput -boot start_clean -pa /tmp/rtb \
+      -run telelem_rt_build check /rt /tools/app-closure /tools/sys.config
+    exec erl -noshell -noinput -boot start_clean -pa /tmp/rtb \
+      -run telelem_rt_build probe_boot /rt /probe' ||
+  fail "static_check (status $?)"
+[[ $(ls "$v/probe" | tr '\n' ' ') == "telelem_rt_probe.beam telelem_untreated.boot telelem_verify.boot " ]] ||
+  fail probe_build
+
+# --- 5.-8. boots ------------------------------------------------------------------------
+# TREATED is the target post-start state: the Sol two-VM treatment observations
+# (primary none, no handler, no module level, Diagnostics ok) plus the artifact-path
+# checks, reached by the compiled containment step.
+TREATED='BOOT_STARTED
+ARGV_EXACT_TREATED_BOOT_PID_1
+CONFIG_ARG_ARTIFACT
+CODE_MODE_EMBEDDED
+NOT_DISTRIBUTED
+APPS_STARTED_EQUAL_REL
+HOOK_RUNNING
+CODE_PATH_EXACTLY_ARTIFACT
+LOADED_FROM_ARTIFACT_OR_PRELOADED
+HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS
+MIX_IEX_EXUNIT_ABSENT
+KERNEL_ENV_LEVEL_NONE_ERROR_LOGGER_SILENT_NO_HANDLER_CONFIG
+ELIXIR_LOGGER_ENV_LEVEL_NONE_DEFAULT_HANDLER_FALSE
+PRIMARY_NONE
+HANDLERS_EMPTY
+MODULE_LEVELS_EMPTY
+DIAGNOSTICS_OK
+TELEMETRY_REGISTRY_ETS
+NO_INET_PORTS_NO_SOCKETS'
+# UNTREATED: same artifact and config, hook not started: OTP ssl's own logger state
+# stays and Diagnostics refuses.
+UNTREATED='BOOT_STARTED
+ARGV_EXACT_UNTREATED_BOOT_PID_1
+CONFIG_ARG_ARTIFACT
+CODE_MODE_EMBEDDED
+NOT_DISTRIBUTED
+APPS_STARTED_EQUAL_REL_EXCEPT_HOOK
+HOOK_NOT_RUNNING
+CODE_PATH_EXACTLY_ARTIFACT
+LOADED_FROM_ARTIFACT_OR_PRELOADED
+HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS
+MIX_IEX_EXUNIT_ABSENT
+KERNEL_ENV_LEVEL_NONE_ERROR_LOGGER_SILENT_NO_HANDLER_CONFIG
+ELIXIR_LOGGER_ENV_LEVEL_NONE_DEFAULT_HANDLER_FALSE
+PRIMARY_NONE
+HANDLERS_SSL_HANDLER_ONLY
+MODULE_LEVELS_SSL_LOGGER_DEBUG_ONLY
+DIAGNOSTICS_REFUSE logger_handlers_present logger_module_level_permissive
+TELEMETRY_REGISTRY_ETS
+NO_INET_PORTS_NO_SOCKETS'
+# CONFIG_CONTROL: with the kernel-only config Elixir's logger keeps its default
+# handler and level, so contain/0 sees a non-pinned state and refuses before any
+# change; the hook halts the boot with status 5 and writes nothing.
+CONFIG_CONTROL_EXIT=5
+CONFIG_CONTROL_STDERR=''
+
+failures=()
+boot_vm() { # NAME ERL_ARGS...  (one container; prints and returns the VM's status)
+  local name=$1 rc=0
+  shift
+  "${base[@]}" --log-driver none \
+    --mount "$(ro "$rt" /rt)" --mount "$(ro "$v/probe" /probe)" --mount "$(ro "$v/ctl" /ctl)" \
+    "$image_id" "${env_[@]}" \
+    /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM /rt -noinput "$@" \
+    >"$v/$name.stdout" 2>"$v/$name.stderr" || rc=$?
+  echo "$ME: $name exit $rc, stdout $(wc -l <"$v/$name.stdout") lines, stderr $(wc -c <"$v/$name.stderr") bytes"
+  sed "s/^/$ME: $name | /" "$v/$name.stdout"
+  sed "s/^/$ME: $name stderr | /" "$v/$name.stderr"
+  return "$rc"
+}
+run_vm() { # NAME WANT_EXIT WANT_STDOUT WANT_STDERR ERL_ARGS...
+  local name=$1 want_rc=$2 want=$3 want_err=$4 rc=0
+  shift 4
+  boot_vm "$name" "$@" || rc=$?
+  ((rc == want_rc)) || failures+=("${name}_exit_${rc}_not_$want_rc")
+  [[ $(cat "$v/$name.stderr") == "$want_err" ]] || failures+=("${name}_stderr_mismatch")
+  if [[ $(cat "$v/$name.stdout") == "$want" ]]; then
+    echo "$ME: ok $name exit, stdout and stderr are exactly as expected"
+  else
+    failures+=("${name}_stdout_mismatch")
+    { diff <(printf '%s\n' "$want") "$v/$name.stdout" || true; } |
+      sed -n "s/^</$ME: $name expected:/p; s/^>/$ME: $name observed:/p"
+  fi
+}
+cfg=/rt/releases/0.1.0/sys.config
+run_vm treated 0 "$TREATED" '' -boot /probe/telelem_verify -config "$cfg" -s telelem_rt_probe main
+run_vm untreated 0 "$UNTREATED" '' -boot /probe/telelem_untreated -config "$cfg" -s telelem_rt_probe main
+run_vm config_control "$CONFIG_CONTROL_EXIT" '' "$CONFIG_CONTROL_STDERR" \
+  -boot /rt/releases/0.1.0/telelem -config /ctl/control.config -s init stop
+# Non-qualifying observation (see header step 8): printed, never part of the verdict.
+smoke_rc=0
+boot_vm smoke_non_qualifying -boot /rt/releases/0.1.0/telelem -config "$cfg" -s init stop || smoke_rc=$?
+echo "$ME: NON-QUALIFYING observation: bare artifact boot exit $smoke_rc (not part of the verdict)"
+
+# rt/ and PROVENANCE are unchanged by the runs.
+[[ $(manifest) == "$(cat "$out/MANIFEST.sha256")" ]] || failures+=(manifest_changed_after_runs)
+if ((${#failures[@]})); then
+  echo "$ME: FAIL ${failures[*]} (evidence in $v)"
+  exit 1
+fi
+echo "$ME: VERIFY_PASS: qualifying treated VM and both refusal controls exact (evidence in $v)"

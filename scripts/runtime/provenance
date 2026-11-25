@@ -1,0 +1,71 @@
+#!/bin/bash
+# Print the expected PROVENANCE of a runtime artifact (scripts/runtime/README.md).
+#
+#   scripts/runtime/provenance COMMIT IMAGE_ID
+#
+# The output depends only on COMMIT's git objects in this checkout, IMAGE_ID, the
+# tool files of this directory and the overlay files they name. Nothing is read from
+# a build. scripts/runtime/build writes it as OUT/PROVENANCE; scripts/runtime/verify
+# runs it again and requires OUT/PROVENANCE to be byte-identical. A valid PROVENANCE
+# therefore states *which reviewed inputs* were meant; MANIFEST.sha256 and the
+# independently supplied manifest digest bind it to one artifact (identity). It says
+# nothing about whether a rebuild gives the same bytes (it does not; see README).
+#
+# Lines, in this order:
+#   commit HEX40 / image sha256:HEX64 / src_tree TREE / src_path P OBJ (mix.exs,
+#   mix.lock, lib) / overlay SHA256 PATH (source-overlay, each checked here) /
+#   tool SHA256 scripts/runtime/F (each tool file) / hex OUTER NAME-VSN.tar
+#   (hex-closure, each line checked against COMMIT's mix.lock) / lock_not_staged ...
+#
+# Exit 0, or 2 with "rt-provenance: ..." on stderr and nothing useful on stdout.
+set -euo pipefail
+
+ME=rt-provenance
+die() { printf '%s: %s\n' "$ME" "$*" >&2; exit 2; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+# Every file that feeds the build or the verification (README.md is documentation
+# and is not part of the snapshot).
+TOOLS=(app-closure build build.sh hex-closure provenance source-overlay sys.config
+       telelem_rt_build.erl telelem_rt_probe.erl telelem_runtime.app
+       telelem_runtime_app.erl verify)
+
+(($# == 2)) || die "usage: provenance COMMIT IMAGE_ID"
+commit=$1 image=$2
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "COMMIT must be 40 hex"
+[[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "IMAGE_ID must be sha256:<64 hex>"
+got=$(git -C "$ROOT" rev-parse --verify --quiet "$commit^{commit}") || die "commit $commit not found"
+[[ $got == "$commit" ]] || die "commit does not resolve to itself"
+for f in "${TOOLS[@]}"; do [[ -f $HERE/$f && ! -L $HERE/$f ]] || die "missing tool file $f"; done
+
+echo "commit $commit"
+echo "image $image"
+echo "src_tree $(git -C "$ROOT" rev-parse "$commit^{tree}")"
+for p in mix.exs mix.lock lib; do echo "src_path $p $(git -C "$ROOT" rev-parse "$commit:$p")"; done
+
+while read -r sha path extra; do
+  [[ -z $sha || $sha == \#* ]] && continue
+  [[ -z ${extra-} && $sha =~ ^[0-9a-f]{64}$ && $path =~ ^lib/[a-z0-9_/]+\.ex$ && $path != *//* ]] ||
+    die "bad source-overlay line: $sha $path"
+  ! git -C "$ROOT" cat-file -e "$commit:$path" 2>/dev/null || die "overlay $path exists in $commit (new files only)"
+  [[ -f $ROOT/$path && ! -L $ROOT/$path ]] || die "overlay $path is not a regular file"
+  [[ $(sha256sum -- "$ROOT/$path" | cut -d' ' -f1) == "$sha" ]] || die "overlay $path digest mismatch"
+  echo "overlay $sha $path"
+done <"$HERE/source-overlay"
+
+for f in "${TOOLS[@]}"; do echo "tool $(sha256sum -- "$HERE/$f" | cut -d' ' -f1) scripts/runtime/$f"; done
+
+lock=$(git -C "$ROOT" show "$commit:mix.lock")
+staged=()
+while read -r name vsn inner outer extra; do
+  [[ -z $name || $name == \#* ]] && continue
+  [[ -z ${extra-} && $name =~ ^[a-z_]+$ && $vsn =~ ^[0-9][0-9a-z.+-]*$ &&
+     $inner =~ ^[0-9a-f]{64}$ && $outer =~ ^[0-9a-f]{64}$ ]] || die "bad hex-closure line: $name $vsn"
+  re="^  \"$name\": \\{:hex, :$name, \"${vsn//./\\.}\", \"$inner\", .*, \"hexpm\", \"$outer\"\\},$"
+  [[ $(grep -cE -- "$re" <<<"$lock") == 1 ]] || die "hex-closure $name $vsn does not match $commit:mix.lock"
+  echo "hex $outer $name-$vsn.tar"
+  staged+=("$name")
+done <"$HERE/hex-closure"
+locked=$(grep -oE '^  "[a-z_]+": \{:hex,' <<<"$lock" | cut -d'"' -f2 | LC_ALL=C sort)
+echo "lock_not_staged $(comm -23 <(printf '%s\n' "$locked") <(printf '%s\n' "${staged[@]}" | LC_ALL=C sort) | tr '\n' ' ')"
