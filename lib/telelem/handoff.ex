@@ -298,13 +298,14 @@ defmodule Telelem.Handoff do
       `{:error, :duplicate}` (the requester) or `{:error, :not_requester}`.
       A coordinator without the option answers `{:error, :no_activation}`.
 
-  `activate/2` is the requester's wait. It is bounded by the absolute `s`
+  `activate/2` is the requester's wait. It takes the coordinator's exact
+  local pid only (no name or registry is resolved, so no callback runs
+  before the bounded wait). It is bounded by the absolute `s`
   (`:gen_server.receive_response/2` with `{:abs, s}`, then a clock check
   after the reply: a reply observed at `now >= s` is not used), never kills
   the coordinator, never waits for a `:DOWN` and never retries. Before
   submission it returns `{:error, :activation_expired}` (`now >= s`) or
-  `{:error, :handoff_down}` (a local pid not alive, or a name resolving to
-  no process); neither sent anything.
+  `{:error, :handoff_down}` (the pid not alive); neither sent anything.
   After submission, anything but a reply checked before `s` (a timeout, the
   coordinator's exit for any reason, `:noproc` included, or a reply
   observed at or after `s`) is `{:error, :unconfirmed}`: ingress may or may
@@ -525,9 +526,12 @@ defmodule Telelem.Handoff do
 
   @doc """
   Requester only, `activation_limit` only: activates an inactive coordinator
-  (see "Activation"). `limit` is exactly the coordinator's
-  `:activation_limit`; a non-integer, or one more than 4_294_966_295 ms
-  ahead of now, raises `ArgumentError` before any message is sent.
+  (see "Activation"). `h` must be the coordinator's exact local pid: a name
+  (atom, `{:global, _}`, `{:via, _, _}`, `{name, node}`), a remote pid or any
+  other term raises `ArgumentError` before anything is resolved or sent.
+  `limit` is exactly the coordinator's `:activation_limit`; a non-integer,
+  or one more than 4_294_966_295 ms ahead of now, raises `ArgumentError`
+  before any message is sent.
 
   Results:
 
@@ -536,9 +540,8 @@ defmodule Telelem.Handoff do
     * `{:error, :activation_expired}`: `now >= limit`, either here before
       sending (nothing was sent) or at the coordinator's check (it stopped).
       Not active, nothing published.
-    * `{:error, :handoff_down}`: before sending, `h` was a local pid that
-      was not alive (or a name that resolved to no process); nothing was
-      submitted.
+    * `{:error, :handoff_down}`: before sending, the pid `h` was not alive;
+      nothing was submitted.
     * `{:error, :unconfirmed}`: submitted, and no reply was received and
       checked before `limit`: a timeout, the coordinator's exit for any
       reason (`:noproc` included), or a reply observed at or after `limit`.
@@ -558,31 +561,25 @@ defmodule Telelem.Handoff do
   real-time guarantee: the caller may be scheduled after `limit`, and is
   then told `:unconfirmed`, never a decision.
   """
-  def activate(h, limit) when is_integer(limit) do
+  def activate(h, limit) when is_pid(h) and node(h) == node() and is_integer(limit) do
     in_range!(limit, "activate/2")
 
     cond do
       # Known non-submission only: nothing has been sent in either branch.
+      # A dead local pid stays dead, so `false` proves non-submission; a
+      # coordinator dying after this check is reported :unconfirmed
+      # (conservative). No name is resolved: nothing runs before the wait.
       System.monotonic_time(:millisecond) >= limit -> {:error, :activation_expired}
-      not submittable?(h) -> {:error, :handoff_down}
+      not Process.alive?(h) -> {:error, :handoff_down}
       true -> await_activation(:gen_server.send_request(h, {:activate, limit}), limit)
     end
   end
 
+  def activate(_h, limit) when is_integer(limit),
+    do: raise(ArgumentError, "activate/2 handoff must be a local pid")
+
   def activate(_h, other),
     do: raise(ArgumentError, "activate/2 limit must be an integer, got: #{inspect(other)}")
-
-  # Before the request: is there anything it could be submitted to? A dead
-  # local pid stays dead, so `false` proves non-submission. A name resolving
-  # to no process likewise. Anything else is submitted (a coordinator dying
-  # after this check is then reported :unconfirmed, conservatively).
-  defp submittable?(h) do
-    case GenServer.whereis(h) do
-      nil -> false
-      pid when is_pid(pid) and node(pid) == node() -> Process.alive?(pid)
-      _remote -> true
-    end
-  end
 
   # After submission. The bound is the absolute `limit`, handed to OTP as
   # `{:abs, limit}` so the remaining time is computed at the wait, after the
