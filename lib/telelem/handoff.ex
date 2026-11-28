@@ -141,7 +141,14 @@ defmodule Telelem.Handoff do
     1. `attach(h, id, deadline: d)` registers the caller, then reserves
        `units` with **exactly that pid** as owner (the authority monitors it).
        The reply is deferred: `{:ok, mref}` only on `{:ok, grant}`. The
-       attempt connects only after that.
+       attempt connects only after that. An attempt that must not run
+       without this reservation calls `attach_grant(h, id, deadline: d)`
+       instead: the same step here, but `{:error, :grant_required}` (no
+       change at all) from a coordinator without `coordinator_grant`, and
+       `{:error, _}` instead of `{:cancel, _}` for any refusal before the
+       caller is registered. An attach handled at or after the deadline
+       registers nothing and ends the request `{:failed, :dispatch_deadline}`
+       in that step.
     2. After connect, `begin_dispatch(h, id, deadline: d)` sends one authorize
        for that grant. Its deferred reply `:ok` is the only send permission,
        given at most once and only for a fresh `{:ok, same_grant}` reply to
@@ -349,6 +356,20 @@ defmodule Telelem.Handoff do
   # How long past the shared deadline finish/3 waits for the decision before
   # fencing the coordinator (scheduling slack, not policy).
   @decision_grace 1_000
+  # The longest wait `receive ... after` / `GenServer.call/3` accept is
+  # 2^32 - 1 ms. A caller's bound is `deadline + grace`, so a deadline is
+  # usable only while at most this far ahead of now; every later wait for it
+  # is shorter.
+  @max_deadline_ahead 4_294_967_295 - @decision_grace
+
+  @doc false
+  # The shared safe bound (ms): a deadline more than this far ahead of
+  # `System.monotonic_time(:millisecond)` is refused. Past deadlines are not.
+  def max_deadline_ahead_ms, do: @max_deadline_ahead
+
+  @doc false
+  def deadline_in_range?(d, now \\ System.monotonic_time(:millisecond)) when is_integer(d),
+    do: d - now <= @max_deadline_ahead
 
   @type attempt_id :: term()
   @type charge :: :none | :possible
@@ -389,7 +410,10 @@ defmodule Telelem.Handoff do
       `:never_registered`.
     * `:coordinator_grant`. Default `nil`. `{:one_primary, units}` opts in to
       "Coordinator grant". Requires `:admission_authority`,
-      `:terminal_deadline` and `attempts: [:primary]` exactly.
+      `:terminal_deadline` and `attempts: [:primary]` exactly. A
+      `:terminal_deadline` more than `2^32 - 1 - 1000` ms (4_294_966_295)
+      ahead of now stops with `{:bad_option, :terminal_deadline}` before
+      any timer is armed; a past one is accepted.
     * `:receipts`. Default `nil`. `[store:, producer:, store_mode:, meta:]` opts in
       to "Receipts". Requires `:coordinator_grant` and `terminal_ack: true`.
   """
@@ -420,15 +444,49 @@ defmodule Telelem.Handoff do
   authority reserved this attempt's grant (see "Coordinator grant").
   """
   def attach(h, id, opts \\ []) when is_list(opts) do
+    case deadline_opt(opts, "attach/3") do
+      nil -> attach_result(h, &call(&1, {:attach, id}))
+      d -> attach_result(h, &bounded_call(&1, {:attach, id, d}, d))
+    end
+  end
+
+  @doc """
+  The grant-specific attach: `attach/3` that succeeds **only** on a
+  coordinator started with `coordinator_grant` (see "Coordinator grant").
+  `deadline:` (an integer, the shared `:terminal_deadline`) is required;
+  anything else, or a deadline more than 4_294_966_295 ms ahead of now
+  (`2^32 - 1` ms, the longest wait, minus the grace), raises
+  `ArgumentError` in the caller before any call. The same bound applies to
+  `deadline:` on `attach/3`, `begin_dispatch/3` and `finish/4`; a past
+  deadline is not refused here.
+
+  The coordinator checks its mode in the same step that would register the
+  caller, before anything else: a coordinator without `coordinator_grant`
+  (whatever its attempt ids, `[:primary]` included) replies
+  `{:error, :grant_required}` and changes nothing (no registration, monitor,
+  trace or reservation). With `coordinator_grant` it behaves as
+  `attach(h, id, deadline: d)`: `{:ok, mref}` only after the authority
+  reserved this attempt's grant for the calling pid. One difference:
+  `{:cancel, reason}` is returned only to a caller registered under `id`
+  (now or by an earlier attach). A refusal before the caller is registered
+  is `{:error, reason}`, where `attach/3` would return `{:cancel, reason}`
+  (the attempt already closed: `{:error, :closed}`; the deadline reached:
+  `{:error, :dispatch_deadline}`). So the caller acknowledges with
+  `cleaned/3` only after a `{:cancel, _}`. A deadline refusal before
+  registration (on either attach) records `{:failed, :dispatch_deadline}`
+  in the same step.
+  """
+  def attach_grant(h, id, opts) when is_list(opts) do
+    case deadline_opt(opts, "attach_grant/3") do
+      d when is_integer(d) -> attach_result(h, &bounded_call(&1, {:attach, id, d, :grant}, d))
+      nil -> raise ArgumentError, "attach_grant/3 requires an integer :deadline"
+    end
+  end
+
+  defp attach_result(h, fun) do
     mref = Process.monitor(h)
 
-    result =
-      case deadline_opt(opts, "attach/3") do
-        nil -> call(h, {:attach, id})
-        d -> bounded_call(h, {:attach, id, d}, d)
-      end
-
-    case result do
+    case fun.(h) do
       :ok ->
         {:ok, mref}
 
@@ -458,9 +516,23 @@ defmodule Telelem.Handoff do
 
   defp deadline_opt(opts, fun) do
     case Keyword.get(opts, :deadline) do
-      d when is_nil(d) or is_integer(d) -> d
+      nil -> nil
+      d when is_integer(d) -> in_range!(d, fun)
       other -> raise ArgumentError, "#{fun} :deadline must be an integer, got: #{inspect(other)}"
     end
+  end
+
+  # Before any monitor or message: a deadline whose `+ grace` bound cannot be
+  # waited for is refused in the caller, so the coordinator never sees the
+  # call. A past deadline passes (its expiry handling is unchanged).
+  defp in_range!(d, fun) do
+    if deadline_in_range?(d),
+      do: d,
+      else:
+        raise(
+          ArgumentError,
+          "#{fun} :deadline must be at most #{@max_deadline_ahead} ms ahead of now"
+        )
   end
 
   # One deferred reply, bounded by the shared absolute deadline plus the
@@ -537,7 +609,7 @@ defmodule Telelem.Handoff do
           nil
 
         d when is_integer(d) ->
-          d + @decision_grace
+          in_range!(d, "finish/4") + @decision_grace
 
         other ->
           raise ArgumentError, "finish/4 :deadline must be an integer, got: #{inspect(other)}"
@@ -708,6 +780,11 @@ defmodule Telelem.Handoff do
       not valid_grant_opt?(grant_opt, admission, ids, deadline) ->
         {:stop, {:bad_option, :coordinator_grant}}
 
+      grant_opt != nil and not deadline_in_range?(deadline) ->
+        # Grant mode: every attempt wait is `deadline + grace`; refuse a
+        # deadline no wait can cover, before any timer or registration.
+        {:stop, {:bad_option, :terminal_deadline}}
+
       not (is_nil(receipts_cfg) or (grant_opt != nil and terminal_ack and receipts_cfg != :error)) ->
         {:stop, {:bad_option, :receipts}}
 
@@ -800,6 +877,27 @@ defmodule Telelem.Handoff do
 
   @impl true
   def handle_call({:attach, id}, from, s), do: handle_call({:attach, id, nil}, from, s)
+
+  # attach_grant/3: the mode is checked first, in this one step, so a
+  # coordinator without a grant refuses before any registration or trace.
+  def handle_call({:attach, _id, _deadline, :grant}, _from, %{grant: nil} = s),
+    do: {:reply, {:error, :grant_required}, s}
+
+  # Otherwise the attach/3 step, except that a cancellation answered in this
+  # step to a caller not already registered under `id` (a refusal before
+  # registering it: the attempt already closed, or the deadline reached) is
+  # `{:error, reason}`. So attach_grant/3's `{:cancel, _}` always means the
+  # caller is (or was) registered under `id`. Deferred replies follow a
+  # registration and are unchanged.
+  def handle_call({:attach, id, deadline, :grant}, {pid, _} = from, s) do
+    registered = match?(%{pid: ^pid}, s.attempts[id])
+
+    case handle_call({:attach, id, deadline}, from, s) do
+      {:reply, {:cancel, r}, s} when not registered -> {:reply, {:error, r}, s}
+      {:stop, why, {:cancel, r}, s} when not registered -> {:stop, why, {:error, r}, s}
+      other -> other
+    end
+  end
 
   def handle_call({:attach, id, deadline}, {pid, _} = from, s) do
     case Map.fetch(s.attempts, id) do
@@ -1432,7 +1530,13 @@ defmodule Telelem.Handoff do
         {:reply, {:error, :deadline_required}, s}
 
       past_deadline?(s) ->
-        {:reply, {:cancel, :dispatch_deadline}, s}
+        # Not registered. The outcome the deadline timer would record is
+        # recorded now (closing the attempt :never_registered), so no later
+        # acknowledgement of the unregistered id can turn it into :no_winner.
+        s
+        |> trace({:grant_deadline, id, s.grant.phase})
+        |> then(&set_outcome(&1, ended(&1, :dispatch_deadline)))
+        |> then(&reply_finalize({:cancel, :dispatch_deadline}, &1))
 
       true ->
         s = put(s, id, %{a | pid: pid, mon: Process.monitor(pid)})
