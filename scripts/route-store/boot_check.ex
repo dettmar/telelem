@@ -5,9 +5,10 @@
 # of this file into the artifact's telelem app; test/route_store/boot_check_test.exs
 # loads this file directly.
 #
-# Every check returns :ok / {:ok, _} or {:error, code}, where code is an atom from the
-# closed set in @codes. No error ever carries file contents, paths, key material or a
-# raw exception: main.exs prints only the code.
+# Every check returns :ok / {:ok, _} (inputs_with_material/1: {:ok, summary, material})
+# or {:error, code}, where code is an atom from the closed set in @codes. No error ever
+# carries file contents, paths, key material or a raw exception: main.exs prints only
+# the code.
 #
 # What is checked (main.exs runs these after the lock check and before any FileStore
 # call; see scripts/route-store/launch for the trust assumptions):
@@ -31,7 +32,13 @@
 #               store root equal to the locked store, the fixture CA through the
 #               existing Sandbox.Bootstrap/VerifiedTarget path and pinned to the
 #               manifested CA bytes, and an in-memory downstream cert/key match
-#               (sign + verify; no TLS, no socket).
+#               (sign + verify; no TLS, no socket). Returns the summary only.
+#   inputs_with_material/1  the same checks, in the same function (the artifact
+#               foreground opts in). On success it also returns the validated downstream
+#               material: the exact certificate DER and the key file's single PEM entry as
+#               {tag, der}, with the DER exactly as decoded from the hashed bytes (for
+#               PKCS#8, tag :PrivateKeyInfo and the PKCS#8 DER; never re-encoded). Nothing
+#               is re-read by path for it. Only the caller's bind step may receive it.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -338,9 +345,23 @@ defmodule RouteStore.BootCheck do
   @doc """
   Verify the staged boot inputs. Options (all required; main.exs passes the fixed
   container paths): `:sandbox_root`, `:boot_dir`, `:store_dir`, `:tenant`,
-  `:manifest_sha256`. Returns `{:ok, summary}` with digests only, never key material.
+  `:manifest_sha256`. Returns `{:ok, summary}`: the tenant and deployment IDs and three
+  SHA-256 hex digests (of the manifest bytes, of the fixture CA file bytes, and of the
+  downstream certificate's DER, not of its PEM file), never key material.
   """
   def inputs(opts) do
+    with {:ok, summary, _material} <- verify(opts), do: {:ok, summary}
+  end
+
+  @doc """
+  `inputs/1`'s checks (the same path, nothing repeated), returning
+  `{:ok, summary, %{cert: der, key: {tag, der}}}`: the validated certificate DER and the
+  key file's single decoded PEM entry, tag `:ECPrivateKey`, `:RSAPrivateKey` or
+  `:PrivateKeyInfo` (PKCS#8 kept as PKCS#8). Errors are the same `{:error, code}`.
+  """
+  def inputs_with_material(opts), do: verify(opts)
+
+  defp verify(opts) do
     sb = Keyword.fetch!(opts, :sandbox_root)
     boot = Keyword.fetch!(opts, :boot_dir)
     store = Keyword.fetch!(opts, :store_dir)
@@ -358,15 +379,15 @@ defmodule RouteStore.BootCheck do
          {:ok, man} <- manifest(mbin, tenant, store),
          {:ok, files} <- read_roles(boot, man["files"]),
          {:ok, bindings} <- bootstrap(files, sb, boot, store, tenant),
-         {:ok, cert_sha} <- downstream(files["downstream_cert"], files["downstream_key"]) do
+         {:ok, material} <- downstream(files["downstream_cert"], files["downstream_key"]) do
       {:ok,
        %{
          manifest_sha256: want,
          tenant_id: tenant,
          deployments: bindings.fixture_targets |> Map.keys() |> Enum.sort(),
          fixture_ca_sha256: sha256(files["fixture_ca"]),
-         downstream_cert_sha256: cert_sha
-       }}
+         downstream_cert_sha256: sha256(material.cert)
+       }, material}
     end
   end
 
@@ -512,13 +533,16 @@ defmodule RouteStore.BootCheck do
 
   @match_msg "telelem.route_store.boot_key_match.v1"
 
+  # Returns the checked material: the certificate DER that one_cert/1 validated and the
+  # key's {tag, der} exactly as pem_decode/1 gave it (the decoded key record is used for
+  # the match only and is not returned).
   defp downstream(cert_pem, key_pem) do
     with {:ok, der} <- one_cert(cert_pem),
          :ok <- expect(not VerifiedTarget.ca_cert?(der), :downstream_cert_is_ca),
          {:ok, pub} <- cert_public_key(der),
-         {:ok, priv} <- one_key(key_pem),
+         {:ok, priv, entry} <- one_key(key_pem),
          :ok <- key_matches(priv, pub) do
-      {:ok, sha256(der)}
+      {:ok, %{cert: der, key: entry}}
     end
   end
 
@@ -559,15 +583,22 @@ defmodule RouteStore.BootCheck do
   @key_types [:ECPrivateKey, :RSAPrivateKey, :PrivateKeyInfo]
   @curves [{1, 2, 840, 10_045, 3, 1, 7}, {1, 3, 132, 0, 34}]
 
+  # {:ok, {alg, decoded_key}, {tag, der}}: the decoded key for the match, and the single
+  # PEM entry's tag and DER unchanged (a PKCS#8 key stays {:PrivateKeyInfo, der}).
   defp one_key(pem) do
-    with [{type, _, :not_encrypted} = e] when type in @key_types <-
+    with [{type, der, :not_encrypted} = e] when type in @key_types <-
            safe(fn -> :public_key.pem_decode(pem) end),
          true <- squash(:public_key.pem_encode([e])) == squash(pem),
          key when is_tuple(key) <- safe(fn -> :public_key.pem_entry_decode(e) end) do
       case key do
-        {:ECPrivateKey, _, _, {:namedCurve, c}, _, _} when c in @curves -> {:ok, {:ec, key}}
-        {:RSAPrivateKey, _, n, _, _, _, _, _, _, _, _} when n > 0 -> rsa_size(key, n)
-        _ -> {:error, :downstream_key_unsupported}
+        {:ECPrivateKey, _, _, {:namedCurve, c}, _, _} when c in @curves ->
+          {:ok, {:ec, key}, {type, der}}
+
+        {:RSAPrivateKey, _, n, _, _, _, _, _, _, _, _} when n > 0 ->
+          rsa_size(key, n, {type, der})
+
+        _ ->
+          {:error, :downstream_key_unsupported}
       end
     else
       _ -> {:error, :downstream_key_invalid}
@@ -577,9 +608,9 @@ defmodule RouteStore.BootCheck do
   # The modulus's actual bit length, not its byte width: a 2041..2047-bit modulus also
   # takes 256 bytes, and is refused.
   @rsa_min_bits 2048
-  defp rsa_size(key, n) do
+  defp rsa_size(key, n, entry) do
     if n >= 1 <<< (@rsa_min_bits - 1),
-      do: {:ok, {:rsa, key}},
+      do: {:ok, {:rsa, key}, entry},
       else: {:error, :downstream_key_unsupported}
   end
 

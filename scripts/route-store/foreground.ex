@@ -23,7 +23,8 @@
 #      code was loaded.                                                            -> 6
 #   5. trusted store directory                                                     -> 2
 #   6. L1: this OS process holds the store lock (RouteStore.StoreLock)             -> 4
-#   7. env, resolver, mounts (BootCheck profile :artifact), boot inputs            -> 5
+#   7. env, resolver, mounts (BootCheck profile :artifact), boot inputs
+#      (BootCheck.inputs_with_material/1: summary and material, below)             -> 5
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -36,8 +37,8 @@
 #           (else exit 1). Either skips b and c;
 #        b. G3: a fresh RuntimeGate pass (its last read is a fresh Diagnostics.check/0);
 #        c. on exactly :ok, at once (no I/O, mailbox read or log in between), the bind
-#           step io.bind: in production a constant that returns :ok and binds nothing.
-#           It must return exactly :ok.
+#           step io.bind.(material): in production a constant that ignores the
+#           material, returns :ok and binds nothing. It must return exactly :ok.
 #      A G3 refusal with known codes (a proper, non-empty list) is the runtime refusal
 #      (exit 6); any other G3 result, or a bind result other than :ok, is internal
 #      (exit 1). Each is reported only after FileStore.stop/1 returned :ok, else
@@ -68,6 +69,15 @@
 # nothing here can make it one. G3 and the bind step run while the store is open and
 # the route record has been read; neither touches the store. A G3 pass binds nothing
 # and authorizes nothing.
+#
+# Material. Step 7 also returns the validated downstream cert DER and key PEM entry
+# {tag, der} (BootCheck.inputs_with_material/1; never re-read by path). The runner
+# keeps it as a separate argument from step 7 to the bind step 13c and passes it only
+# there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the ready
+# event, the foreground loop, any output or the store; a refusal or skip before 13c
+# never passes it on, and a bind result other than :ok is discarded for the fixed
+# internal output. This is scoping only: the bytes stay in this VM's memory until
+# garbage collected; nothing here zeroizes them or defeats VM introspection.
 #
 # Close and deadline. Every decided exit after step 11 except store_down calls
 # FileStore.stop/1 first (a raise in the runner is internal, exit 1, without a close;
@@ -320,23 +330,26 @@ defmodule RouteStore.Foreground do
          :ok <- runtime(io.artifact_ok.()),
          :ok <- contract(io.trusted_dir.()),
          {:ok, l1} <- lock(io.lock.()),
-         {:ok, summary} <- boot(io.boot.()),
+         {:ok, summary, material} <- boot(io.boot.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, l2} <- lock(io.lock.()),
          :ok <- if(StoreLock.same?(l1, l2), do: :ok, else: lock(:error)),
          :ok <- runtime(io.gate.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, pid} <- store(io.store_start.()) do
-      opened(io, opts, summary, pid)
+      opened(io, opts, summary, pid, material)
     end
   end
 
-  defp opened(io, opts, summary, pid) do
+  # material (see the header) is a separate argument from here to the bind step only;
+  # it is never put in ctx, the ready event or any output.
+  defp opened(io, opts, summary, pid, material) do
     ref = io.monitor.(pid)
 
     case io.store_fetch.() do
       {:ok, %{revision: %Revision{} = rev, last_plan_digest: last}} ->
-        pre_bind(%{ready: ready(opts, summary, rev, last, io.os_pid.()), pid: pid, ref: ref}, io)
+        ctx = %{ready: ready(opts, summary, rev, last, io.os_pid.()), pid: pid, ref: ref}
+        pre_bind(ctx, io, material)
 
       _ ->
         closed_then(io, {:exit, 3, store_refusal("fetch_failed")})
@@ -344,25 +357,26 @@ defmodule RouteStore.Foreground do
   end
 
   # Step 13 (header): the store's lifecycle at one moment, then, only if it is live, G3
-  # and the no-bind stub. A known DOWN or a dead pid is store_down (no close); a known
-  # stop closes as at the final decision. Neither runs G3 or the stub.
-  defp pre_bind(ctx, io) do
+  # and the bind step. A known DOWN or a dead pid is store_down (no close); a known
+  # stop closes as at the final decision. Neither runs G3 or the bind step.
+  defp pre_bind(ctx, io, material) do
     case lifecycle(ctx, io) do
-      :live -> after_bind(gate_then_bind(io), ctx, io)
+      :live -> after_bind(gate_then_bind(io, material), ctx, io)
       decided -> decided
     end
   end
 
-  # G3, then on exactly :ok the stub at once: nothing (no I/O, no mailbox read, no log)
-  # runs between the gate returning :ok and the stub call.
-  defp gate_then_bind(io) do
+  # G3, then on exactly :ok the bind step at once, given the material: nothing (no I/O,
+  # no mailbox read, no log) runs between the gate returning :ok and the bind call.
+  defp gate_then_bind(io, material) do
     case io.gate.() do
-      :ok -> {:bound, io.bind.()}
+      :ok -> {:bound, io.bind.(material)}
       other -> {:gate, other}
     end
   end
 
   defp after_bind({:bound, :ok}, ctx, _io), do: {:opened, ctx}
+  # Any other bind result is discarded unread (it may hold the material): fixed internal.
   defp after_bind({:bound, _}, _ctx, io), do: closed_then(io, {:exit, 1, internal()})
   # runtime/1 maps a known refusal to exit 6 and anything else to internal; either is
   # reported only after the store closed.
@@ -418,7 +432,8 @@ defmodule RouteStore.Foreground do
           "this process does not hold the store lock on #{@store_dir}; run it through scripts/route-store"}
        ]}
 
-  defp boot({:ok, %{} = summary}), do: {:ok, summary}
+  # BootCheck.inputs_with_material/1's result. A summary-only {:ok, summary} is internal.
+  defp boot({:ok, %{} = summary, material}), do: {:ok, summary, material}
 
   defp boot({:error, code}) when is_atom(code) do
     if code in BootCheck.codes() do
@@ -635,7 +650,7 @@ defmodule RouteStore.Foreground do
       args: fn -> parsed end,
       argv_ok: fn -> argv_ok?(opts) end,
       gate: fn -> RuntimeGate.run(rel) end,
-      bind: &no_bind/0,
+      bind: &no_bind/1,
       artifact_ok: fn -> artifact_ok(opts, rel) end,
       trusted_dir: &trusted_dir/0,
       lock: fn -> StoreLock.held(@store_dir) end,
@@ -776,7 +791,7 @@ defmodule RouteStore.Foreground do
          :ok <- BootCheck.resolver(env),
          {:ok, mi} <- read_file("/proc/self/mountinfo", :mountinfo_unreadable),
          :ok <- BootCheck.mounts(mi, :artifact) do
-      BootCheck.inputs(
+      BootCheck.inputs_with_material(
         sandbox_root: @sandbox_root,
         boot_dir: @boot_dir,
         store_dir: @store_dir,
@@ -792,9 +807,10 @@ defmodule RouteStore.Foreground do
     _, _ -> :error
   end
 
-  # The production bind step (io.bind): a constant that binds, opens and sends nothing.
-  # It stands where a future listener's bind will run, right after G3.
-  defp no_bind, do: :ok
+  # The production bind step (io.bind): a constant that ignores the material and binds,
+  # opens and sends nothing. It stands where a future listener's bind will run, right
+  # after G3.
+  defp no_bind(_material), do: :ok
 
   defp read_file(path, code) do
     case File.read(path) do

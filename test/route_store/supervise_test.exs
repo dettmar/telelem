@@ -38,7 +38,7 @@ defmodule RouteStore.SuperviseTest do
         max_attempts: r["max_attempts"]
       })
 
-    # The keys of BootCheck.inputs/1's summary.
+    # The keys of BootCheck.inputs/1's summary (inputs_with_material/1 returns the same).
     b = want["boot"]
 
     summary = %{
@@ -55,11 +55,11 @@ defmodule RouteStore.SuperviseTest do
       args: fn -> {:ok, opts} end,
       argv_ok: fn -> true end,
       gate: fn -> :ok end,
-      bind: fn -> :ok end,
+      bind: fn _material -> :ok end,
       artifact_ok: fn -> :ok end,
       trusted_dir: fn -> :ok end,
       lock: fn -> lock end,
-      boot: fn -> {:ok, summary} end,
+      boot: fn -> {:ok, summary, %{cert: "synthetic", key: {:ECPrivateKey, "synthetic"}}} end,
       pending_stop: &F.pending_stop/0,
       pending_down: &F.pending_down?/2,
       alive: &Process.alive?/1,
