@@ -19,8 +19,9 @@ defmodule Telelem.Serve.PrimaryTest do
   `:erlang.suspend_process/1` on a spawned requester; requests are read back
   from mailboxes with `Process.info/2`. Clock waits: only for an absolute
   limit to pass (OwnerGuard's activation limit `A`; the coordinator limit
-  `S`). The registration and lifecycle timers are read from an isolated
-  `:trace` session on the coordinators branch (the coordinator inherits it).
+  `S`). The registration and lifecycle timers, and a late child's spawn and
+  init exit, are read from isolated `:trace` sessions on the coordinators
+  branch (the coordinator inherits them).
 
   Not covered: a dial, the requester's downstream protocol, crossing `D`
   exactly at the checks before the coordinator start or before the launch
@@ -398,6 +399,65 @@ defmodule Telelem.Serve.PrimaryTest do
              Primary.start(cfg, @auth, reader(@body))
 
     nothing_started!(ctx)
+  end
+
+  @tag :capture_log
+  test "coordinators branch suspended across S: activation and GO known not sent, returned without waiting on it; resumed, the queued start is refused at init and does no ingress or guard work",
+       ctx do
+    cm = 500
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :coordinator_ms, cm))
+    sup = ctx.pins.coordinators
+    # The branch and what it spawns (the late child): process events only.
+    session = :trace.session_create(:serve_primary_queued, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    1 = :trace.process(session, sup, true, [:procs, :set_on_spawn])
+    :ok = :sys.suspend(sup)
+
+    try do
+      before = now()
+      res = Primary.start(cfg, @auth, reader(@body))
+
+      # Returned while the branch is still suspended: it never waited on it,
+      # only for S (S = min(t1 + cm, D), t1 >= before).
+      assert now() >= before + cm
+      assert {:error, {:coordinator, {:not_sent, :start_unconfirmed}, failure}} = res
+
+      assert %{handoff: nil, activation: :not_sent, go: :not_sent, cancel: :not_submitted} =
+               failure
+
+      assert map_size(failure) == 5 and is_binary(failure.request_id)
+      for x <- [@auth, @body, ctx.target, ctx.target.host], do: refute(contains?(res, x))
+
+      # The one start request is still queued (not withdrawn); its caller,
+      # the CoordinatorStart worker, is gone (killed at S or by its link).
+      assert [{:"$gen_call", {worker, _}, {:start_child, spec}}] =
+               for({:"$gen_call", _, {:start_child, _}} = m <- mailbox(sup), do: m)
+
+      for x <- [@auth, @body, ctx.target, ctx.target.host], do: refute(contains?(spec, x))
+      km = Process.monitor(worker)
+      assert_receive {:DOWN, ^km, :process, ^worker, wr}, @t
+      assert wr in [:killed, :noproc]
+      assert_received {:authenticate, @auth}
+      assert_received {:read_body, _, _}
+    after
+      :ok = :sys.resume(sup)
+    end
+
+    # Processed after S: the late child's own init refuses it (nothing
+    # monitored, armed, published or sent); its reply went to the dead worker.
+    assert DynamicSupervisor.count_children(sup) == @empty
+    ref = :trace.delivered(session, :all)
+    assert_receive {:trace_delivered, :all, ^ref}, @t
+    :trace.session_destroy(session)
+    assert_received {:trace, ^sup, :spawn, child, {:proc_lib, :init_p, _}}
+    assert_received {:trace, ^child, :exit, {:bad_option, :activation_limit}}
+    refute_received {:trace, ^sup, :spawn, _, _}
+
+    # No late ingress, guard, reservation or message to the requester.
+    nothing_started!(ctx)
+    refute_received {:telelem_owner_guard, _, _, _, _}
+    refute_received {:authenticate, _}
+    refute_received {:read_body, _, _}
   end
 
   # ── failures after the coordinator exists ───────────────────────────────

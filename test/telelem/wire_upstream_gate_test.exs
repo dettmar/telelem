@@ -20,7 +20,12 @@ defmodule Telelem.WireUpstreamGateTest do
   attach, the pure timeout clamps and the
   controller's sanitized vocabulary, and pre-dial denial by a real
   `Telelem.Handoff` in `coordinator_grant` mode with its real pinned
-  `Telelem.Admission.Authority` (ledger and receive trace are the evidence).
+  `Telelem.Admission.Authority` (ledger and receive trace are the evidence),
+  including an attach handled at or after the deadline before registration
+  (`attach_grant/3`: `{:error, :dispatch_deadline}`, never acknowledged;
+  `attach/3`: `{:cancel, :dispatch_deadline}` as before; the deadline
+  outcome stands). A fast refusal is monitored while its coordinator is held,
+  so its `:DOWN` reason is the process's own exit, never `:noproc`.
   Ordering uses `:sys.suspend/1` on the authority or coordinator and
   `:erlang.suspend_process/1` on the attempt, asserted from actual mailboxes
   (re-read until the expected message is there, bounded). No sleeps.
@@ -313,8 +318,12 @@ defmodule Telelem.WireUpstreamGateTest do
     # The test's `now` is not later than the launcher's check, so `d` is at
     # most the bound ahead there and inside the owner.
     d = now() + Handoff.max_deadline_ahead_ms()
+    # Held, so the owner waits in its attach and its guard is still up when
+    # monitored: the :DOWN reason below is the guard's exit, never :noproc.
+    :ok = :sys.suspend(h)
     %{owner: up, guard: g} = launch!(ctx, %{h: h, d: d})
     gm = Process.monitor(g)
+    :ok = :sys.resume(h)
 
     assert_receive {:telelem_wire, ^up, :primary,
                     {:ended, {:attach, :error, :grant_required}, _}},
@@ -337,6 +346,8 @@ defmodule Telelem.WireUpstreamGateTest do
     {:ok, h} = Handoff.start(requester: idle(), attempts: [:other])
     on_exit(fn -> Process.exit(h, :kill) end)
     lane = %{name: "a", host: "127.0.0.1", port: 1, cacerts: [ctx.der]}
+    # Held until the attempt is monitored (see hold_monitor/2).
+    :ok = :sys.suspend(h)
 
     {:ok, up} =
       Upstream.start_link(
@@ -349,7 +360,7 @@ defmodule Telelem.WireUpstreamGateTest do
         terminal_deadline: now() + 1_000_000_000_000_000
       )
 
-    mon = Process.monitor(up)
+    mon = hold_monitor(h, up)
     # Attach refused (unknown id): legacy ends silently, before any dial.
     assert_receive {:DOWN, ^mon, :process, _, :normal}, @t
     refute_received {:telelem_wire, ^up, _, _}
@@ -359,6 +370,7 @@ defmodule Telelem.WireUpstreamGateTest do
     {:ok, h} = Handoff.start(requester: idle(), attempts: [:other])
     on_exit(fn -> Process.exit(h, :kill) end)
     lane = %{name: "a", host: "127.0.0.1", port: 1, cacerts: [ctx.der]}
+    :ok = :sys.suspend(h)
 
     {:ok, up} =
       Upstream.start_link(
@@ -370,7 +382,7 @@ defmodule Telelem.WireUpstreamGateTest do
         limits: %{Limits.new() | connect_timeout_ms: 0, upstream_recbuf: 1.5}
       )
 
-    mon = Process.monitor(up)
+    mon = hold_monitor(h, up)
     # Attach refused (unknown id): legacy ends silently, before any dial.
     assert_receive {:DOWN, ^mon, :process, _, :normal}, @t
     refute_received {:telelem_wire, ^up, _, _}
@@ -470,6 +482,7 @@ defmodule Telelem.WireUpstreamGateTest do
     on_exit(fn -> Process.exit(h, :kill) end)
 
     lane = %{name: "a", host: "127.0.0.1", port: 1, cacerts: [ctx.der]}
+    :ok = :sys.suspend(h)
 
     {:ok, up} =
       Upstream.start_link(
@@ -481,7 +494,7 @@ defmodule Telelem.WireUpstreamGateTest do
         limits: Limits.new()
       )
 
-    mon = Process.monitor(up)
+    mon = hold_monitor(h, up)
     assert_receive {:DOWN, ^mon, :process, _, :normal}, @t
     refute_received {:telelem_wire, ^up, _, _}
   end
@@ -747,7 +760,104 @@ defmodule Telelem.WireUpstreamGateTest do
     refute_received {:telelem_wire, _, _, {:connect_failed, _, _}}
   end
 
+  # ── deadline before registration ────────────────────────────────────────
+
+  test "deadline reached before the coordinator registers the owner: a typed refusal, never acknowledged; the deadline outcome stands",
+       ctx do
+    trace_receive!(ctx.auth)
+    r = start_h!(ctx, deadline: now() + @window)
+    %{h: h, d: d} = r
+
+    # The owner's attach is queued ahead of the coordinator's own deadline
+    # timer and handled at or after d: refused before registration.
+    :ok = :sys.suspend(h)
+    up = up!(ctx, r)
+    attach_queued_before_timer!(h, up, d)
+    :ok = :sys.resume(h)
+
+    assert_receive {:telelem_wire, ^up, :primary,
+                    {:ended, {:attach, :error, :dispatch_deadline}, stats}},
+                   @t
+
+    # Not registered, so never acknowledged (an acknowledgement could close
+    # the id and turn the deadline into :no_winner) and never dispatched.
+    assert %{claim: :none, cleaned_ack: :not_sent} = stats
+    assert_receive {:req, {:telelem_handoff, ^h, {:failed, :dispatch_deadline}}}, @t
+    assert_receive {:req, {:telelem_handoff, ^h, {:closed, report}}}, @t
+
+    assert %{
+             outcome: {:failed, :dispatch_deadline},
+             possible_charges: [],
+             attempts: %{primary: %{cleanup: :never_registered, charge: :none}}
+           } = report
+
+    # Nothing was reserved for it.
+    assert authority_requests!(ctx.auth, h) == []
+    assert Authority.snapshot(ctx.auth).grants == %{}
+    refute_received {:telelem_wire, _, _, {:connect_failed, _, _}}
+  end
+
+  test "attach/3 keeps {:cancel, :dispatch_deadline} for the same refusal; the outcome is recorded before that reply",
+       ctx do
+    r = start_h!(ctx, deadline: now() + @window)
+    %{h: h, d: d, req: req} = r
+    :ok = :sys.suspend(h)
+
+    # The requester process makes the plain attach, so the coordinator's
+    # outcome message and its reply reach the same mailbox, in send order.
+    ref =
+      req_do(r, fn ->
+        res = Handoff.attach(h, :primary, deadline: d)
+        {res, elem(Process.info(self(), :messages), 1)}
+      end)
+
+    attach_queued_before_timer!(h, req, d)
+    :ok = :sys.resume(h)
+
+    assert_receive {:req_did, ^ref, {{:cancel, :dispatch_deadline}, queued}}, @t
+    assert {:telelem_handoff, h, {:failed, :dispatch_deadline}} in queued
+    assert_receive {:req, {:telelem_handoff, ^h, {:closed, report}}}, @t
+
+    assert %{
+             outcome: {:failed, :dispatch_deadline},
+             attempts: %{primary: %{cleanup: :never_registered, charge: :none}}
+           } = report
+
+    assert Authority.snapshot(ctx.auth).grants == %{}
+  end
+
   # ── helpers ─────────────────────────────────────────────────────────────
+
+  # `h` is held (`:sys.suspend/1`) with `caller`'s attach queued ahead of its
+  # own deadline timer; returns once the timer is queued too, so d has passed
+  # and the resumed coordinator handles that attach first, at or after d.
+  defp attach_queued_before_timer!(h, caller, d) do
+    # attach/3 with deadline, or attach_grant/3.
+    attach? = fn
+      {:"$gen_call", {^caller, _}, {:attach, :primary, ^d}} -> true
+      {:"$gen_call", {^caller, _}, {:attach, :primary, ^d, :grant}} -> true
+      _ -> false
+    end
+
+    timer? = &match?({:terminal_deadline, _}, &1)
+    await_mailbox!(h, &Enum.any?(&1, attach?))
+    msgs = await_mailbox!(h, &Enum.any?(&1, timer?), d + @t)
+
+    assert Enum.find_index(msgs, attach?) < Enum.find_index(msgs, timer?),
+           "setup took longer than the #{@window} ms window"
+
+    assert now() >= d
+  end
+
+  # Monitors an attempt whose coordinator `h` the caller holds suspended, so
+  # the attempt is still waiting in its attach and the :DOWN reason is its own
+  # exit (never :noproc from a monitor taken after a fast refusal); then
+  # resumes `h`.
+  defp hold_monitor(h, pid) do
+    mon = Process.monitor(pid)
+    :ok = :sys.resume(h)
+    mon
+  end
 
   defp start_h!(ctx, opts \\ []) do
     req = requester()

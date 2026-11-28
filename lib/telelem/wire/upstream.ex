@@ -167,10 +167,15 @@ defmodule Telelem.Wire.Upstream do
        `d` stops the attempt (`:deadline`); no `finish` is attempted.
 
   Every end closes the Mint connection (and so its socket) before the
-  voluntary `Handoff.cleaned/3`. `cleaned/3` is sent after a refused or
-  cancelled attach only (the coordinator then knows this pid), never after
-  an `{:error, _}` attach: another process must not acknowledge the attempt
-  id.
+  voluntary `Handoff.cleaned/3`. After the attach, `cleaned/3` is sent only
+  on its `:ok` or `{:cancel, _}`. `attach_grant/3` cancels only a caller it
+  registered, so the coordinator then knows this pid. It is never sent
+  after an `{:error, _}` attach: a refusal before registration (for example
+  `{:error, :dispatch_deadline}` when the coordinator handles the attach at
+  or after `d`; controller: `{:ended, {:attach, :error, :dispatch_deadline},
+  stats}`, `cleaned_ack: :not_sent`) or a call with no answer
+  (`:unconfirmed`, `:handoff_down`). Another process must not acknowledge
+  the attempt id.
 
   **Controller messages are sanitized** to a fixed vocabulary: the controller
   gets `{:connect_failed, :refused | :ambiguous, kind}` or exactly one
@@ -596,11 +601,14 @@ defmodule Telelem.Wire.Upstream do
         end
 
       {:cancel, reason} ->
-        # Registered (and maybe reserved) under this pid: acknowledge :none.
+        # attach_grant/3 cancels only a caller it registered: registered (and
+        # maybe reserved) under this pid, so acknowledge :none.
         stop(s, {:attach, :cancel, reason})
 
       {:error, reason} ->
-        # Not ours to acknowledge: the id may belong to another process.
+        # Refused before registering this pid (the deadline included): not
+        # ours to acknowledge, since the id may belong to another process,
+        # and an acknowledgement could close it and rewrite the outcome.
         report_end(s, {:attach, :error, reason}, :not_sent)
     end
   end
