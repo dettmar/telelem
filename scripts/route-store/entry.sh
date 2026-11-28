@@ -5,7 +5,8 @@
 #
 #   entry.sh provision|start|boot-validated [main.exs options...]
 #
-# 1. Compile the five store modules from the read-only checkout sources into the
+# 1. Compile the five store modules and the shared lock check (store_lock.ex) from the
+#    read-only checkout sources into the
 #    container's private /tmp (before the lock, so no compiler child inherits it).
 # 2. exec the lock wrapper on /sbx/store, which execs `elixir`, which execs `erl`,
 #    which execs beam.smp: one PID (the container's PID 1) from the wrapper onwards,
@@ -68,6 +69,7 @@ if [ "$mode" = boot-validated ]; then
     /opt/telelem/src/bindings.ex \
     /opt/telelem/src/verified_target.ex \
     /opt/telelem/src/bootstrap.ex \
+    /opt/route-store/store_lock.ex \
     /opt/route-store/boot_check.ex >/dev/null 2>&1 || boot_refuse compile_failed
 else
   elixirc --warnings-as-errors \
@@ -75,7 +77,8 @@ else
     /opt/telelem/src/plan_digest.ex \
     /opt/telelem/src/file_store.ex \
     /opt/telelem/src/revision.ex \
-    /opt/telelem/src/path_policy.ex >&2
+    /opt/telelem/src/path_policy.ex \
+    /opt/route-store/store_lock.ex >&2
 fi
 cd /
 

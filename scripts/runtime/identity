@@ -1,0 +1,97 @@
+#!/bin/bash
+# Host-side identity check of a runtime artifact made by scripts/runtime/build. Shared
+# by scripts/runtime/verify and the foreground launcher (a later change), so there is
+# one implementation. See scripts/runtime/README.md.
+#
+#   scripts/runtime/identity --image-id sha256:HEX64 --commit HEX40 \
+#       --manifest-sha256 HEX64 --out DIR
+#
+# All three pins come from outside DIR. In this order, the first failure decides:
+#   1. DIR is an existing canonical directory holding regular files PROVENANCE and
+#      MANIFEST.sha256 and a directory rt/ (none a symlink).
+#   2. sha256(MANIFEST.sha256) equals --manifest-sha256.
+#   3. rt/ holds only regular files and directories, every name of [A-Za-z0-9._+-],
+#      and nothing in rt/, PROVENANCE or MANIFEST.sha256 has a write bit.
+#   4. The manifest recomputed from DIR (sha256sum of PROVENANCE, then of every rt/
+#      file in C byte order) equals MANIFEST.sha256 byte for byte.
+#   5. PROVENANCE equals, byte for byte, what scripts/runtime/provenance prints now for
+#      --commit and --image-id (which also requires these tools to be that commit's).
+#   6. The image is present locally under exactly --image-id.
+# Every comparison is a byte comparison of files (cmp), never of shell substitutions
+# (which drop trailing newlines and NUL bytes), and every traversal or read failure is a
+# refusal. Only a private temporary directory outside DIR is written, and removed.
+#
+# This establishes identity at the time of the check. It does not freeze DIR: DIR must
+# be trusted, stable staging that nothing untrusted writes until the artifact's use
+# ends (README). It does not establish reproducibility.
+#
+# Exit: 0 (one "rt-identity: ok ..." line); 1 a mismatch ("rt-identity: FAIL ...");
+# 2 usage.
+set -euo pipefail
+
+ME=rt-identity
+die() { printf '%s: %s\n' "$ME" "$*" >&2; exit 2; }
+fail() { printf '%s: FAIL identity: %s\n' "$ME" "$*"; exit 1; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+image_id= commit= manifest_sha256= out=
+while (($#)); do
+  case $1 in
+    --image-id | --commit | --manifest-sha256 | --out)
+      (($# >= 2)) || die "$1 needs a value"
+      v=${1#--}; v=${v//-/_}
+      [[ -z ${!v} ]] || die "$1 given twice"
+      printf -v "$v" '%s' "$2"
+      shift 2 ;;
+    *) die "usage: identity --image-id sha256:HEX64 --commit HEX40 --manifest-sha256 HEX64 --out DIR" ;;
+  esac
+done
+[[ -n $image_id && -n $commit && -n $manifest_sha256 && -n $out ]] ||
+  die "--image-id, --commit, --manifest-sha256 and --out are required"
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "--image-id must be a full local image ID"
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit must be 40 hex"
+[[ $manifest_sha256 =~ ^[0-9a-f]{64}$ ]] || die "--manifest-sha256 must be 64 lowercase hex"
+
+# 1.
+[[ $out == /* && -d $out && ! -L $out ]] || fail "--out is not an existing directory"
+canon=$(realpath -e -- "$out") || fail "cannot resolve --out"
+[[ $canon == "$out" ]] || fail "--out is not canonical"
+rt=$out/rt
+[[ -d $rt && ! -L $rt && -f $out/MANIFEST.sha256 && ! -L $out/MANIFEST.sha256 &&
+   -f $out/PROVENANCE && ! -L $out/PROVENANCE ]] || fail "$out is not a build output"
+
+# 2.
+h=$(sha256sum -- "$out/MANIFEST.sha256") || fail "cannot read MANIFEST.sha256"
+[[ ${h%% *} == "$manifest_sha256" ]] || fail "sha256(MANIFEST.sha256) is not the supplied --manifest-sha256"
+
+# 3.
+odd=$(LC_ALL=C find "$rt" ! -type f ! -type d -print -quit) || fail "cannot traverse rt/"
+[[ -z $odd ]] || fail "rt/ has entries that are not regular files or directories"
+odd=$(LC_ALL=C find "$rt" -name '*[!A-Za-z0-9._+-]*' -print -quit) || fail "cannot traverse rt/"
+[[ -z $odd ]] || fail "rt/ has a name outside [A-Za-z0-9._+-]"
+odd=$(LC_ALL=C find "$rt" "$out/PROVENANCE" "$out/MANIFEST.sha256" -perm /222 -print -quit) ||
+  fail "cannot traverse rt/"
+[[ -z $odd ]] || fail "rt/, PROVENANCE or MANIFEST.sha256 has a write bit"
+
+tmp=$(mktemp -d) || die "cannot create a temporary directory"
+trap 'rm -rf -- "$tmp"' EXIT
+
+# 4.
+(cd "$out" && sha256sum PROVENANCE &&
+   LC_ALL=C find rt -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) >"$tmp/manifest" ||
+  fail "cannot read PROVENANCE or every file of rt/"
+cmp -s -- "$tmp/manifest" "$out/MANIFEST.sha256" || fail "rt/ or PROVENANCE differ from MANIFEST.sha256"
+
+# 5.
+"$HERE/provenance" "$commit" "$image_id" >"$tmp/provenance" || fail "provenance refused for this checkout"
+cmp -s -- "$tmp/provenance" "$out/PROVENANCE" ||
+  fail "PROVENANCE is not the reviewed snapshot (commit, entry sources, pre-BEAM files, tools, Hex) for --commit/--image-id"
+
+# 6.
+command -v docker >/dev/null 2>&1 || fail "docker CLI not found"
+got=$(docker image inspect --format '{{.Id}}' "$image_id" 2>/dev/null) || got=
+[[ $got == "$image_id" ]] || fail "approved image $image_id is not present locally under that exact ID"
+
+echo "$ME: ok manifest $manifest_sha256 (supplied) matches rt/ + PROVENANCE;" \
+  "PROVENANCE = reviewed snapshot of $commit; image $image_id present"

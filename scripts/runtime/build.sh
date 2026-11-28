@@ -7,7 +7,7 @@
 # Fixed container paths (mounted by scripts/runtime/build):
 #   /tools          read-only: scripts/runtime of the checkout (build tooling)
 #   /build/src      writable: `git archive` of the pinned commit (mix.exs, mix.lock, lib)
-#                   plus the digest-checked new files of source-overlay
+#                   plus the commit's entry_src blobs as lib/route_store/*.ex
 #   /build/tarballs writable bind, read here only: the digest-checked prod Hex tarballs
 #   /build/home     writable: HOME (and an empty HEX_HOME) for mix and rebar3
 #   /build/rtapp    must not exist yet: the boot hook app telelem_runtime is built here
