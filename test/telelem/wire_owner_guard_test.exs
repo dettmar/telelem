@@ -19,7 +19,9 @@ defmodule Telelem.WireOwnerGuardTest do
   winning over GO; positive attach by the exact owner pid; the owner's GO
   rechecks at the real entry (token, limit, pinned coordinator, deadline,
   pending stop); cooperative stop at a checkpoint and the forced fence while
-  blocked in a call; supervisor shutdown; the witness as the only releaser of
+  blocked in a call; a fence kill sent after the owner had already exited,
+  reported from the exact `:DOWN` (`:stopped`, not `:killed`); supervisor
+  shutdown; the witness as the only releaser of
   activation (exactly once, to the exact reported guard, never after it
   closed) and its three reports: `:owner_down` only from its own monitor,
   `:activation_never_released`, and `:owner_unknown` when a released guard
@@ -320,6 +322,59 @@ defmodule Telelem.WireOwnerGuardTest do
     owner_gone!(ctx, o)
     {gid, _} = only_grant!(ctx.auth)
     assert_ledger!(ctx, gid, :released)
+  end
+
+  test "fence: an owner already gone when the guard sends its kill is reported from its exact :DOWN, not as killed",
+       ctx do
+    r = start_h!(ctx)
+    greq = idle()
+    grace = 1_000
+    :ok = :sys.suspend(ctx.auth)
+
+    assert {:ok, %{guard: g, owner: o, ref: ref}} =
+             OwnerGuard.start(ctx.sup, gopts(ctx, r, greq, grace_ms: grace))
+
+    # Blocked in its attach, so still up when monitored.
+    await_reserve!(ctx.auth, r.h, o)
+    om = Process.monitor(o)
+    t0 = now()
+    Process.exit(greq, :kill)
+
+    # The guard triggered at some t in [t0, t1] and sent the scoped stop; its
+    # fence min(t, D) + grace lies in [t0 + grace, t1 + grace].
+    await_mailbox!(o, &({:telelem_owner_stop, ref} in &1))
+    t1 = now()
+
+    # Hold the guard before its fence, with a message queued ahead of the
+    # owner's :DOWN: when it next runs, after the fence, it sends its kill
+    # before it takes that :DOWN.
+    true = :erlang.suspend_process(g)
+    assert now() < t0 + grace, "setup took longer than the #{grace} ms grace"
+    send(g, :unrelated)
+    await_mailbox!(g, &(:unrelated in &1))
+
+    # The owner then ends on its own: the attach reply, then the stop at its
+    # post-attach check.
+    :ok = :sys.resume(ctx.auth)
+
+    assert_receive {:telelem_wire, ^o, :primary,
+                    {:ended, {:stopped, :after_attach, :guard_stop}, _}},
+                   @t
+
+    assert_receive {:DOWN, ^om, :process, ^o, :normal}, @t
+    await_mailbox!(g, &Enum.any?(&1, fn m -> match?({:DOWN, _, :process, ^o, :normal}, m) end))
+
+    sleep_until(t1 + grace)
+    true = :erlang.resume_process(g)
+
+    # The kill found no live owner; the exact :DOWN says it exited :normal.
+    assert_receive {:telelem_owner_guard, ^ref, :owner_down, :requester_down, :stopped}, @t
+    assert_receive {:telelem_owner_witness, ^ref, :owner_down, ^o}, @t
+
+    owner_gone!(ctx, o)
+    {gid, _} = only_grant!(ctx.auth)
+    assert_ledger!(ctx, gid, :released)
+    refute_received {:telelem_wire, _, _, {:connect_failed, _, _}}
   end
 
   test "denying coordinator: the GO'd owner's grant attach is refused before any dial", ctx do

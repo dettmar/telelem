@@ -118,10 +118,15 @@ defmodule Telelem.Wire.OwnerGuard do
 
     * guard: `{:telelem_owner_guard, ref, :owner_down, cause, how}` once,
       after the owner monitor's `:DOWN`. `cause` is one of `causes/0`
-      (`:owner_exited` when no trigger came first). `how` is `:exited` (no
-      stop was sent), `:stopped` (it went down after the scoped stop and
-      before the kill; that it stopped *because of* the stop is not proved)
-      or `:killed`. If no `:DOWN` arrives within the second grace the guard
+      (`:owner_exited` when no trigger came first). `how` is taken from that
+      exact `:DOWN` and the guard's own record, never from the kill alone:
+      `:exited` (no stop was sent); `:killed` (the guard had sent its kill
+      and the `:DOWN` reason is `:killed`; an exit with that reason from any
+      other source is not distinguished); or `:stopped` (any other `:DOWN`
+      after the scoped stop: before the kill was sent, or after it with
+      another reason, for example an owner that had already exited when the
+      kill was sent; that it stopped *because of* the stop is not proved).
+      If no `:DOWN` arrives within the second grace the guard
       sends nothing and exits `{:shutdown, :owner_down_unconfirmed}`; its
       link still kills the owner.
     * witness: exactly one of the following, from its own records only,
@@ -703,8 +708,11 @@ defmodule Telelem.Wire.OwnerGuard do
       %{omon: omon, owner: owner, parent: parent} = s
 
       receive do
-        {:DOWN, ^omon, :process, ^owner, _} ->
-          report(s, s.cause, if(s.confirm_by, do: :killed, else: :stopped))
+        {:DOWN, ^omon, :process, ^owner, why} ->
+          # Only what this :DOWN supports: an owner already gone when the
+          # kill was sent shows its own exit reason here, not :killed.
+          how = if s.confirm_by != nil and why == :killed, do: :killed, else: :stopped
+          report(s, s.cause, how)
 
         {:EXIT, ^parent, reason} ->
           stopping(%{s | reason: {:parent, reason}})

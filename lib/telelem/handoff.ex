@@ -144,7 +144,11 @@ defmodule Telelem.Handoff do
        attempt connects only after that. An attempt that must not run
        without this reservation calls `attach_grant(h, id, deadline: d)`
        instead: the same step here, but `{:error, :grant_required}` (no
-       change at all) from a coordinator without `coordinator_grant`.
+       change at all) from a coordinator without `coordinator_grant`, and
+       `{:error, _}` instead of `{:cancel, _}` for any refusal before the
+       caller is registered. An attach handled at or after the deadline
+       registers nothing and ends the request `{:failed, :dispatch_deadline}`
+       in that step.
     2. After connect, `begin_dispatch(h, id, deadline: d)` sends one authorize
        for that grant. Its deferred reply `:ok` is the only send permission,
        given at most once and only for a fresh `{:ok, same_grant}` reply to
@@ -460,9 +464,17 @@ defmodule Telelem.Handoff do
   caller, before anything else: a coordinator without `coordinator_grant`
   (whatever its attempt ids, `[:primary]` included) replies
   `{:error, :grant_required}` and changes nothing (no registration, monitor,
-  trace or reservation). With `coordinator_grant` it behaves exactly as
+  trace or reservation). With `coordinator_grant` it behaves as
   `attach(h, id, deadline: d)`: `{:ok, mref}` only after the authority
-  reserved this attempt's grant for the calling pid.
+  reserved this attempt's grant for the calling pid. One difference:
+  `{:cancel, reason}` is returned only to a caller registered under `id`
+  (now or by an earlier attach). A refusal before the caller is registered
+  is `{:error, reason}`, where `attach/3` would return `{:cancel, reason}`
+  (the attempt already closed: `{:error, :closed}`; the deadline reached:
+  `{:error, :dispatch_deadline}`). So the caller acknowledges with
+  `cleaned/3` only after a `{:cancel, _}`. A deadline refusal before
+  registration (on either attach) records `{:failed, :dispatch_deadline}`
+  in the same step.
   """
   def attach_grant(h, id, opts) when is_list(opts) do
     case deadline_opt(opts, "attach_grant/3") do
@@ -871,8 +883,21 @@ defmodule Telelem.Handoff do
   def handle_call({:attach, _id, _deadline, :grant}, _from, %{grant: nil} = s),
     do: {:reply, {:error, :grant_required}, s}
 
-  def handle_call({:attach, id, deadline, :grant}, from, s),
-    do: handle_call({:attach, id, deadline}, from, s)
+  # Otherwise the attach/3 step, except that a cancellation answered in this
+  # step to a caller not already registered under `id` (a refusal before
+  # registering it: the attempt already closed, or the deadline reached) is
+  # `{:error, reason}`. So attach_grant/3's `{:cancel, _}` always means the
+  # caller is (or was) registered under `id`. Deferred replies follow a
+  # registration and are unchanged.
+  def handle_call({:attach, id, deadline, :grant}, {pid, _} = from, s) do
+    registered = match?(%{pid: ^pid}, s.attempts[id])
+
+    case handle_call({:attach, id, deadline}, from, s) do
+      {:reply, {:cancel, r}, s} when not registered -> {:reply, {:error, r}, s}
+      {:stop, why, {:cancel, r}, s} when not registered -> {:stop, why, {:error, r}, s}
+      other -> other
+    end
+  end
 
   def handle_call({:attach, id, deadline}, {pid, _} = from, s) do
     case Map.fetch(s.attempts, id) do
@@ -1505,7 +1530,13 @@ defmodule Telelem.Handoff do
         {:reply, {:error, :deadline_required}, s}
 
       past_deadline?(s) ->
-        {:reply, {:cancel, :dispatch_deadline}, s}
+        # Not registered. The outcome the deadline timer would record is
+        # recorded now (closing the attempt :never_registered), so no later
+        # acknowledgement of the unregistered id can turn it into :no_winner.
+        s
+        |> trace({:grant_deadline, id, s.grant.phase})
+        |> then(&set_outcome(&1, ended(&1, :dispatch_deadline)))
+        |> then(&reply_finalize({:cancel, :dispatch_deadline}, &1))
 
       true ->
         s = put(s, id, %{a | pid: pid, mon: Process.monitor(pid)})
