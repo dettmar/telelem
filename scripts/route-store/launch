@@ -8,6 +8,9 @@
 #   scripts/route-store/start --store HOST_DIR --tenant T --route R
 #   scripts/route-store/boot-validated --store HOST_DIR --boot BOOT_DIR \
 #       --image-id sha256:HEX64 --manifest-sha256 HEX64 --tenant T --route R
+#   scripts/route-store/boot-artifact --store HOST_DIR --boot BOOT_DIR --out OUT \
+#       --image-id sha256:HEX64 --commit HEX40 --artifact-sha256 HEX64 \
+#       --boot-sha256 HEX64 --tenant T --route R
 #
 # Optional on all: --container-name NAME (default: unique telelem-route-store-*).
 # Harness only (start): --harness-control attaches stdin for the lifecycle suite; see
@@ -64,10 +67,86 @@
 # launcher (stderr "route-store:") for usage, host-side precondition or missing
 # prerequisite, before any container starts.
 #
-# Stopping: SIGTERM or SIGINT to this process is forwarded by the attached docker
-# client (--sig-proxy) to the BEAM, which stops the store cleanly and exits 0. Killing
-# this client with SIGKILL does NOT stop the container: the writer keeps running and
-# keeps the store locked until `docker stop|kill NAME`. Supervise by container name.
+# Stopping (provision, start, boot-validated): SIGTERM or SIGINT to this process is
+# forwarded by the attached docker client (--sig-proxy) to the BEAM, which stops the
+# store cleanly and exits 0. boot-artifact promises less. After RouteStore.Foreground
+# installed its handler (after init reported started), SIGTERM only requests an orderly
+# stop: startup can still refuse (its own exit status) before the request is consumed,
+# and if FileStore.stop/1 fails there is no "stopped" event (exit 1). While the VM runs
+# but before that handler is installed, OTP's default handling applies (init:stop; it
+# may exit 0 with no event). Nothing is promised for a signal before the BEAM starts
+# (pre-BEAM shell, lock wrapper) or for SIGINT.
+# In every mode, killing this client with SIGKILL does NOT stop the container: the
+# writer keeps running and keeps the store locked until `docker stop|kill NAME`.
+# Supervise by container name.
+#
+# boot-artifact (M2a, TEL-015) starts the compiled runtime artifact's foreground store
+# entry (scripts/runtime/README.md, "Compiled foreground store entry"): the container
+# runs the artifact's code only, through the pinned pre-BEAM files, with no compiler and
+# no checkout source. It opens, fetches and holds a provisioned store; it never
+# provisions, writes records, listens, serves or dials. Host side, before any container
+# and in this order (first failure: exit 2, one "route-store:" line on stderr):
+#   0. TELELEM_IMAGE is not set (checked with the mode, before any argument).
+#   1. Closed argv: each flag once, every value non-empty; --image-id a full image ID;
+#      --commit 40 hex; --artifact-sha256 (the artifact identity, sha256 of
+#      OUT/MANIFEST.sha256) and --boot-sha256 (sha256 of BOOT_DIR/manifest.json) are
+#      separate pins, each 64 lowercase hex, and must differ; --tenant and --route are
+#      ids that do not start with "-" (they become erl -s arguments).
+#   2. HOST_DIR, BOOT_DIR and OUT pass the host directory rule below (OUT is outside
+#      the checkout, as scripts/runtime/build requires) and none overlaps another.
+#   3. The docker CLI is present; the approved image is present locally under exactly
+#      --image-id and declares no VOLUME paths; the lock wrapper is executable.
+#   4. git is present and --commit is a commit of this checkout; then
+#      BOOT_DIR/manifest.json is a regular file with SHA-256 --boot-sha256 (early
+#      refusal only; RouteStore.BootCheck.inputs/1 checks the boot inputs in the VM).
+#   5. scripts/runtime/identity and scripts/runtime/provenance are byte-identical to
+#      their blobs at --commit (so the shared check below is that commit's; provenance
+#      checks every other tool), then
+#      scripts/runtime/identity --image-id --commit --manifest-sha256 <--artifact-sha256>
+#      --out OUT: the one shared identity implementation (digest, file kinds and names,
+#      no write bits, recomputed manifest, PROVENANCE = the reviewed snapshot of
+#      --commit, image present). Its report goes to stderr; stdout stays the VM's.
+#   6. The pre-BEAM files: the "prebeam" lines of OUT/PROVENANCE are exactly PREBEAM
+#      below, in order, each naming the file's blob at --commit; and each of the four
+#      host files that is mounted (artifact_entry.sh, boot_mounts.sh, inetrc and the
+#      lock wrapper) is a canonical regular file whose bytes equal that blob (cmp).
+#   7. No bind source (OUT/rt, OUT/PROVENANCE, OUT/MANIFEST.sha256, the four pre-BEAM
+#      files, BOOT_DIR, HOST_DIR) contains a comma, a double quote or a control
+#      character (each would change the --mount option list).
+# Then one foreground `docker run --rm`, by image ID with --pull never, --init=false
+# (the entry requires beam.smp to be PID 1), --network none, a read-only rootfs, no
+# /tmp, --cap-drop ALL, no-new-privileges, the caller's uid/gid, --workdir /,
+# --no-healthcheck, --log-driver none, ENTRYPOINT replaced by /usr/bin/env -i with
+# exactly PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8
+# ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0 (artifact_entry.sh pins
+# the resulting environment), and the closed BootCheck :artifact mount set, each a
+# non-recursive, private bind:
+#   read-only  OUT/rt, OUT/PROVENANCE, OUT/MANIFEST.sha256 -> /opt/artifact/...;
+#              the three pre-BEAM files -> /opt/route-store/...; the lock wrapper ->
+#              /opt/lock/with-route-store-lock; BOOT_DIR -> /sbx/boot
+#   writable   HOST_DIR -> /sbx/store only
+# The container command is `/bin/sh /opt/route-store/artifact_entry.sh TENANT ROUTE
+# BOOT_SHA256 ARTIFACT_SHA256 COMMIT`, which repeats the mount, env, resolver and
+# artifact checks before erl (refusal: exit 5, "route-store: boot refused: entry_*").
+#
+# boot-artifact readiness and limits:
+#   - The only readiness signal is the JSON "ready" event on stdout. It means "store
+#     open under the lock" and nothing more: it carries listener "none" and serving
+#     "not_authorized" and authorizes no serving, binding or startup. Exit 0 is never
+#     readiness (see foreground.ex). Exit statuses as above, plus 6 runtime refused and
+#     1 internal or store_down (foreground.ex).
+#   - Startup deadline: none here. This launcher execs the docker client, so it cannot
+#     bound the time to "ready" without becoming a supervisor (read stdout, keep a
+#     timer, `docker kill NAME` on expiry, since killing the client does not stop the
+#     container). The VM bounds only its own wait for init (about 10 s, then exit 6
+#     boot_not_started); a boot that never reaches RouteStore.Foreground.main/1 is not
+#     bounded. The caller must pass --container-name, key readiness on "ready" and
+#     apply its own deadline by container name.
+#   - Stable staging: every check above is at one moment. A read-only bind does not
+#     freeze host bytes; OUT, BOOT_DIR and the checkout's pre-BEAM files must be
+#     trusted, stable staging that nothing untrusted writes until the VM exits.
+#     artifact_entry.sh rechecks the mounted bytes before erl, and the VM corroborates
+#     them after load; neither makes the host copy immutable.
 set -euo pipefail
 
 ME=route-store
@@ -78,18 +157,56 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 WRAP="$ROOT/scripts/with-route-store-lock"
 SRC=(ops/boundary.ex ops/plan_digest.ex ops/file_store.ex route/revision.ex sandbox/path_policy.ex)
 BOOT_SRC=(sandbox/id.ex sandbox/bindings.ex sandbox/verified_target.ex sandbox/bootstrap.ex)
+# boot-artifact: the files run before the artifact VM, as scripts/runtime/provenance
+# lists them ("prebeam" lines, in this order), relative to the checkout.
+PREBEAM=(scripts/route-store/artifact_entry.sh scripts/route-store/boot_mounts.sh
+         scripts/route-store/inetrc scripts/with-route-store-lock)
 
-(($# >= 1)) || die "usage: launch provision|start|boot-validated --store HOST_DIR ..."
+(($# >= 1)) || die "usage: launch provision|start|boot-validated|boot-artifact --store HOST_DIR ..."
 mode=$1
 shift
 case $mode in
   provision | start) IMAGE="${TELELEM_IMAGE:-telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0}" ;;
-  boot-validated) [[ ! -v TELELEM_IMAGE ]] || die "TELELEM_IMAGE is not used by boot-validated; pass --image-id" ;;
-  *) die "unknown mode '$mode' (provision|start|boot-validated)" ;;
+  boot-validated | boot-artifact)
+    [[ ! -v TELELEM_IMAGE ]] || die "TELELEM_IMAGE is not used by $mode; pass --image-id" ;;
+  *) die "unknown mode '$mode' (provision|start|boot-validated|boot-artifact)" ;;
 esac
 
-store= name= harness=0 pass=() boot= image_id= msha= tenant= route=
-if [[ $mode == boot-validated ]]; then
+store= name= harness=0 pass=() boot= image_id= msha= tenant= route= out= commit= asha= bsha=
+idre='^[a-zA-Z0-9_-]{1,64}$'
+if [[ $mode == boot-artifact ]]; then
+  # Closed argv: each flag once, every value non-empty, nothing passed through.
+  while (($#)); do
+    case $1 in
+      --store) v=store ;;
+      --boot) v=boot ;;
+      --out) v=out ;;
+      --image-id) v=image_id ;;
+      --commit) v=commit ;;
+      --artifact-sha256) v=asha ;;
+      --boot-sha256) v=bsha ;;
+      --tenant) v=tenant ;;
+      --route) v=route ;;
+      --container-name) v=name ;;
+      --manifest-sha256) die "boot-artifact takes separate pins: --artifact-sha256 and --boot-sha256" ;;
+      *) die "boot-artifact takes only --store --boot --out --image-id --commit --artifact-sha256 --boot-sha256 --tenant --route [--container-name]" ;;
+    esac
+    (($# >= 2)) && [[ -n $2 ]] || die "$1 needs a non-empty value"
+    [[ -z ${!v} ]] || die "$1 given twice"
+    printf -v "$v" '%s' "$2"
+    shift 2
+  done
+  [[ -n $store && -n $boot && -n $out && -n $image_id && -n $commit && -n $asha && -n $bsha &&
+     -n $tenant && -n $route ]] ||
+    die "boot-artifact needs --store, --boot, --out, --image-id, --commit, --artifact-sha256, --boot-sha256, --tenant and --route"
+  [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "--image-id must be a full local image ID (sha256:<64 hex>)"
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "--commit must be 40 lowercase hex"
+  [[ $asha =~ ^[0-9a-f]{64}$ ]] || die "--artifact-sha256 must be 64 lowercase hex"
+  [[ $bsha =~ ^[0-9a-f]{64}$ ]] || die "--boot-sha256 must be 64 lowercase hex"
+  [[ $asha != "$bsha" ]] || die "--artifact-sha256 and --boot-sha256 are separate pins and must differ"
+  [[ $tenant =~ $idre && $route =~ $idre && $tenant != -* && $route != -* ]] ||
+    die "--tenant and --route must be ids [a-zA-Z0-9_-]{1,64} not starting with '-'"
+elif [[ $mode == boot-validated ]]; then
   # Closed argv: each flag once, nothing passed through unchecked.
   while (($#)); do
     case $1 in
@@ -159,25 +276,37 @@ host_dir() { # FLAG PATH
   done
 }
 host_dir --store "$store"
-if [[ $mode == boot-validated ]]; then
+if [[ $mode == boot-validated || $mode == boot-artifact ]]; then
   host_dir --boot "$boot"
   if under "$boot" "$store" || under "$store" "$boot"; then
     die "--boot must not overlap --store: $boot"
   fi
 fi
+if [[ $mode == boot-artifact ]]; then
+  host_dir --out "$out"
+  for x in "$store" "$boot"; do
+    if under "$out" "$x" || under "$x" "$out"; then
+      die "--out must not overlap --store or --boot: $out"
+    fi
+  done
+fi
 
 # --- prerequisites ---------------------------------------------------------------------
 command -v docker >/dev/null 2>&1 || die "docker CLI not found"
-if [[ $mode == boot-validated ]]; then
+if [[ $mode == boot-validated || $mode == boot-artifact ]]; then
   got=$(docker image inspect --format '{{.Id}}' "$image_id" 2>/dev/null) || got=
   [[ $got == "$image_id" ]] || die "approved image $image_id is not present locally under that exact ID"
   vols=$(docker image inspect --format '{{json (index .Config "Volumes")}}' "$image_id" 2>/dev/null) ||
     die "cannot read the VOLUME configuration of approved image $image_id"
   [[ $vols == null || $vols == '{}' ]] ||
-    die "approved image $image_id declares VOLUME paths; boot-validated refuses images that add volumes"
+    die "approved image $image_id declares VOLUME paths; $mode refuses images that add volumes"
   IMAGE=$image_id
-  srcs=("${SRC[@]}" "${BOOT_SRC[@]}")
-  [[ -f $HERE/boot_check.ex ]] || die "missing $HERE/boot_check.ex"
+  if [[ $mode == boot-validated ]]; then
+    srcs=("${SRC[@]}" "${BOOT_SRC[@]}")
+    [[ -f $HERE/boot_check.ex ]] || die "missing $HERE/boot_check.ex"
+  else
+    srcs=() # no checkout source is mounted: the artifact carries the compiled code
+  fi
 else
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "runner image $IMAGE not found (scripts/setup)"
   srcs=("${SRC[@]}")
@@ -187,17 +316,91 @@ for f in "${srcs[@]}"; do
   [[ -f $ROOT/lib/telelem/$f ]] || die "missing source lib/telelem/$f"
 done
 
+# add_bind SRC DST [ro]: one non-recursive, private bind mount (boot-validated,
+# boot-artifact).
+bmounts=()
+add_bind() {
+  local opt="type=bind,source=$1,target=$2"
+  [[ $1 != *[,\"]* && $1 != *[[:cntrl:]]* ]] ||
+    die "mount source contains a comma, a double quote or a control character: $1"
+  [[ ${3-} == ro ]] && opt+=",readonly"
+  bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")
+}
+
+if [[ $mode == boot-artifact ]]; then
+  # blob_at PATH: the object ID of PATH at --commit, only if it is a blob (a file).
+  blob_at() {
+    local o t
+    o=$(git -C "$ROOT" rev-parse --verify --quiet "$commit:$1") || return 1
+    t=$(git -C "$ROOT" cat-file -t "$o") || return 1
+    [[ $t == blob ]] || return 1
+    printf '%s\n' "$o"
+  }
+  # same_as_commit PATH: ROOT/PATH is a canonical regular file whose bytes equal PATH's
+  # blob at --commit (a byte comparison, every stage's status checked).
+  same_as_commit() {
+    local p=$1 f=$ROOT/$1 o canon
+    [[ -f $f && ! -L $f ]] || die "$p is not a regular file in this checkout"
+    canon=$(realpath -e -- "$f") || die "cannot resolve $f"
+    [[ $canon == "$f" ]] || die "$f is not canonical (resolves to $canon)"
+    o=$(blob_at "$p") || die "$p is not a file at commit $commit"
+    git -C "$ROOT" cat-file blob "$o" | cmp -s -- - "$f" ||
+      die "$p differs from its blob at commit $commit"
+  }
+  command -v git >/dev/null 2>&1 || die "git not found"
+  c=$(git -C "$ROOT" rev-parse --verify --quiet "$commit^{commit}") || c=
+  [[ $c == "$commit" ]] || die "--commit $commit is not a commit of this checkout"
+
+  # Early boot-manifest pin check (the VM's BootCheck.inputs/1 is the real check).
+  bm=$boot/manifest.json
+  [[ -f $bm && ! -L $bm ]] || die "--boot has no regular manifest.json: $boot"
+  # Hashed from stdin: sha256sum escapes a file-name argument that holds a backslash.
+  h=$(sha256sum <"$bm") || die "cannot read $bm"
+  [[ $h == "$bsha  -" ]] || die "sha256($bm) is not the supplied --boot-sha256"
+
+  # The shared identity check, run only as --commit's own bytes.
+  same_as_commit scripts/runtime/identity
+  same_as_commit scripts/runtime/provenance
+  "$ROOT/scripts/runtime/identity" --image-id "$image_id" --commit "$commit" \
+    --manifest-sha256 "$asha" --out "$out" >&2 ||
+    die "artifact identity refused for --out $out (scripts/runtime/identity)"
+
+  # The pre-BEAM files: OUT/PROVENANCE declares exactly PREBEAM, each at its --commit
+  # blob, and the host copies that are mounted are those bytes.
+  want=
+  for p in "${PREBEAM[@]}"; do
+    o=$(blob_at "$p") || die "$p is not a file at commit $commit"
+    want+="prebeam $p $o"$'\n'
+  done
+  got=$(grep -E '^prebeam ' -- "$out/PROVENANCE") || die "OUT/PROVENANCE has no prebeam lines"
+  [[ $got$'\n' == "$want" ]] ||
+    die "the prebeam lines of OUT/PROVENANCE are not exactly this launcher's pre-BEAM files at $commit"
+  for p in "${PREBEAM[@]}"; do same_as_commit "$p"; done
+  [[ "$ROOT/${PREBEAM[3]}" == "$WRAP" && -x $WRAP ]] || die "the lock wrapper is not $WRAP"
+
+  add_bind "$out/rt" /opt/artifact/rt ro
+  add_bind "$out/PROVENANCE" /opt/artifact/PROVENANCE ro
+  add_bind "$out/MANIFEST.sha256" /opt/artifact/MANIFEST.sha256 ro
+  add_bind "$ROOT/${PREBEAM[0]}" /opt/route-store/artifact_entry.sh ro
+  add_bind "$ROOT/${PREBEAM[1]}" /opt/route-store/boot_mounts.sh ro
+  add_bind "$ROOT/${PREBEAM[2]}" /opt/route-store/inetrc ro
+  add_bind "$WRAP" /opt/lock/with-route-store-lock ro
+  add_bind "$boot" /sbx/boot ro
+  add_bind "$store" /sbx/store
+  exec docker run --rm --pull never --log-driver none --name "$name" --label telelem.route-store="$mode" \
+    --sig-proxy=true --init=false \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" --workdir / --no-healthcheck \
+    "${bmounts[@]}" \
+    --entrypoint /usr/bin/env \
+    "$IMAGE" -i \
+    PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 \
+    ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0 \
+    /bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit"
+fi
+
 if [[ $mode == boot-validated ]]; then
   [[ -f $HERE/boot_mounts.sh ]] || die "missing $HERE/boot_mounts.sh"
-  # add_bind SRC DST [ro]: one non-recursive, private bind mount.
-  bmounts=()
-  add_bind() {
-    local opt="type=bind,source=$1,target=$2"
-    [[ $1 != *[,\"]* && $1 != *[[:cntrl:]]* ]] ||
-      die "mount source contains a comma, a double quote or a control character: $1"
-    [[ ${3-} == ro ]] && opt+=",readonly"
-    bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")
-  }
   for f in "${srcs[@]}"; do add_bind "$ROOT/lib/telelem/$f" "/opt/telelem/src/$(basename "$f")" ro; done
   add_bind "$HERE" /opt/route-store ro
   add_bind "$WRAP" /opt/lock/with-route-store-lock ro
