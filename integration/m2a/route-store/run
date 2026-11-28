@@ -333,19 +333,25 @@ d = json.loads(sys.argv[1])
 v = eval(sys.argv[2], {"d": d})
 print("null" if v is None else v)' "$1" "$2" 2>/dev/null || echo "<unparsable>"
 }
+# TELELEM_IMAGE (if set) selects the local runner image for the whole suite. Case 8 pins
+# that image's ID and passes it as --image-id; the launcher refuses TELELEM_IMAGE in
+# boot-validated, so every ordinary boot-validated client runs with it unset.
+BV_ENV=(env -u TELELEM_IMAGE)
 PROV_ARGS=(--tenant local --route chat --deployments a,b --preferred a
   --fallback-on-refusal true --deadline-ms 5000 --max-attempts 2)
 
-# run_cmd NAME provision|start STORE ARGS... : foreground, synchronous, bounded. Sets RC,
-# OUT (stdout) and ERR (stderr). A run that exceeds the bound is a FAIL. Its client is
-# then SIGKILLed through its supervisor and its container is removed (owned_cid, full
-# ID).
+# run_cmd NAME provision|start|boot-validated STORE ARGS... : foreground, synchronous,
+# bounded. Sets RC, OUT (stdout) and ERR (stderr). A run that exceeds the bound is a
+# FAIL. Its client is then SIGKILLed through its supervisor and its container is removed
+# (owned_cid, full ID). boot-validated runs with TELELEM_IMAGE unset (BV_ENV), unless
+# BV_TELELEM_IMAGE is set, which is passed as TELELEM_IMAGE (the refusal case).
 run_cmd() {
-  local n mode=$2 store=$3
+  local n mode=$2 store=$3 pre=()
   cname "$1" "$mode" "$store"
   n=$CNAME
   shift 3
-  spawn "$n" -- "$RS/$mode" --container-name "$n" --store "$store" "$@" >"$BASE/out" 2>"$BASE/err" </dev/null ||
+  [[ $mode == boot-validated ]] && pre=("${BV_ENV[@]}" ${BV_TELELEM_IMAGE+"TELELEM_IMAGE=$BV_TELELEM_IMAGE"})
+  spawn "$n" -- "${pre[@]}" "$RS/$mode" --container-name "$n" --store "$store" "$@" >"$BASE/out" 2>"$BASE/err" </dev/null ||
     abort "$mode ($n) not started: $WHY"
   if ! sup_wait "$n"; then
     bad "$mode ($n) did not exit within ${T}s"
@@ -761,15 +767,32 @@ STUB
   ck "launch: the image is the approved ID, followed by -i and the fixed env list" \
     "$at ${a[*]:at+1:9}" \
     "$at -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LANG=C.UTF-8 ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0 /bin/sh /opt/route-store/entry.sh boot-validated"
+  lrun STUB_VOLS=null -- "${BVL[@]}" --tenant local
+  ck "launch: a repeated flag is refused (exit 2), no docker run" \
+    "$rc $(grep -c -- '--tenant given twice' "$d/err") ${#a[@]}" "2 1 0"
+  lrun STUB_VOLS=null -- boot-validated --store "$d/store" --boot "$d/boot" --image-id "$img" \
+    --manifest-sha256 "$(printf 'b%.0s' {1..64})" --tenant '' --tenant local --route chat
+  ck "launch: a flag repeated after an empty first value is refused (exit 2), no docker run" \
+    "$rc $(grep -c -- '--tenant given twice' "$d/err") ${#a[@]}" "2 1 0"
+  lrun STUB_VOLS=null -- "${BVL[@]:0:${#BVL[@]}-2}" --container-name '' --container-name telelem-rs-lsel
+  ck "launch: --container-name repeated after an empty first value is refused (exit 2), no docker run" \
+    "$rc $(grep -c -- '--container-name given twice' "$d/err") ${#a[@]}" "2 1 0"
+  lrun STUB_VOLS=null TELELEM_IMAGE=x -- "${BVL[@]}"
+  ck "launch: TELELEM_IMAGE set is refused in boot-validated (exit 2), no docker run" \
+    "$rc $(grep -c 'TELELEM_IMAGE is not used' "$d/err") ${#a[@]}" "2 1 0"
   lrun STUB_VOLS=null -- boot-validated --store "$d/store" --boot "$d/b,x" --image-id "$img" \
     --manifest-sha256 "$(printf 'b%.0s' {1..64})" --tenant local --route chat
   ck "launch: a mount source with a comma is refused (exit 2), no docker run" \
     "$rc $(grep -c 'contains a comma' "$d/err") ${#a[@]}" "2 1 0"
-  # Legacy start: the same argv shape as before boot-validated existed (-v binds, image
-  # then /bin/sh entry.sh start ...).
+  # Legacy start: the argv shape from before boot-validated existed (-v binds, image
+  # then /bin/sh entry.sh start ...), now with the four sandbox sources added.
   lrun -- start --store "$d/store" --tenant local --route chat --container-name telelem-rs-lsel
-  ck "launch start (unchanged): -v binds only, no --mount/--entrypoint/--no-healthcheck" \
-    "$rc $(printf '%s\n' "${a[@]}" | grep -cx -e '--mount' -e '--entrypoint' -e '--no-healthcheck') $(printf '%s\n' "${a[@]}" | grep -cx -- -v)" "0 0 8"
+  ck "launch start: -v binds only, no --mount/--entrypoint/--no-healthcheck" \
+    "$rc $(printf '%s\n' "${a[@]}" | grep -cx -e '--mount' -e '--entrypoint' -e '--no-healthcheck') $(printf '%s\n' "${a[@]}" | grep -cx -- -v)" "0 0 12"
+  # main.exs references RouteStore.BootCheck in every mode, so start also mounts the
+  # sandbox sources that entry.sh compiles with boot_check.ex.
+  ck "launch start: the nine store and sandbox sources are mounted read-only" \
+    "$(printf '%s\n' "${a[@]}" | grep -cE "^$ROOT/lib/telelem/(ops/(boundary|plan_digest|file_store)|route/revision|sandbox/(path_policy|id|bindings|verified_target|bootstrap))\.ex:/opt/telelem/src/[a-z_]+\.ex:ro\$")" 9
   ck "launch start (unchanged): ends with the image, /bin/sh entry.sh start and its args" \
     "${a[*]: -8}" "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0 /bin/sh /opt/route-store/entry.sh start --tenant local --route chat"
   ((fails > 100)) && fails=100
@@ -1077,11 +1100,12 @@ lr() { # NAME EXPECTED_STDERR_FRAGMENT ARGS... (env may be prefixed by the calle
     "$RC $(grep -cF -- "$frag" <<<"$ERR") $(if ps_ids "name=^${CNAME}\$"; then echo "${IDS:-none}"; else echo "lookup failed"; fi) $(snapshot "$BS")" \
     "2 1 none $before"
 }
-lr bv-tag "full local image ID" --image-id "$IMAGE" --tenant local --route chat
+# A fixed tag, never the suite's image selector (TELELEM_IMAGE may itself be a full ID).
+lr bv-tag "full local image ID" --image-id telelem-mix:not-an-image-id --tenant local --route chat
 lr bv-unknown "not present locally" --image-id "sha256:$(printf '1%.0s' {1..64})" --tenant local --route chat
 lr bv-harness "takes only" "${BV[@]}" --harness-control
 lr bv-dup "given twice" "${BV[@]}" --tenant local
-TELELEM_IMAGE=x lr bv-envimg "TELELEM_IMAGE is not used" "${BV[@]}"
+BV_TELELEM_IMAGE=x lr bv-envimg "TELELEM_IMAGE is not used" "${BV[@]}"
 mkdir -m 700 "$BS/inner"
 run_cmd bv-overlap boot-validated "$BS" --boot "$BS/inner" --manifest-sha256 "$GOODSHA" "${BV[@]}"
 expect "launcher refuses a boot dir inside the store (exit 2)" "$RC $(grep -c 'must not overlap --store' <<<"$ERR")" "2 1"
@@ -1094,7 +1118,7 @@ d="$BASE/w-bv1"
 mkdir "$d" && mkfifo "$d/out"
 exec {WOUT}<>"$d/out"
 WIN=
-spawn "$WNAME" -- "$RS/boot-validated" --container-name "$WNAME" --store "$BS" --boot "$GOOD" \
+spawn "$WNAME" -- "${BV_ENV[@]}" "$RS/boot-validated" --container-name "$WNAME" --store "$BS" --boot "$GOOD" \
   --manifest-sha256 "$GOODSHA" "${BV[@]}" </dev/null >&"$WOUT" 2>"$d/err" || abort "boot-validated writer not started: $WHY"
 event
 expect "boot-validated ready: mode, rev 1, manifest digest, deployments a,b" \

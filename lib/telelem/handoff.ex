@@ -144,7 +144,11 @@ defmodule Telelem.Handoff do
        attempt connects only after that. An attempt that must not run
        without this reservation calls `attach_grant(h, id, deadline: d)`
        instead: the same step here, but `{:error, :grant_required}` (no
-       change at all) from a coordinator without `coordinator_grant`.
+       change at all) from a coordinator without `coordinator_grant`, and
+       `{:error, _}` instead of `{:cancel, _}` for any refusal before the
+       caller is registered. An attach handled at or after the deadline
+       registers nothing and ends the request `{:failed, :dispatch_deadline}`
+       in that step.
     2. After connect, `begin_dispatch(h, id, deadline: d)` sends one authorize
        for that grant. Its deferred reply `:ok` is the only send permission,
        given at most once and only for a fresh `{:ok, same_grant}` reply to
@@ -298,13 +302,14 @@ defmodule Telelem.Handoff do
       `{:error, :duplicate}` (the requester) or `{:error, :not_requester}`.
       A coordinator without the option answers `{:error, :no_activation}`.
 
-  `activate/2` is the requester's wait. It is bounded by the absolute `s`
+  `activate/2` is the requester's wait. It takes the coordinator's exact
+  local pid only (no name or registry is resolved, so no callback runs
+  before the bounded wait). It is bounded by the absolute `s`
   (`:gen_server.receive_response/2` with `{:abs, s}`, then a clock check
   after the reply: a reply observed at `now >= s` is not used), never kills
   the coordinator, never waits for a `:DOWN` and never retries. Before
   submission it returns `{:error, :activation_expired}` (`now >= s`) or
-  `{:error, :handoff_down}` (a local pid not alive, or a name resolving to
-  no process); neither sent anything.
+  `{:error, :handoff_down}` (the pid not alive); neither sent anything.
   After submission, anything but a reply checked before `s` (a timeout, the
   coordinator's exit for any reason, `:noproc` included, or a reply
   observed at or after `s`) is `{:error, :unconfirmed}`: ingress may or may
@@ -525,9 +530,12 @@ defmodule Telelem.Handoff do
 
   @doc """
   Requester only, `activation_limit` only: activates an inactive coordinator
-  (see "Activation"). `limit` is exactly the coordinator's
-  `:activation_limit`; a non-integer, or one more than 4_294_966_295 ms
-  ahead of now, raises `ArgumentError` before any message is sent.
+  (see "Activation"). `h` must be the coordinator's exact local pid: a name
+  (atom, `{:global, _}`, `{:via, _, _}`, `{name, node}`), a remote pid or any
+  other term raises `ArgumentError` before anything is resolved or sent.
+  `limit` is exactly the coordinator's `:activation_limit`; a non-integer,
+  or one more than 4_294_966_295 ms ahead of now, raises `ArgumentError`
+  before any message is sent.
 
   Results:
 
@@ -536,9 +544,8 @@ defmodule Telelem.Handoff do
     * `{:error, :activation_expired}`: `now >= limit`, either here before
       sending (nothing was sent) or at the coordinator's check (it stopped).
       Not active, nothing published.
-    * `{:error, :handoff_down}`: before sending, `h` was a local pid that
-      was not alive (or a name that resolved to no process); nothing was
-      submitted.
+    * `{:error, :handoff_down}`: before sending, the pid `h` was not alive;
+      nothing was submitted.
     * `{:error, :unconfirmed}`: submitted, and no reply was received and
       checked before `limit`: a timeout, the coordinator's exit for any
       reason (`:noproc` included), or a reply observed at or after `limit`.
@@ -558,31 +565,25 @@ defmodule Telelem.Handoff do
   real-time guarantee: the caller may be scheduled after `limit`, and is
   then told `:unconfirmed`, never a decision.
   """
-  def activate(h, limit) when is_integer(limit) do
+  def activate(h, limit) when is_pid(h) and node(h) == node() and is_integer(limit) do
     in_range!(limit, "activate/2")
 
     cond do
       # Known non-submission only: nothing has been sent in either branch.
+      # A dead local pid stays dead, so `false` proves non-submission; a
+      # coordinator dying after this check is reported :unconfirmed
+      # (conservative). No name is resolved: nothing runs before the wait.
       System.monotonic_time(:millisecond) >= limit -> {:error, :activation_expired}
-      not submittable?(h) -> {:error, :handoff_down}
+      not Process.alive?(h) -> {:error, :handoff_down}
       true -> await_activation(:gen_server.send_request(h, {:activate, limit}), limit)
     end
   end
 
+  def activate(_h, limit) when is_integer(limit),
+    do: raise(ArgumentError, "activate/2 handoff must be a local pid")
+
   def activate(_h, other),
     do: raise(ArgumentError, "activate/2 limit must be an integer, got: #{inspect(other)}")
-
-  # Before the request: is there anything it could be submitted to? A dead
-  # local pid stays dead, so `false` proves non-submission. A name resolving
-  # to no process likewise. Anything else is submitted (a coordinator dying
-  # after this check is then reported :unconfirmed, conservatively).
-  defp submittable?(h) do
-    case GenServer.whereis(h) do
-      nil -> false
-      pid when is_pid(pid) and node(pid) == node() -> Process.alive?(pid)
-      _remote -> true
-    end
-  end
 
   # After submission. The bound is the absolute `limit`, handed to OTP as
   # `{:abs, limit}` so the remaining time is computed at the wait, after the
@@ -640,9 +641,17 @@ defmodule Telelem.Handoff do
   caller, before anything else: a coordinator without `coordinator_grant`
   (whatever its attempt ids, `[:primary]` included) replies
   `{:error, :grant_required}` and changes nothing (no registration, monitor,
-  trace or reservation). With `coordinator_grant` it behaves exactly as
+  trace or reservation). With `coordinator_grant` it behaves as
   `attach(h, id, deadline: d)`: `{:ok, mref}` only after the authority
-  reserved this attempt's grant for the calling pid.
+  reserved this attempt's grant for the calling pid. One difference:
+  `{:cancel, reason}` is returned only to a caller registered under `id`
+  (now or by an earlier attach). A refusal before the caller is registered
+  is `{:error, reason}`, where `attach/3` would return `{:cancel, reason}`
+  (the attempt already closed: `{:error, :closed}`; the deadline reached:
+  `{:error, :dispatch_deadline}`). So the caller acknowledges with
+  `cleaned/3` only after a `{:cancel, _}`. A deadline refusal before
+  registration (on either attach) records `{:failed, :dispatch_deadline}`
+  in the same step.
   """
   def attach_grant(h, id, opts) when is_list(opts) do
     case deadline_opt(opts, "attach_grant/3") do
@@ -1167,8 +1176,21 @@ defmodule Telelem.Handoff do
   def handle_call({:attach, _id, _deadline, :grant}, _from, %{grant: nil} = s),
     do: {:reply, {:error, :grant_required}, s}
 
-  def handle_call({:attach, id, deadline, :grant}, from, s),
-    do: handle_call({:attach, id, deadline}, from, s)
+  # Otherwise the attach/3 step, except that a cancellation answered in this
+  # step to a caller not already registered under `id` (a refusal before
+  # registering it: the attempt already closed, or the deadline reached) is
+  # `{:error, reason}`. So attach_grant/3's `{:cancel, _}` always means the
+  # caller is (or was) registered under `id`. Deferred replies follow a
+  # registration and are unchanged.
+  def handle_call({:attach, id, deadline, :grant}, {pid, _} = from, s) do
+    registered = match?(%{pid: ^pid}, s.attempts[id])
+
+    case handle_call({:attach, id, deadline}, from, s) do
+      {:reply, {:cancel, r}, s} when not registered -> {:reply, {:error, r}, s}
+      {:stop, why, {:cancel, r}, s} when not registered -> {:stop, why, {:error, r}, s}
+      other -> other
+    end
+  end
 
   def handle_call({:attach, id, deadline}, {pid, _} = from, s) do
     case Map.fetch(s.attempts, id) do
@@ -1844,7 +1866,13 @@ defmodule Telelem.Handoff do
         {:reply, {:error, :deadline_required}, s}
 
       past_deadline?(s) ->
-        {:reply, {:cancel, :dispatch_deadline}, s}
+        # Not registered. The outcome the deadline timer would record is
+        # recorded now (closing the attempt :never_registered), so no later
+        # acknowledgement of the unregistered id can turn it into :no_winner.
+        s
+        |> trace({:grant_deadline, id, s.grant.phase})
+        |> then(&set_outcome(&1, ended(&1, :dispatch_deadline)))
+        |> then(&reply_finalize({:cancel, :dispatch_deadline}, &1))
 
       true ->
         s = put(s, id, %{a | pid: pid, mon: Process.monitor(pid)})

@@ -191,7 +191,10 @@ defmodule Telelem.Serve.HTTP do
     * **Fixed responses** (`responses/0`): one of a closed table of statuses
       and fixed JSON bodies, with `content-type: application/json`,
       `cache-control: no-store, no-transform` and `connection: close`, sent
-      with `Plug.Conn.send_resp/3`. The body never carries diagnostics, a
+      with `Plug.Conn.send_resp/3`. The 405 also carries `allow: POST`;
+      every 401 (a missing or repeated `authorization` header, or Ingress's
+      `:unauthenticated`) carries the same `www-authenticate: Bearer`
+      (`fixed_headers/1`). No header or body carries diagnostics, a
       disposition's private part, the auth input or request data. A missing
       route and a foreign tenant (`{:ingress, :no_route}`) get the same
       `:not_found` as an unknown path.
@@ -276,6 +279,21 @@ defmodule Telelem.Serve.HTTP do
     {"connection", "close"}
   ]
 
+  # Fixed, request-independent protocol headers some fixed statuses require
+  # (RFC 9110 §15.5.6 `allow` on 405; §11.6.1 a challenge on 401). The
+  # challenge names only the scheme the stock SDK sends (`Authorization:
+  # Bearer <key>`): no realm, no `error` parameter, because this adapter
+  # never inspects `auth_input` and Ingress's opaque authentication callback
+  # decides, so a missing header and a refused credential answer the same.
+  @extra_headers %{
+    method_not_allowed: [{"allow", "POST"}],
+    unauthenticated: [{"www-authenticate", "Bearer"}]
+  }
+
+  if Map.keys(@extra_headers) -- Map.keys(@responses) != [] do
+    raise CompileError, description: "extra headers for a code outside the fixed table"
+  end
+
   @stream_headers [
     {"content-type", "text/event-stream; charset=utf-8"},
     {"cache-control", "no-cache, no-transform"},
@@ -289,8 +307,15 @@ defmodule Telelem.Serve.HTTP do
   @spec responses() :: %{atom() => {100..599, binary()}}
   def responses, do: @responses
 
-  @doc "The exact header list of every fixed response."
-  def fixed_headers, do: @fixed_headers
+  @doc """
+  The exact header list of the fixed response for `code` (a key of
+  `responses/0`): the common content-type, cache-control and connection
+  headers, then `allow: POST` for `:method_not_allowed` and
+  `www-authenticate: Bearer` for `:unauthenticated`, nothing more.
+  """
+  @spec fixed_headers(atom()) :: [{binary(), binary()}]
+  def fixed_headers(code) when is_map_key(@responses, code),
+    do: @fixed_headers ++ Map.get(@extra_headers, code, [])
 
   @doc "The exact header list of the stream response."
   def stream_headers, do: @stream_headers
@@ -575,7 +600,9 @@ defmodule Telelem.Serve.HTTP do
   defp respond(conn, code) do
     {status, body} = Map.fetch!(@responses, code)
 
-    case contained(fn -> Plug.Conn.send_resp(owned(conn, @fixed_headers), status, body) end) do
+    headers = fixed_headers(code)
+
+    case contained(fn -> Plug.Conn.send_resp(owned(conn, headers), status, body) end) do
       {:returned, %Plug.Conn{state: :sent} = sent} -> sent
       _ -> abort!()
     end

@@ -2,7 +2,7 @@
 
 This builds and checks an offline, compiled OTP runtime artifact for `telelem`. It boots that artifact with plain `erl`, with no listener. After every dependency has started, a compiled step owned by the serving code contains OTP `ssl`'s own logger state, and the boot fails closed if that state is not the pinned one.
 
-The artifact also carries a compiled, listener-free foreground store entry (`RouteStore.Foreground`, below) and its pinned pre-BEAM entry script. This directory is still **not** a launcher: nothing here starts that entry, takes the route-store lock, starts the gateway or authorizes startup. The host launcher that will start it is a separate later change. Nothing opens a socket, does a TLS handoff or calls a provider.
+The artifact also carries a compiled, listener-free foreground store entry (`RouteStore.Foreground`, below) and its pinned pre-BEAM entry script. This directory is still **not** a launcher: nothing here starts that entry, takes the route-store lock, starts the gateway or authorizes startup. The host launcher that starts it is `scripts/route-store/launch boot-artifact` (its header documents argv, host pins and mounts). Nothing opens a socket, does a TLS handoff or calls a provider.
 
 ```sh
 IMG=sha256:6ca63bb1d9663e289550cefe7861b4f28ee9d670a8164b4591a6729dd4db6dc5   # approved runner image ID
@@ -113,9 +113,9 @@ These are post-start observations, one VM per run. **No bootstrap-silence claim 
 
 **Host stability and non-attestation.** The runs show how this image behaves on this host's Docker daemon and kernel at the time of the run. They do not attest the host, the daemon or the image (the image is identified only by its local ID). They are not evidence for another host or a later daemon or kernel. Rerun `verify` where the artifact will run.
 
-## Compiled foreground store entry (inputs only; not wired)
+## Compiled foreground store entry
 
-These are the in-container and in-VM halves of a future `boot-artifact` launcher mode. They open, fetch and stop a provisioned store. They do not provision, write records, listen or serve.
+These are the in-container and in-VM halves of the `boot-artifact` launcher mode (`scripts/route-store/launch`). They open, fetch and stop a provisioned store. They do not provision, write records, listen or serve.
 
 - **Pre-BEAM (`scripts/route-store/artifact_entry.sh`, a `prebeam` file).** Arguments: `TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT`. The boot-input manifest digest and the artifact identity are separate arguments. Its steps, in order, all before `erl`:
   1. The mount boundary, using builtins only (`boot_mounts.sh` with `rs_profile artifact`). The read-only mounts are `/opt/artifact/{rt,PROVENANCE,MANIFEST.sha256}` (nothing else of OUT, so no `work/` or verifier scratch), `/opt/route-store/{artifact_entry.sh,boot_mounts.sh,inetrc}`, the lock wrapper and `/sbx/boot`. The only writable mount is `/sbx/store`. There is **no `/tmp`**.
@@ -152,7 +152,7 @@ These are the in-container and in-VM halves of a future `boot-artifact` launcher
 
   Other messages, including other monitors' DOWNs, stay queued and change nothing. **No FileStore call and no route-record access happen before the gates.** The lock wrapper itself opened the store directory earlier.
 - **Readiness.** `ready` means only "store open under the lock", with `listener:"none"` and `serving:"not_authorized"`. Exit 0 proves none of that. The decision is not atomic. A mailbox and liveness check reads one moment, and a SIGTERM (its stop message is sent asynchronously) or a store exit can arrive just after it. The loop then handles that event, so `ready` may be followed at once by `stopped` or `store_down`. No check here can make readiness atomic against future signals. A SIGTERM before the handler swap goes to OTP's `init:stop`, which may exit 0 with no event. A boot that never reaches `main/1` is not bounded inside the VM. The supervisor must key readiness on `ready` and apply its own startup deadline.
-- **Shared lock check.** `RouteStore.StoreLock` is now also what `main.exs` uses, with the same argv, message and exit 4. `entry.sh` compiles it in every mode.
+- **Shared lock check.** `RouteStore.StoreLock` is now also what `main.exs` uses, with the same argv, message and exit 4. `entry.sh` compiles it in every mode, together with `boot_check.ex` (the shared `main.exs` references both). `boot_check.ex` is an `entry_src` file; its header comment still says it is compiled for boot-validated only, and is left as is so that its blob stays the one already pinned.
 
 ## Historical artifacts (cand4)
 
@@ -169,4 +169,4 @@ cand4 (identity `af78765b52174c9f87944a9af09b822378894f1a85d1283978364a3c94bdee3
 - **Not reproducible byte for byte:** see "Identity and reproducibility" above.
 - **Protocols and ERTS:** protocols are not consolidated. ERTS comes from the image, not the artifact.
 - **Trust:** the Docker daemon and the image are trusted.
-- **Not covered:** the host foreground launcher (its argv, host pins, mounts and the `prebeam` blob comparison), any run of the foreground entry, startup authorization, TLS and listeners.
+- **Not covered:** any real run of `launch boot-artifact` (ordinary tests check only its argv and host-directory refusals with a fake docker and its mounts, pre-BEAM list and environment statically, `test/route_store/launch_test.exs`), any run of the foreground entry, startup authorization, TLS and listeners.

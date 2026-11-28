@@ -25,9 +25,24 @@ defmodule RouteStore.LaunchTest do
 
   defp base(store, boot, out) do
     [
-      "--store", store, "--boot", boot, "--out", out, "--image-id", @img,
-      "--commit", @commit, "--artifact-sha256", @asha, "--boot-sha256", @bsha,
-      "--tenant", "t1", "--route", "r1"
+      "--store",
+      store,
+      "--boot",
+      boot,
+      "--out",
+      out,
+      "--image-id",
+      @img,
+      "--commit",
+      @commit,
+      "--artifact-sha256",
+      @asha,
+      "--boot-sha256",
+      @bsha,
+      "--tenant",
+      "t1",
+      "--route",
+      "r1"
     ]
   end
 
@@ -43,7 +58,7 @@ defmodule RouteStore.LaunchTest do
 
   # Run the boot-artifact command with a fake docker first on PATH. Returns
   # {status, output, docker_called?}.
-  defp run(d, args, env \\ []) do
+  defp run(d, args, env) do
     fake = Path.join(d, "fakebin")
     File.mkdir_p!(fake)
     marker = Path.join(d, "docker-called")
@@ -53,7 +68,8 @@ defmodule RouteStore.LaunchTest do
 
     {out, status} =
       System.cmd(@command, args,
-        env: Map.merge(%{"PATH" => "#{fake}:/usr/bin:/bin", "TELELEM_IMAGE" => nil}, Map.new(env)),
+        env:
+          Map.merge(%{"PATH" => "#{fake}:/usr/bin:/bin", "TELELEM_IMAGE" => nil}, Map.new(env)),
         stderr_to_stdout: true
       )
 
@@ -102,11 +118,16 @@ defmodule RouteStore.LaunchTest do
 
   # Host directories outside the checkout (the launcher refuses any overlap with it).
   defp host_dirs(d) do
-    root = Path.join(System.tmp_dir!(), "telelem-launch-test-#{System.unique_integer([:positive])}")
+    root =
+      Path.join(System.tmp_dir!(), "telelem-launch-test-#{System.unique_integer([:positive])}")
+
     on_exit(fn -> File.rm_rf!(root) end)
 
     for n <- ~w(store boot out), do: File.mkdir_p!(Path.join(root, n))
-    for p <- [root | Enum.map(~w(store boot out), &Path.join(root, &1))], do: File.chmod!(p, 0o700)
+
+    for p <- [root | Enum.map(~w(store boot out), &Path.join(root, &1))],
+        do: File.chmod!(p, 0o700)
+
     _ = d
     {Path.join(root, "store"), Path.join(root, "boot"), Path.join(root, "out")}
   end
@@ -158,9 +179,12 @@ defmodule RouteStore.LaunchTest do
     assert length(Regex.scan(~r/^  add_bind /m, block)) == map_size(binds)
 
     launch = File.read!(@launch)
-    assert launch =~ ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
+
+    assert launch =~
+             ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
 
     [run] = Regex.run(~r/exec docker run .*?artifact_entry\.sh [^\n]*\n/s, block)
+
     for flag <- ~w(--rm --init=false --read-only --no-healthcheck --sig-proxy=true),
         do: assert(run =~ flag, flag)
 

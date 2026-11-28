@@ -254,6 +254,9 @@ defmodule Telelem.Serve.HTTPTest do
     log = Transport.log(sock)
     assert log.recvs == []
     assert_fixed!(log.out, :unauthenticated)
+    # The same challenge as a missing header: the credential is not judged here.
+    assert count(log.out, "\r\nwww-authenticate: Bearer\r\n") == 1
+    refute log.out =~ "AUTH-MARKER"
   end
 
   test "missing route, foreign tenant and an unknown path give byte-identical responses", ctx do
@@ -329,6 +332,11 @@ defmodule Telelem.Serve.HTTPTest do
       log = Transport.log(sock)
       assert log.recvs == [], inspect(code)
       assert_fixed!(log.out, code)
+      # Literal wire lines, independent of `fixed_headers/1`.
+      assert log.out =~ "\r\nallow: POST\r\n" == (code == :method_not_allowed), inspect(code)
+
+      assert log.out =~ "\r\nwww-authenticate: Bearer\r\n" == (code == :unauthenticated),
+             inspect(code)
     end
 
     refute_received {:authenticate, _}
@@ -471,6 +479,37 @@ defmodule Telelem.Serve.HTTPTest do
       assert {"HTTP/1.1 200 OK", _, body} = split(Transport.log(sock).out)
       refute body =~ "0\r\n\r\n"
       refute body =~ "HTTP/1.1 5"
+      assert slot_keys() == []
+    end
+  end
+
+  test "marker written locally but no coordinator done: abort; header and marker once, no terminator, no second status",
+       ctx do
+    # The `:aborted` shapes `Requester` returns after a successful marker
+    # write and `:ok` report when `{:done, _}` is not observed.
+    ev = %{header: :ok, terminal: :written, chunks: 0, report: {:sent, :ok}}
+
+    for why <- [
+          :outcome_not_observed,
+          :handoff_down,
+          {:outcome, {:incomplete, :terminal_deadline}}
+        ] do
+      runner = fn _cfg, _auth, rd, {w, st}, _o ->
+        {:ok, _} = rd.(4096, 1_000)
+        {:ok, st} = w.header(st)
+        {:ok, _} = w.chunk(st, @marker)
+        {:aborted, why, ev, %{}}
+      end
+
+      sock = Transport.new([@body])
+      res = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
+      assert {:error, %Aborted{message: "telelem response aborted"}} = res, inspect(why)
+      log = Transport.log(sock)
+      assert {"HTTP/1.1 200 OK", _, body} = split(log.out)
+      assert body == chunk(@marker), inspect(why)
+      assert count(log.out, "HTTP/1.") == 1
+      refute body =~ "0\r\n\r\n"
+      assert Enum.all?(log.sends, &match?({:ok, _}, &1))
       assert slot_keys() == []
     end
   end
@@ -640,17 +679,35 @@ defmodule Telelem.Serve.HTTPTest do
     conn = prior.(Adapter.conn(test, [], hdrs(3, auth: nil)))
     HTTP.serve(conn, ctx.opts, runner)
     assert_receive {:adapter, :send_resp, 0, 401, headers, body}
-    assert headers == HTTP.fixed_headers()
+    assert headers == HTTP.fixed_headers(:unauthenticated)
+    assert {"www-authenticate", "Bearer"} in headers
     assert {401, body} == HTTP.responses().unauthenticated
     refute_received :hook_ran
   end
 
   test "the fixed table is closed and pristine; init refuses unnormalized paths and unknown options",
        ctx do
+    base = [
+      {"content-type", "application/json"},
+      {"cache-control", "no-store, no-transform"},
+      {"connection", "close"}
+    ]
+
     for {code, {status, body}} <- HTTP.responses() do
       assert is_atom(code) and status in 400..599
       assert body == ~s({"error":"#{code}"})
+
+      extra =
+        case code do
+          :method_not_allowed -> [{"allow", "POST"}]
+          :unauthenticated -> [{"www-authenticate", "Bearer"}]
+          _ -> []
+        end
+
+      assert HTTP.fixed_headers(code) == base ++ extra, inspect(code)
     end
+
+    assert_raise FunctionClauseError, fn -> HTTP.fixed_headers(:nope) end
 
     for p <- ["", "/", "v1", "/v1/", "//v1", "/v1//x", "/v1/./x", "/v1/../x", "/v1/%2e", "/v1 x"] do
       assert_raise ArgumentError, fn -> HTTP.init(primary: ctx.cfg, path: p) end
@@ -757,7 +814,7 @@ defmodule Telelem.Serve.HTTPTest do
     assert got == body
     # Bandit adds content-length and vary (compression negotiation) to a
     # send_resp; nothing else is added and no request id is sent.
-    want = HTTP.fixed_headers() ++ [{"content-length", "#{byte_size(body)}"}]
+    want = HTTP.fixed_headers(code) ++ [{"content-length", "#{byte_size(body)}"}]
     assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
     refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" end)
   end
