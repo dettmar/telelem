@@ -55,11 +55,14 @@ defmodule RouteStore.SuperviseTest do
       args: fn -> {:ok, opts} end,
       argv_ok: fn -> true end,
       gate: fn -> :ok end,
+      bind: fn -> :ok end,
       artifact_ok: fn -> :ok end,
       trusted_dir: fn -> :ok end,
       lock: fn -> lock end,
       boot: fn -> {:ok, summary} end,
-      pending_stop: fn -> nil end,
+      pending_stop: &F.pending_stop/0,
+      pending_down: &F.pending_down?/2,
+      alive: &Process.alive?/1,
       store_start: fn -> {:ok, self()} end,
       monitor: fn pid -> Process.monitor(pid) end,
       store_fetch: fn -> {:ok, %{revision: rev, last_plan_digest: r["last_plan_digest"]}} end,
@@ -67,7 +70,9 @@ defmodule RouteStore.SuperviseTest do
       os_pid: fn -> "1" end
     }
 
-    assert {:opened, %{ready: ready, ref: ref}} = F.sequence(io)
+    # Through the pre-bind step (G3, the bind step) and the final decision, as the VM.
+    assert {:opened, %{ready: ready, ref: ref} = ctx} = F.sequence(io)
+    assert F.ready_decision(ctx, io) == {:publish, ready}
     Process.demonitor(ref)
     line = JSON.encode!(ready)
 
