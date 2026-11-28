@@ -1,0 +1,35 @@
+{
+  "artifact_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "boot": {
+    "deployments": [
+      "a",
+      "b"
+    ],
+    "downstream_cert_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "fixture_ca_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "manifest_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "tenant_id": "t1"
+  },
+  "commit": "cccccccccccccccccccccccccccccccccccccccc",
+  "event": "ready",
+  "listener": "none",
+  "mode": "boot_artifact",
+  "os_pid": "1",
+  "record": {
+    "deadline_ms": 5000,
+    "deployments": [
+      "a",
+      "b"
+    ],
+    "digest": "ebcde1e2915fb5f9cabcc63c97a2d57c8928a6aa9530d38774e700094ecd8774",
+    "fallback_on_refusal": true,
+    "last_plan_digest": null,
+    "max_attempts": 2,
+    "preferred": "a",
+    "rev": 1,
+    "route_id": "r1"
+  },
+  "runtime": "gate_pass",
+  "serving": "not_authorized",
+  "tenant_id": "t1"
+}

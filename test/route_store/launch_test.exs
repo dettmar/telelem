@@ -25,9 +25,24 @@ defmodule RouteStore.LaunchTest do
 
   defp base(store, boot, out) do
     [
-      "--store", store, "--boot", boot, "--out", out, "--image-id", @img,
-      "--commit", @commit, "--artifact-sha256", @asha, "--boot-sha256", @bsha,
-      "--tenant", "t1", "--route", "r1"
+      "--store",
+      store,
+      "--boot",
+      boot,
+      "--out",
+      out,
+      "--image-id",
+      @img,
+      "--commit",
+      @commit,
+      "--artifact-sha256",
+      @asha,
+      "--boot-sha256",
+      @bsha,
+      "--tenant",
+      "t1",
+      "--route",
+      "r1"
     ]
   end
 
@@ -43,7 +58,7 @@ defmodule RouteStore.LaunchTest do
 
   # Run the boot-artifact command with a fake docker first on PATH. Returns
   # {status, output, docker_called?}.
-  defp run(d, args, env \\ []) do
+  defp run(d, args, env) do
     fake = Path.join(d, "fakebin")
     File.mkdir_p!(fake)
     marker = Path.join(d, "docker-called")
@@ -53,7 +68,8 @@ defmodule RouteStore.LaunchTest do
 
     {out, status} =
       System.cmd(@command, args,
-        env: Map.merge(%{"PATH" => "#{fake}:/usr/bin:/bin", "TELELEM_IMAGE" => nil}, Map.new(env)),
+        env:
+          Map.merge(%{"PATH" => "#{fake}:/usr/bin:/bin", "TELELEM_IMAGE" => nil}, Map.new(env)),
         stderr_to_stdout: true
       )
 
@@ -102,11 +118,16 @@ defmodule RouteStore.LaunchTest do
 
   # Host directories outside the checkout (the launcher refuses any overlap with it).
   defp host_dirs(d) do
-    root = Path.join(System.tmp_dir!(), "telelem-launch-test-#{System.unique_integer([:positive])}")
+    root =
+      Path.join(System.tmp_dir!(), "telelem-launch-test-#{System.unique_integer([:positive])}")
+
     on_exit(fn -> File.rm_rf!(root) end)
 
     for n <- ~w(store boot out), do: File.mkdir_p!(Path.join(root, n))
-    for p <- [root | Enum.map(~w(store boot out), &Path.join(root, &1))], do: File.chmod!(p, 0o700)
+
+    for p <- [root | Enum.map(~w(store boot out), &Path.join(root, &1))],
+        do: File.chmod!(p, 0o700)
+
     _ = d
     {Path.join(root, "store"), Path.join(root, "boot"), Path.join(root, "out")}
   end
@@ -131,6 +152,61 @@ defmodule RouteStore.LaunchTest do
     refused(d, put(a, "--out", Path.join(out, "absent")), "--out is not an existing directory")
     File.chmod!(out, 0o770)
     refused(d, a, "--out is group- or other-writable")
+  end
+
+  ## opt-in supervised start: launcher argv only (the supervisor's own checks are
+  ## integration/m2a/route-store-supervise/selftest, a host-run no-daemon suite)
+
+  test "boot-artifact refuses a malformed --startup-deadline-ms before any docker call",
+       %{tmp_dir: d} do
+    a = base("/nonexistent/s", "/nonexistent/b", "/nonexistent/o")
+    int = "--startup-deadline-ms must be an integer 1..3600000"
+
+    for {args, text} <- [
+          {a ++ ["--startup-deadline-ms", "0"], int},
+          {a ++ ["--startup-deadline-ms", "3600001"], int},
+          {a ++ ["--startup-deadline-ms", "1.5"], int},
+          {a ++ ["--startup-deadline-ms", "05"], int},
+          {a ++ ["--startup-deadline-ms", "-5"], int},
+          {a ++ ["--startup-deadline-ms", ""], "--startup-deadline-ms needs a non-empty value"},
+          {a ++ ["--startup-deadline-ms", "9", "--startup-deadline-ms", "9"],
+           "--startup-deadline-ms given twice"},
+          # No caller-supplied cidfile: each supervised run makes its own.
+          {a ++ ["--startup-deadline-ms", "9", "--cidfile", "/x/cid"], "boot-artifact takes only"}
+        ] do
+      refused(d, args, text)
+    end
+  end
+
+  test "the internal preflight takes no deadline and keeps every refusal" do
+    args = ["boot-artifact-preflight" | base("/nonexistent/s", "/n/b", "/n/o")]
+    deadline = ["--startup-deadline-ms", "9"]
+
+    {out, status} =
+      System.cmd(@launch, args ++ deadline,
+        env: %{"TELELEM_IMAGE" => nil},
+        stderr_to_stdout: true
+      )
+
+    assert status == 2
+
+    assert out ==
+             "route-store: --startup-deadline-ms is not an option of the internal preflight\n"
+
+    {out, status} =
+      System.cmd(@launch, args, env: %{"TELELEM_IMAGE" => "x"}, stderr_to_stdout: true)
+
+    assert status == 2 and out =~ "TELELEM_IMAGE is not used by boot-artifact"
+  end
+
+  test "supervised: argv checks, then exec of the supervisor with the preflight argv" do
+    text = File.read!(@launch)
+
+    assert text =~
+             ~s|    exec python3 -I "$HERE/supervise" --t0-cs "$t0" --startup-ms "$sdl" -- \\\n      "$HERE/launch" boot-artifact-preflight "${fwd[@]}"\n|
+
+    # Every boot-artifact flag but the deadline is forwarded verbatim.
+    assert text =~ ~s|    [[ $v == sdl ]] \|\| fwd+=("$1" "$2")\n|
   end
 
   ## static agreement with the pinned in-container side
@@ -158,9 +234,20 @@ defmodule RouteStore.LaunchTest do
     assert length(Regex.scan(~r/^  add_bind /m, block)) == map_size(binds)
 
     launch = File.read!(@launch)
-    assert launch =~ ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
 
-    [run] = Regex.run(~r/exec docker run .*?artifact_entry\.sh [^\n]*\n/s, block)
+    assert launch =~
+             ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
+
+    # One argv: exec'd unsupervised, or handed (NUL-separated) to the supervisor by the
+    # internal preflight; the supervisor's only change is `--cidfile PATH` after `run`.
+    [run] = Regex.run(~r/^  drun=\(run .*?artifact_entry\.sh [^\n]*\)\n/ms, block)
+    assert block =~ ~s|\n  exec docker "${drun[@]}"\nfi|
+
+    assert block =~
+             ~s|"$out" "$tenant" "$route" "$commit" "$asha" "$bsha" -- "${drun[@]}"\n    exit 0\n|
+
+    refute run =~ "--cidfile"
+
     for flag <- ~w(--rm --init=false --read-only --no-healthcheck --sig-proxy=true),
         do: assert(run =~ flag, flag)
 
@@ -188,8 +275,8 @@ defmodule RouteStore.LaunchTest do
   end
 
   test "boot-artifact passes exactly artifact_entry.sh's pinned environment" do
-    [_, run] = Regex.run(~r/"\$IMAGE" -i \\\n(.*?)\/bin\/sh /s, artifact_block())
-    vars = run |> String.replace("\\\n", " ") |> String.split()
+    [_, run] = Regex.run(~r/"\$IMAGE" -i\n(.*?)\/bin\/sh /s, artifact_block())
+    vars = String.split(run)
 
     # The shell adds PWD=/ (--workdir /); artifact_entry.sh pins the digest of the result.
     entries = Enum.sort(["PWD=/" | vars])
