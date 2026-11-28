@@ -581,7 +581,7 @@ defmodule Telelem.HandoffActivationTest do
     assert [:ingress, :terminal] = kinds!(ctx.store, "late-reply")
   end
 
-  test "after submission any exit, :noproc included, is :unconfirmed; only a dead pid before sending is :handoff_down",
+  test "after submission any exit, :noproc included, is :unconfirmed; only a dead pid before sending is :handoff_down; a name or remote pid raises unresolved and unsent",
        ctx do
     test = self()
     s = now() + 30_000
@@ -620,8 +620,35 @@ defmodule Telelem.HandoffActivationTest do
     h = r.h
     refute_received {:trace, _, :send, _, ^h}
 
-    # A name that resolves to no process: not submitted either.
-    assert {:error, :handoff_down} = Handoff.activate(:telelem_no_such_handoff, s)
+    # Exact local pid only: a name of any form, a remote pid or another term
+    # raises before anything is resolved or sent. The registered probe and
+    # the :via callbacks would report any lookup or send.
+    probe = spawn(fn -> receive do: (m -> send(test, {:probe_got, m})) end)
+    on_exit(fn -> Process.exit(probe, :kill) end)
+    name = :"telelem_activation_probe_#{System.unique_integer([:positive])}"
+    true = Process.register(probe, name)
+    remote = remote_pid()
+    assert node(remote) != node()
+
+    for h <- [
+          name,
+          {name, node()},
+          {:global, name},
+          {:via, __MODULE__.ViaProbe, test},
+          remote,
+          :telelem_no_such_handoff,
+          make_ref(),
+          nil
+        ] do
+      assert_raise ArgumentError, "activate/2 handoff must be a local pid", fn ->
+        Handoff.activate(h, s)
+      end
+    end
+
+    refute_received {:via_probe, _}
+    # The probe's first message is the barrier: nothing was sent to it.
+    send(probe, :barrier)
+    assert_receive {:probe_got, :barrier}, @t
   end
 
   # ── casts ───────────────────────────────────────────────────────────────
@@ -1003,6 +1030,13 @@ defmodule Telelem.HandoffActivationTest do
 
   # ── misc ────────────────────────────────────────────────────────────────
 
+  # A pid of a node this one is not connected to (pure term construction:
+  # NEW_PID_EXT with a SMALL_ATOM_UTF8_EXT node). Nothing is ever sent to it.
+  defp remote_pid do
+    n = "telelem_absent@nohost"
+    :erlang.binary_to_term(<<131, 88, 119, byte_size(n), n::binary, 1::32, 0::32, 1::32>>)
+  end
+
   defp idle do
     pid = spawn(fn -> receive do: (:never -> :ok) end)
     on_exit(fn -> Process.exit(pid, :kill) end)
@@ -1023,4 +1057,20 @@ defmodule Telelem.HandoffActivationTest do
   end
 
   defp now, do: System.monotonic_time(:millisecond)
+end
+
+defmodule Telelem.HandoffActivationTest.ViaProbe do
+  @moduledoc false
+  # A `:via` registry that only reports use to the key (the test pid).
+  import Kernel, except: [send: 2]
+
+  def whereis_name(test), do: report(test, :whereis_name, :undefined)
+  def send(test, _msg), do: report(test, :send, self())
+  def register_name(test, _pid), do: report(test, :register_name, :no)
+  def unregister_name(test), do: report(test, :unregister_name, :ok)
+
+  defp report(test, what, result) do
+    Kernel.send(test, {:via_probe, what})
+    result
+  end
 end
