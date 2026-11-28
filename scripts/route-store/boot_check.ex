@@ -1,5 +1,6 @@
 # Boot-input preflight for `scripts/route-store/launch boot-validated` (M2a, TEL-014/015
-# local slice). Compiled by entry.sh, in the writer container only, for that mode;
+# local slice). Compiled by entry.sh, in the writer container only, in every mode (the
+# shared main.exs references this module; only boot-validated calls it);
 # test/route_store/boot_check_test.exs loads this file directly.
 #
 # Every check returns :ok / {:ok, _} or {:error, code}, where code is an atom from the
@@ -15,8 +16,12 @@
 #               from the pinned ERL_INETRC path (entry.sh pinned its bytes pre-boot).
 #   mounts/1    /proc/self/mountinfo: no propagation tags, a read-only rootfs, the
 #               exact closed set of application mounts below /opt and /sbx (all
-#               read-only except the store at /sbx/store), and only docker's standard
-#               mounts elsewhere. entry.sh already ran the same policy before any BEAM
+#               read-only except the store at /sbx/store), and every other mount point
+#               on a fixed path list with a fixed mode rule (@std_any, @std_ro, /sys
+#               read-only, below /proc read-only or bound from /null). Only mount point,
+#               read-only flag and (below /proc) bind root are checked, not fstype,
+#               source or other options, so this does not establish that those mounts
+#               are docker's own. entry.sh already ran the same policy before any BEAM
 #               (boot_mounts.sh); this is the writer's runtime recheck. The tables are
 #               shared by test: app_mounts/0, std_mounts/0 must equal boot_mounts.sh's,
 #               and both give the same verdict on the test's mountinfo cases.
