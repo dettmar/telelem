@@ -176,6 +176,71 @@ defmodule Telelem.Handoff do
   `:reserved`, `:authorizing`, `:authorized`, `:refused`, `:abandoned`),
   never the grant token, op id or a raw authority reply.
 
+  ## Receipts (opt-in: `receipts: [store:, producer:, store_mode:, meta:]`)
+
+  Off by default; without it nothing is published and every shape above is
+  unchanged. It requires `coordinator_grant` and `terminal_ack: true`.
+
+    * `store`: the local pid of the `Telelem.Receipts.Store` the trusted
+      setup chose for this request (from its start or supervisor), pinned
+      independently of `producer`. The expected store is never derived from
+      the handle.
+    * `producer`: the handle resolved beforehand with
+      `Telelem.Receipts.Store.producer/1`. The coordinator never calls,
+      monitors or waits on the store. As the last step of `init/1`, right
+      before it opens its writer, it checks once with
+      `Telelem.Receipts.Producer.binding/2` (ETS reads only) that the handle
+      is exactly the canonical handle in the pinned store's binding
+      descriptor, and that the store's **actual** mode equals `meta.mode` and
+      its actual `max_pending <= 256`, `max_retained <= 1024` and
+      `max_event_bytes <= 512` (the §2 ceilings). Any other handle (another
+      store's, even of the same mode; an altered copy; one whose store has
+      exited) is `{:bad_option, :receipts}`. If the store exits after this
+      check, the coordinator keeps the same writer, its later records drop as
+      `:store_down`, and the request is unaffected; it never rebinds to
+      another store. The pin is trusted: the check does not identify the code
+      of the pinned process.
+    * `store_mode`: the trusted configuration's statement of the store's
+      mode; it must equal `meta.mode` (and so the store's actual mode).
+    * `meta`: exactly `receipt_meta/1` of the trusted `Prepared` value
+      (`tenant_id`, gateway `request_id`, `route_rev`, `deployment_id` of the
+      primary, `mode`).
+
+  The coordinator opens exactly one `Telelem.Receipts.Writer` (it is the only
+  owner) at the end of `init/1` and keeps the advanced writer after every
+  publication result, so a failed publication leaves a sequence gap that
+  later records declare. Publication is one synchronous ETS insert that never
+  waits on the store; its result never changes the request. Events, in
+  sequence order (attempt `1` with the primary's deployment for `dispatch`
+  and `commit`; attempt `0`, deployment `none` for the others):
+
+    1. `ingress` (exposure `none`) at start.
+    2. `dispatch` (`possible`) immediately after the one permission reply,
+       before any trace or observer work; the deadline check stays right
+       before the reply.
+    3. `commit` (`possible`) once, when the stream commits: before the first
+       chunk is forwarded, or, for a finish-first commit, after the marker and
+       the winner's decision were sent.
+    4. `authority_down` only while no outcome is reached, including an
+       authorized terminal that still awaits its write acknowledgement.
+    5. `terminal` once, immediately before the outcome is sent to the
+       requester, with that outcome's kind. `done` therefore means only a
+       local marker-write acknowledgement processed before the deadline.
+
+  Exposure of `authority_down` and `terminal` is `possible` exactly when the
+  dispatch permission was released, else `none`; it is not taken from the
+  ledger or from what was published. No `connect_refused` is ever inferred,
+  and usage stays unknown (`Telelem.Receipts.Receipt`). An exception raised
+  while publishing disables this request's evidence for good (no later
+  record, in particular no terminal), so its receipt can never read
+  complete. `terminate/2` publishes nothing. Status and report carry only
+  `receipts: :recording | :disabled`; the trace carries `{:receipt, kind,
+  :ok | :dropped | :rejected | :fault}`.
+
+  Known gap: a coordinator killed between a release (the permission reply,
+  or the marker) and the record that follows it leaves that record missing
+  and no terminal: the receipt is incomplete, never false-complete.
+
   ## Charges: a local, conservative hint
 
   The handoff never refunds anything. The **admission authority's ledger is
@@ -247,6 +312,27 @@ defmodule Telelem.Handoff do
   (`terminal_ack: true` only) is not a success: `{:outcome, {:done, _}}` is
   emitted only after the requester's confirmed write.
 
+  ## Diagnostics (`format_status/1`)
+
+  OTP's `format_status/1` projection covers exactly the status map OTP
+  hands it: `:sys.get_status/1`'s formatted `"State"` and `"Logged events"`,
+  and the `state`, `last_message`, `reason` (without its stacktrace) and
+  `log` fields of the `{gen_server, terminate}` error report. It is a total
+  allowlist that keeps the map's keys: `state` becomes fixed categories
+  (phase, outcome kind, terminal/downstream kind, authority, authorization,
+  observer, grant phase, receipts state), booleans and counts (attempts by
+  flag, unreported events); `message` only its kind (`{:call, :finish}`,
+  `:down`, `:exit`, ...); `reason` a fixed atom, `{tag, :redacted}` or
+  `:exception`/`:other`; each `log` entry only its sys tag. No id, pid,
+  reason, marker, chunk, terminal, deadline or receipt metadata is copied.
+  `status/1` and the closing report are unchanged.
+
+  Not covered (outside this callback): `:sys.get_state/1`; the raw `Debug`
+  (including the sys log with raw messages and states) and process
+  dictionary in `:sys.get_status/1`'s outer list; the error report's
+  stacktrace and `client_info`; proc_lib crash reports, supervisor reports
+  and the exit reason seen by links and monitors, all raw.
+
   ## Limits
 
   Transfer is synchronous to the coordinator and passive (unbounded) to the
@@ -304,6 +390,8 @@ defmodule Telelem.Handoff do
     * `:coordinator_grant`. Default `nil`. `{:one_primary, units}` opts in to
       "Coordinator grant". Requires `:admission_authority`,
       `:terminal_deadline` and `attempts: [:primary]` exactly.
+    * `:receipts`. Default `nil`. `[store:, producer:, store_mode:, meta:]` opts in
+      to "Receipts". Requires `:coordinator_grant` and `terminal_ack: true`.
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -578,6 +666,13 @@ defmodule Telelem.Handoff do
     deadline = Keyword.get(opts, :terminal_deadline)
     terminal_ack = Keyword.get(opts, :terminal_ack, false) == true
     grant_opt = Keyword.get(opts, :coordinator_grant)
+    # Parsed once: nil (off), :error, or the checked configuration.
+    receipts_cfg =
+      case Keyword.get(opts, :receipts) do
+        nil -> nil
+        r -> receipts_config(r)
+      end
+
     {:links, links} = Process.info(self(), :links)
 
     linked =
@@ -612,6 +707,9 @@ defmodule Telelem.Handoff do
 
       not valid_grant_opt?(grant_opt, admission, ids, deadline) ->
         {:stop, {:bad_option, :coordinator_grant}}
+
+      not (is_nil(receipts_cfg) or (grant_opt != nil and terminal_ack and receipts_cfg != :error)) ->
+        {:stop, {:bad_option, :receipts}}
 
       linked != nil ->
         # A linked role's exit (as our parent) would stop us before its
@@ -653,43 +751,50 @@ defmodule Telelem.Handoff do
           forced: false
         }
 
-        {:ok,
-         %{
-           parent: List.first(links),
-           requester: requester,
-           requester_mon: Process.monitor(requester),
-           authority: authority,
-           authority_mon: authority && Process.monitor(authority),
-           authority_state: if(authority, do: :up, else: :none),
-           authorization:
-             cond do
-               admission -> :admission
-               fence_only -> :fence_only
-               true -> :none
-             end,
-           terminal_deadline: deadline,
-           # nil | %{id, caller, tag, nonce, terminal, marker}: grant requested
-           pending: nil,
-           # nil (default) | coordinator-owned admission grant, see new_grant/2
-           grant: new_grant(grant_opt, ids),
-           observer_mon: observer && Process.monitor(observer),
-           observer_state:
-             if(observer || Keyword.has_key?(opts, :on_event), do: :up, else: :none),
-           on_event: on_event,
-           trace: Keyword.get(opts, :trace),
-           cleanup_timeout: Keyword.get(opts, :cleanup_timeout, 5_000),
-           register_token: token,
-           order: ids,
-           attempts: Map.new(ids, &{&1, blank}),
-           phase: :open,
-           winner: nil,
-           terminal_ack: terminal_ack,
-           # nil | {:authorized, terminal}: upstream complete, downstream unconfirmed
-           terminal: nil,
-           downstream: nil,
-           outcome: nil,
-           unreported: []
-         }}
+        s = %{
+          parent: List.first(links),
+          requester: requester,
+          requester_mon: Process.monitor(requester),
+          authority: authority,
+          authority_mon: authority && Process.monitor(authority),
+          authority_state: if(authority, do: :up, else: :none),
+          authorization:
+            cond do
+              admission -> :admission
+              fence_only -> :fence_only
+              true -> :none
+            end,
+          terminal_deadline: deadline,
+          # nil | %{id, caller, tag, nonce, terminal, marker}: grant requested
+          pending: nil,
+          # nil (default) | coordinator-owned admission grant, see new_grant/2
+          grant: new_grant(grant_opt, ids),
+          observer_mon: observer && Process.monitor(observer),
+          observer_state: if(observer || Keyword.has_key?(opts, :on_event), do: :up, else: :none),
+          on_event: on_event,
+          trace: Keyword.get(opts, :trace),
+          cleanup_timeout: Keyword.get(opts, :cleanup_timeout, 5_000),
+          register_token: token,
+          order: ids,
+          attempts: Map.new(ids, &{&1, blank}),
+          phase: :open,
+          winner: nil,
+          terminal_ack: terminal_ack,
+          # nil | {:authorized, terminal}: upstream complete, downstream unconfirmed
+          terminal: nil,
+          downstream: nil,
+          outcome: nil,
+          unreported: [],
+          # nil (default) | coordinator-owned receipt writer, see open_receipts/2
+          receipts: nil
+        }
+
+        # Last step of a successful init: check the store binding, then open
+        # the one writer and record ingress.
+        case open_receipts(s, receipts_cfg) do
+          {:ok, s} -> {:ok, s}
+          :error -> {:stop, {:bad_option, :receipts}}
+        end
     end
   end
 
@@ -915,7 +1020,8 @@ defmodule Telelem.Handoff do
            {id, Map.take(a, [:pid, :dispatched, :ready, :cancelled, :cleanup, :charge])}
          end)
      }
-     |> with_grant_phase(s), s}
+     |> with_grant_phase(s)
+     |> with_receipts(s), s}
   end
 
   @impl true
@@ -1049,6 +1155,10 @@ defmodule Telelem.Handoff do
 
   @impl true
   def terminate(reason, s) do
+    # Nothing is published from here: an abnormal stop leaves no terminal, so
+    # the receipt can never read complete.
+    s = stop_receipts(s)
+
     unclosed = for id <- s.order, s.attempts[id].cleanup == nil, do: id
 
     if s.outcome == nil or unclosed != [] do
@@ -1076,8 +1186,15 @@ defmodule Telelem.Handoff do
     s |> close_unregistered() |> cancel_others({:lost_to, id})
   end
 
-  defp commit(%{phase: :elected} = s, id),
-    do: %{s | phase: :committed} |> emit({:committed, id}) |> trace({:committed, id})
+  # Commit evidence is recorded once, here, before observer work. For a
+  # finish-first commit (coordinator grant) the marker and the winner's
+  # decision were already sent by release_terminal/2.
+  defp commit(%{phase: :elected} = s, id) do
+    %{s | phase: :committed}
+    |> receipt(:commit)
+    |> emit({:committed, id})
+    |> trace({:committed, id})
+  end
 
   defp commit(s, _id), do: s
 
@@ -1101,6 +1218,9 @@ defmodule Telelem.Handoff do
   # authorized terminal (or any reached outcome) is never rewritten.
   defp authority_lost(s, reason, at) do
     s = trace(%{s | authority_state: :lost}, {:authority_down, at, reason})
+    # Evidence only while no outcome is reached, including an authorized
+    # terminal still awaiting its write acknowledgement.
+    s = if s.outcome == nil, do: receipt(s, :authority_down), else: s
     if s.terminal == nil, do: set_outcome(s, ended(s, {:authority_down, reason})), else: s
   end
 
@@ -1130,6 +1250,9 @@ defmodule Telelem.Handoff do
   defp set_outcome(%{outcome: o} = s, _) when o != nil, do: s
 
   defp set_outcome(s, outcome) do
+    # Terminal evidence before the requester can learn the outcome, so a
+    # lookup made after the notification sees it (unless publication failed).
+    s = receipt(s, :terminal, elem(outcome, 0))
     send(s.requester, {@tag, self(), outcome})
     record_outcome(s, outcome)
   end
@@ -1273,6 +1396,7 @@ defmodule Telelem.Handoff do
       unreported: Enum.reverse(s.unreported)
     }
     |> with_grant_phase(s)
+    |> with_receipts(s)
   end
 
   # Outward views carry only the grant phase: never the token, the op id or
@@ -1372,6 +1496,9 @@ defmodule Telelem.Handoff do
           grant_refused(s, g, :dispatch_deadline)
         else
           GenServer.reply(g.from, :ok)
+          # Dispatch evidence right after the one permission, before anything
+          # else (the permission bit is set first; publication never gates it).
+          s = s |> receipt_permitted() |> receipt(:dispatch)
 
           {:noreply,
            s
@@ -1452,6 +1579,360 @@ defmodule Telelem.Handoff do
       %{s | downstream: :not_tracked} |> record_outcome({:done, p.terminal})
     end
   end
+
+  # ── Receipts (opt-in, see moduledoc) ─────────────────────────────────────
+
+  @doc """
+  Projects the receipt metadata the coordinator may hold from one prepared
+  request: `%{tenant_id, request_id, route_rev, deployment_id, mode}`, with
+  `request_id` the gateway-generated id and `deployment_id` the plan's
+  primary. The body, target, principal subject and deadlines are not part of
+  it. Returns `{:error, :invalid_prepared}` if the plan does not belong to the
+  pinned revision.
+  """
+  @spec receipt_meta(Telelem.Serve.Ingress.Prepared.t()) ::
+          {:ok, map()} | {:error, :invalid_prepared}
+  def receipt_meta(%Telelem.Serve.Ingress.Prepared{} = p) do
+    with %Telelem.Route.Revision{} = rev <- p.revision,
+         %Telelem.Route.Plan{} = plan <- p.plan,
+         true <-
+           plan.rev == rev.rev and plan.digest == rev.digest and p.route_id == rev.route_id and
+             plan.primary in rev.deployments,
+         meta = %{
+           tenant_id: p.tenant_id,
+           request_id: p.gateway_id,
+           route_rev: rev.rev,
+           deployment_id: plan.primary,
+           mode: p.mode
+         },
+         true <- valid_meta?(meta) do
+      {:ok, meta}
+    else
+      _ -> {:error, :invalid_prepared}
+    end
+  end
+
+  def receipt_meta(_), do: {:error, :invalid_prepared}
+
+  # Contract §2 initial ceilings, checked against the store's actual
+  # configuration (Producer.binding/2), not against the handle's fields.
+  @receipt_max_pending 256
+  @receipt_max_retained 1_024
+  @receipt_max_event_bytes 512
+  @int64_max 0x7FFFFFFFFFFFFFFF
+
+  # `[store:, producer:, store_mode:, meta:]` (keyword list or map, exactly
+  # these keys). Shape only; the binding is checked once, in open_receipts/2.
+  # Every check is contained: a malformed option is :error, never a crash.
+  defp receipts_config(opt) do
+    opt = if is_list(opt) and Keyword.keyword?(opt), do: Map.new(opt), else: opt
+
+    with %{} <- opt,
+         false <- is_struct(opt),
+         [:meta, :producer, :store, :store_mode] <- opt |> Map.keys() |> Enum.sort(),
+         %{store: store, producer: %Telelem.Receipts.Producer{} = p, store_mode: mode, meta: meta} <-
+           opt,
+         true <- is_pid(store) and node(store) == node(),
+         true <- mode in [:sandbox, :serving] and valid_meta?(meta) and meta.mode == mode do
+      %{store: store, producer: p, meta: meta}
+    else
+      _ -> :error
+    end
+  catch
+    _, _ -> :error
+  end
+
+  defp valid_meta?(%{} = m) when not is_struct(m) do
+    Enum.sort(Map.keys(m)) == [:deployment_id, :mode, :request_id, :route_rev, :tenant_id] and
+      Telelem.Receipts.Event.valid_id?(m.tenant_id) and
+      Telelem.Receipts.Event.valid_id?(m.request_id) and
+      Telelem.Receipts.Event.valid_id?(m.deployment_id) and is_integer(m.route_rev) and
+      m.route_rev > 0 and m.route_rev <= @int64_max and m.mode in [:sandbox, :serving]
+  end
+
+  defp valid_meta?(_), do: false
+
+  # The handle must be exactly the canonical producer of the pinned store
+  # (ETS reads only, see Producer.binding/2), and that store's actual mode
+  # and limits must be the request's mode and within the contract ceilings.
+  # The expected store is the trusted `store:` pin, never the handle.
+  defp receipts_bound?(p, store, mode) do
+    case Telelem.Receipts.Producer.binding(p, store) do
+      {:ok, %{mode: ^mode, limits: l}} ->
+        l.max_pending <= @receipt_max_pending and l.max_retained <= @receipt_max_retained and
+          l.max_event_bytes <= @receipt_max_event_bytes
+
+      _ ->
+        false
+    end
+  end
+
+  defp open_receipts(s, nil), do: {:ok, s}
+
+  # Checks the binding once, then opens exactly one writer per coordinator,
+  # owned by this process; ingress is its sequence one. Nothing waits on or
+  # calls the store in between. A failed binding is :error (init stops).
+  defp open_receipts(s, %{producer: p, store: store, meta: m}) do
+    if receipts_bound?(p, store, m.mode) do
+      r =
+        case Telelem.Receipts.Writer.open(p, m.tenant_id, m.request_id) do
+          {:ok, w} ->
+            %{
+              writer: w,
+              route_rev: m.route_rev,
+              deployment_id: m.deployment_id,
+              state: :recording
+            }
+
+          {:error, _} ->
+            %{writer: nil, route_rev: nil, deployment_id: nil, state: :disabled}
+        end
+
+      {:ok,
+       %{s | receipts: Map.merge(r, %{permitted: false, terminal: false})}
+       |> receipt(:ingress)}
+    else
+      :error
+    end
+  end
+
+  # The permission bit: set when the one dispatch permission is released.
+  # It alone decides exposure of later request-level events.
+  defp receipt_permitted(%{receipts: nil} = s), do: s
+  defp receipt_permitted(%{receipts: r} = s), do: %{s | receipts: %{r | permitted: true}}
+
+  defp stop_receipts(%{receipts: nil} = s), do: s
+
+  defp stop_receipts(%{receipts: r} = s),
+    do: %{s | receipts: %{r | state: :disabled, writer: nil}}
+
+  defp receipt(s, kind, outcome \\ :none)
+
+  defp receipt(%{receipts: %{state: :recording} = r} = s, kind, outcome) do
+    if kind == :terminal and r.terminal do
+      s
+    else
+      publish_receipt(s, r, kind, outcome)
+    end
+  end
+
+  defp receipt(s, _kind, _outcome), do: s
+
+  # One synchronous, non-waiting publication. Every normal result (ok,
+  # dropped, rejected) keeps the advanced writer, so a lost record leaves a
+  # sequence gap and is declared by later records. Anything raised disables
+  # this request's evidence for good: no later record, in particular no
+  # terminal, so the receipt cannot read complete. Never affects the request.
+  defp publish_receipt(s, r, kind, outcome) do
+    {tenant, request} = r.writer.key
+    attempt? = kind in [:dispatch, :commit]
+
+    exposure =
+      cond do
+        attempt? -> :possible
+        kind == :ingress -> :none
+        r.permitted -> :possible
+        true -> :none
+      end
+
+    event = %{
+      tenant_id: tenant,
+      request_id: request,
+      route_rev: r.route_rev,
+      attempt: if(attempt?, do: 1, else: 0),
+      deployment_id: if(attempt?, do: r.deployment_id, else: :none),
+      at_ms: System.monotonic_time(:millisecond),
+      kind: kind,
+      outcome: outcome,
+      exposure: exposure
+    }
+
+    r = if kind == :terminal, do: %{r | terminal: true}, else: r
+
+    {r, result} =
+      try do
+        {result, w} = Telelem.Receipts.Writer.record(r.writer, event)
+        {%{r | writer: w}, receipt_result(result)}
+      catch
+        _, _ -> {%{r | writer: nil, state: :disabled}, :fault}
+      end
+
+    trace(%{s | receipts: r}, {:receipt, kind, result})
+  end
+
+  # Fixed terms only; nothing from the event or the store. Any other result
+  # raises inside publish_receipt/4's try and disables evidence as a fault.
+  defp receipt_result(:ok), do: :ok
+  defp receipt_result({:dropped, reason}) when reason in [:overflow, :store_down], do: :dropped
+  defp receipt_result({:rejected, _}), do: :rejected
+
+  defp with_receipts(map, %{receipts: nil}), do: map
+  defp with_receipts(map, %{receipts: r}), do: Map.put(map, :receipts, r.state)
+
+  # ── Diagnostics (OTP format_status/1, see moduledoc) ─────────────────────
+
+  @calls [
+    :attach,
+    :begin_dispatch,
+    :ready,
+    :transfer,
+    :finish,
+    :terminal_written,
+    :cleaned,
+    :cancel,
+    :status
+  ]
+  @phases [:open, :elected, :committed]
+  @grant_phases [:idle, :reserving, :reserved, :authorizing, :authorized, :refused, :abandoned]
+  @reason_atoms [
+    :normal,
+    :shutdown,
+    :kill,
+    :killed,
+    :noproc,
+    :noconnection,
+    :timeout,
+    :function_clause,
+    :undef,
+    :badarg,
+    :badarith,
+    :system_limit
+  ]
+  @reason_tags [
+    :shutdown,
+    :timeout,
+    :noproc,
+    :badmatch,
+    :case_clause,
+    :try_clause,
+    :with_clause,
+    :badkey,
+    :badmap,
+    :bad_return_value,
+    :nocatch
+  ]
+  @log_tags [:in, :out, :noreply, :continue, :code_change, :postpone, :consume, :enter]
+
+  @impl true
+  # Total allowlist projection with exactly the keys OTP passed (gen merges
+  # the result over the raw map, so an omitted key would stay raw, and an
+  # extra key or a crash leaves message/reason/log raw). Unknown keys and
+  # unknown values become fixed atoms; nothing from the state, a message or
+  # a reason is copied, only fixed categories, booleans and counts.
+  def format_status(status) when is_map(status) do
+    Map.new(status, fn {k, v} -> {k, status_view(k, v)} end)
+  catch
+    _, _ -> Map.new(status, fn {k, _} -> {k, if(k == :log, do: [], else: :redacted)} end)
+  end
+
+  def format_status(_status), do: %{}
+
+  defp status_view(:state, s), do: state_view(s)
+  defp status_view(:message, m), do: message_view(m)
+  defp status_view(:reason, r), do: reason_view(r)
+  defp status_view(:log, l), do: log_view(l)
+  defp status_view(_key, _v), do: :redacted
+
+  defp state_view(%{attempts: attempts} = s) when is_map(attempts) do
+    as = Map.values(attempts)
+
+    %{
+      phase: pick(Map.get(s, :phase), @phases),
+      winner?: Map.get(s, :winner) != nil,
+      outcome: outcome_kind(Map.get(s, :outcome)),
+      terminal: terminal_view(Map.get(s, :terminal), Map.get(s, :downstream)),
+      terminal_ack?: Map.get(s, :terminal_ack) == true,
+      terminal_deadline?: is_integer(Map.get(s, :terminal_deadline)),
+      terminal_pending?: Map.get(s, :pending) != nil,
+      authority: pick(Map.get(s, :authority_state), [:up, :lost, :none]),
+      authorization: pick(Map.get(s, :authorization), [:admission, :fence_only, :none]),
+      observer: pick(Map.get(s, :observer_state), [:up, :lost, :none]),
+      unreported: count_list(Map.get(s, :unreported)),
+      attempts: %{
+        total: length(as),
+        attached: Enum.count(as, &match?(%{pid: p} when is_pid(p), &1)),
+        dispatched: Enum.count(as, &match?(%{dispatched: true}, &1)),
+        ready: Enum.count(as, &match?(%{ready: true}, &1)),
+        cancelled: Enum.count(as, &match?(%{cancelled: c} when c != nil, &1)),
+        closed: Enum.count(as, &match?(%{cleanup: c} when c != nil, &1)),
+        possible: Enum.count(as, &match?(%{charge: :possible}, &1))
+      },
+      grant: grant_view(Map.get(s, :grant)),
+      receipts: receipts_view(Map.get(s, :receipts))
+    }
+  end
+
+  defp state_view(_), do: :redacted
+
+  defp pick(v, allowed), do: if(v in allowed, do: v, else: :other)
+
+  defp count_list(l) when is_list(l), do: length(l)
+  defp count_list(_), do: 0
+
+  defp outcome_kind(nil), do: nil
+  defp outcome_kind({k, _}) when k in [:done, :incomplete, :failed], do: k
+  defp outcome_kind(_), do: :other
+
+  defp terminal_view(nil, _), do: nil
+
+  defp terminal_view({:authorized, _}, d),
+    do: %{upstream: :complete, downstream: downstream_kind(d)}
+
+  defp terminal_view(_, _), do: :other
+
+  defp downstream_kind(d) when d in [nil, :unconfirmed, :written, :not_tracked], do: d
+  defp downstream_kind({:error, _}), do: :error
+  defp downstream_kind(_), do: :other
+
+  defp grant_view(nil), do: nil
+
+  defp grant_view(%{} = g),
+    do: %{phase: pick(Map.get(g, :phase), @grant_phases), request?: Map.get(g, :req) != nil}
+
+  defp grant_view(_), do: :other
+
+  defp receipts_view(nil), do: nil
+
+  defp receipts_view(%{} = r),
+    do: %{
+      state: pick(Map.get(r, :state), [:recording, :disabled]),
+      permitted?: Map.get(r, :permitted) == true,
+      terminal?: Map.get(r, :terminal) == true
+    }
+
+  defp receipts_view(_), do: :other
+
+  defp message_view({:"$gen_call", _from, req}), do: {:call, request_kind(req)}
+  defp message_view({:"$gen_cast", _}), do: {:cast, :other}
+  defp message_view({:system, _from, _req}), do: :system
+  defp message_view({:EXIT, _, _}), do: :exit
+  defp message_view({:DOWN, _, _, _, _}), do: :down
+  defp message_view({:telelem_terminal_grant, _, _, _}), do: :terminal_grant
+  defp message_view({:terminal_deadline, _}), do: :terminal_deadline
+  defp message_view({:register_deadline, _}), do: :register_deadline
+  defp message_view({:cleanup_deadline, _, _}), do: :cleanup_deadline
+  defp message_view(_), do: :other
+
+  defp request_kind(req) when req in @calls, do: req
+
+  defp request_kind(req) when is_tuple(req) and tuple_size(req) > 0 and elem(req, 0) in @calls,
+    do: elem(req, 0)
+
+  defp request_kind(_), do: :other
+
+  defp reason_view(r) when r in @reason_atoms, do: r
+  defp reason_view(%{__exception__: true}), do: :exception
+  defp reason_view({tag, _}) when tag in @reason_tags, do: {tag, :redacted}
+  defp reason_view(_), do: :other
+
+  # Keeps the number of logged events and their sys tag only.
+  defp log_view(log) when is_list(log), do: Enum.map(log, &log_event/1)
+  defp log_view(_), do: []
+
+  defp log_event(e) when is_tuple(e) and tuple_size(e) > 0 and elem(e, 0) in @log_tags,
+    do: {elem(e, 0), :redacted}
+
+  defp log_event(_), do: :redacted
 
   # ── Helpers ──────────────────────────────────────────────────────────────
 
