@@ -23,7 +23,7 @@
 # (--network none), a read-only rootfs, no capabilities, no-new-privileges and the
 # caller's uid/gid. The only writable host path it sees is HOST_DIR (at /sbx/store;
 # /sbx itself is part of the read-only rootfs). The checkout as a whole is not
-# mounted: only the store sources, this directory and the wrapper, all
+# mounted: only the store and sandbox sources, this directory and the wrapper, all
 # read-only. Startup never provisions; provisioning is only ever create-only.
 #
 # boot-validated is `start` with a boot preflight (main.exs, boot_check.ex) and a
@@ -337,15 +337,18 @@ if [[ $mode == boot-artifact ]]; then
       "$HERE/launch" boot-artifact-preflight "${fwd[@]}"
   fi
 elif [[ $mode == boot-validated ]]; then
-  # Closed argv: each flag once, nothing passed through unchecked.
+  # Closed argv: each flag once (even if an earlier value was empty), nothing passed
+  # through unchecked.
+  seen=' '
   while (($#)); do
     case $1 in
       --store | --container-name | --boot | --image-id | --manifest-sha256 | --tenant | --route)
         (($# >= 2)) || die "$1 needs a value"
+        [[ $seen != *" $1 "* ]] || die "$1 given twice"
+        seen+="$1 "
         v=${1#--}
         v=${v//-/_}
         case $v in store | boot | tenant | route) ;; container_name) v=name ;; image_id) ;; manifest_sha256) v=msha ;; esac
-        [[ -z ${!v} ]] || die "$1 given twice"
         printf -v "$v" '%s' "$2"
         shift 2
         ;;
@@ -431,15 +434,16 @@ if [[ $mode == boot-validated || $mode == boot-artifact ]]; then
   [[ $vols == null || $vols == '{}' ]] ||
     die "approved image $image_id declares VOLUME paths; $mode refuses images that add volumes"
   IMAGE=$image_id
-  if [[ $mode == boot-validated ]]; then
-    srcs=("${SRC[@]}" "${BOOT_SRC[@]}")
-    [[ -f $HERE/boot_check.ex ]] || die "missing $HERE/boot_check.ex"
-  else
-    srcs=() # no checkout source is mounted: the artifact carries the compiled code
-  fi
 else
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "runner image $IMAGE not found (scripts/setup)"
-  srcs=("${SRC[@]}")
+fi
+if [[ $mode == boot-artifact ]]; then
+  srcs=() # no checkout source is mounted: the artifact carries the compiled code
+else
+  # provision, start and boot-validated compile the same set (entry.sh): the shared
+  # main.exs references RouteStore.BootCheck (and through it the sandbox modules).
+  srcs=("${SRC[@]}" "${BOOT_SRC[@]}")
+  [[ -f $HERE/boot_check.ex ]] || die "missing $HERE/boot_check.ex"
 fi
 [[ -x $WRAP ]] || die "missing $WRAP"
 for f in "${srcs[@]}"; do
