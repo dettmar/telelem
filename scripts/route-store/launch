@@ -150,7 +150,8 @@
 # boot-artifact supervised startup (opt-in: --startup-deadline-ms N, 1..3600000 ms).
 # Without the flag nothing above changes: the same checks, then exec of the same docker
 # argv. With it, after the argv checks of step 1 this launcher execs
-# `python3 -I scripts/route-store/supervise` (Python 3.9+ stdlib, Linux 5.4+: pidfd),
+# `python3 -I scripts/route-store/supervise` (Python 3.9+ stdlib, 64-bit LP64 Linux
+# 5.4+: pidfd, timerfd),
 # which stays in the foreground. Its stdout must be a pipe or FIFO (the reader of the
 # ready event); anything else is refused (exit 2) before any process is started.
 #   - Budget: N ms on CLOCK_BOOTTIME from this launcher's start (/proc/uptime), so it
@@ -208,7 +209,22 @@
 #     before every attempt: no stop, deadline not passed, client not exited, no further
 #     output or EOF pending. A frame that cannot be written in time is not published.
 #   - After publication it stays in the foreground. TERM and INT are forwarded to the
-#     client by pidfd (HUP as TERM; --sig-proxy passes them on). Ordinary completion
+#     client by pidfd (HUP as TERM; --sig-proxy passes them on), coalesced: a stop not
+#     yet forwarded is not queued again, and each turn forwards at most one TERM and
+#     one INT. Unless a terminal event or EOF already began the exit, the first stop
+#     forwarded starts a fixed 10 s stop grace (CLOCK_BOOTTIME, taken just before that
+#     forward, never renewed or configurable): a valid terminal event or a clean EOF
+#     classified strictly before it ends hands over, once, to the exit bound below;
+#     at or after it (even if that frame is already readable): cleanup, exit 81.
+#     "Before" is one clock read taken after that classification, and the cleanup
+#     deadline starts from that same read; the exit bound is rechecked before the
+#     relay and after the exit and EOF are seen, the cleanup deadline after the final
+#     reaping: passed, it is not ordinary completion.
+#     Time suspended counts: this grace and the exit bound below, if passed while the
+#     host is suspended, are seen at the resume (a CLOCK_BOOTTIME timerfd wakes every
+#     wait for them; the startup and cleanup waits have no such timer, see supervise).
+#     Worst case from that stop to the exit: the 10 s grace, the cleanup deadline and
+#     the 1 s of diagnostics. Ordinary completion
 #     needs a valid terminal event relayed in full, EOF, the client's own exit with the
 #     status that event implies (stopped 0, store_down 1, internal error 1) within half
 #     the cleanup time, and no descendant left: then that status. Once the client has
@@ -240,7 +256,8 @@
 #     status, 127 docker not runnable, or the client's own status when it exited by
 #     itself (80 if that disagrees with its terminal event). After publication: the
 #     implied status on ordinary completion, else 81. 2: supervisor prerequisites
-#     (Python, pidfd, /proc/self/task/*/children, stdout type, TMPDIR).
+#     (Python, pidfd, /proc/self/task/*/children, stdout type, an LP64 timerfd ABI:
+#     x32 and 32-bit refused, TMPDIR).
 #   - Diagnostics are queued and written only after cleanup has finished, just before
 #     the exit: to a pipe, FIFO or tty stderr, non-blocking on a description of their
 #     own, 1 s in total, the rest dropped. Any other stderr (a file, a socket) gets
