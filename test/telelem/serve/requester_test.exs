@@ -162,10 +162,22 @@ defmodule Telelem.Serve.RequesterTest do
 
     # The owner ends before any dial; its controller and observer reports
     # went to the explicitly routed owner process and are left there.
+    # Handoff replies to the owner's `cleaned/3` and stops in one step, so
+    # `h`'s :DOWN can precede the owner's `{:ended, _, _}`; each report from
+    # another sender is awaited by itself. The real witness report (a ref and
+    # the owner pid) is told apart from the seeded one.
     hm = Process.monitor(h)
     assert_receive {:DOWN, ^hm, :process, ^h, _}, @t
-    mb = await_mailbox!(r, &match?({:telelem_owner_witness, _, :owner_down, _}, &1))
+
+    real_witness =
+      &match?({:telelem_owner_witness, w, :owner_down, o} when is_reference(w) and is_pid(o), &1)
+
+    await_mailbox!(r, real_witness)
+    await_mailbox!(r, &match?({:telelem_handoff, ^h, {:closed, _}}, &1))
+    await_mailbox!(r, &match?({:telelem_wire, _, :primary, {:ended, _, _}}, &1))
+    mb = mailbox(r)
     assert Enum.take(mb, 3) == seeded()
+    assert Enum.count(mb, real_witness) == 1
     assert Enum.any?(mb, &match?({:telelem_handoff, ^h, {:closed, _}}, &1))
     assert Enum.any?(mb, &match?({:telelem_wire, _, :primary, {:ended, _, _}}, &1))
     refute Enum.any?(mb, &match?({:telelem_wire, _, _, {:connect_failed, _, _}}, &1))
