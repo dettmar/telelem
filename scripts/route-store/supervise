@@ -2,7 +2,8 @@
 """Opt-in startup supervisor of `scripts/route-store/launch boot-artifact
 --startup-deadline-ms N` (M2a, TEL-015). Internal: launch execs it; the contract
 (readiness, exit statuses, cleanup report, limits) is in launch's header, "boot-artifact
-supervised startup". Python 3.9+ stdlib only, Linux 5.4+ (pidfd, waitid P_PIDFD).
+supervised startup". Python 3.9+ stdlib only, 64-bit (LP64) Linux 5.4+ (pidfd, waitid
+P_PIDFD; a CLOCK_BOOTTIME timerfd through ctypes, see Alarm and timer_abi_ok).
 
   python3 -I supervise --t0-cs T0 --startup-ms N [--cleanup-ms N] [--relay-ms N] \
       -- PREFLIGHT_CMD [ARG ...]
@@ -52,18 +53,33 @@ def now():
 
 ## signals ------------------------------------------------------------------------------
 
-SIGS = []  # stop signals received, in order (handlers only append)
+# Bounded whatever arrives (a flood, during cleanup too), each update one atomic dict
+# call, so even a nested handler cannot duplicate or reorder:
+STOP = {}  # "first": the first stop signal received, raw (its 128+N before readiness)
+PENDING = {}  # mapped stops not yet forwarded (HUP as TERM): at most SIGTERM, SIGINT
 WAKE_R, WAKE_W = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+WAKE_READ = 4096  # bytes drained per call: what is left wakes the next turn
+STOP_GRACE_S = 10.0  # fixed; from just before the first stop forwarded after readiness
 
 
 def on_signal(signum, _frame):
-    SIGS.append(signum)
+    STOP.setdefault("first", signum)
+    PENDING.setdefault(signal.SIGINT if signum == signal.SIGINT else signal.SIGTERM, None)
+
+
+def stopping():
+    return "first" in STOP
+
+
+def stop_code():
+    return 128 + STOP["first"]
 
 
 def drain_wake():
+    """One bounded read of the wakeup pipe, never a loop: a signal flood cannot hold a
+    turn here."""
     try:
-        while os.read(WAKE_R, 512):
-            pass
+        os.read(WAKE_R, WAKE_READ)
     except BlockingIOError:
         pass
 
@@ -74,6 +90,49 @@ def poll(fds, timeout_s, events=select.POLLIN):
     for fd in fds:
         p.register(fd, events if fd != WAKE_R else select.POLLIN)
     return dict(p.poll(max(0, int(timeout_s * 1000 + 0.999))))
+
+
+class TimeSpec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+class ITimerSpec(ctypes.Structure):
+    _fields_ = [("it_interval", TimeSpec), ("it_value", TimeSpec)]
+
+
+def timer_abi_ok(long_size, ptr_size, spec_size):
+    """The structs above are the libc's struct itimerspec only on LP64 Linux: there
+    time_t and the tv_nsec field are both long (8 bytes), two timespecs are 32 bytes.
+    Any other layout is refused (exit 2) before any process is started: x32 (ILP32
+    with a 64-bit time_t), the 32-bit ABIs (32- or 64-bit time_t by symbol version)
+    and mixed ones. Pure: main passes ctypes' sizes."""
+    return long_size == 8 and ptr_size == 8 and spec_size == 32
+
+
+class Alarm:
+    """One CLOCK_BOOTTIME timerfd, armed at an absolute deadline and polled with the
+    fds of a wait. A poll timeout runs on CLOCK_MONOTONIC, which stops while the host is
+    suspended: alone, it would see a deadline that passed during a suspend only once the
+    rest of that timeout had run after the resume. The timer is readable as soon as
+    CLOCK_BOOTTIME reaches the deadline, at the resume for one passed while suspended
+    (timekeeping_resume() adds the sleep time to the boot offset, then retriggers the
+    hrtimers). Used by the waits of foreground() only, see there."""
+
+    def __init__(self, libc):
+        self.settime = libc.timerfd_settime
+        self.settime.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ITimerSpec), ctypes.c_void_p)
+        self.fd = libc.timerfd_create(time.CLOCK_BOOTTIME, os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "timerfd_create")
+
+    def arm(self, deadline):
+        """Once only, at deadline (CLOCK_BOOTTIME seconds, rounded up to the next ns):
+        readable from then until re-armed; arming again drops an earlier expiry."""
+        sec = int(deadline)
+        nsec = min(999999999, int((deadline - sec) * 1e9 + 0.999))
+        spec = ITimerSpec(TimeSpec(0, 0), TimeSpec(sec, nsec))
+        if self.settime(self.fd, 1, ctypes.byref(spec), None) != 0:  # TFD_TIMER_ABSTIME
+            raise OSError(ctypes.get_errno(), "timerfd_settime")
 
 
 ## output -------------------------------------------------------------------------------
@@ -94,12 +153,15 @@ class Out:
             raise OSError("not a pipe or FIFO")
         self.fd = reopen_nonblocking(fd)
 
-    def write(self, data, deadline, gate=None):
+    def write(self, data, deadline, gate=None, alarm=None):
         """True if the whole frame was written. Nothing is written when gate() (the
         eligibility recheck, called before every attempt) refuses, the deadline passes
-        or the write fails: a frame <= PIPE_BUF to a pipe is all or nothing."""
+        or the write fails: a frame <= PIPE_BUF to a pipe is all or nothing. An Alarm,
+        if given, is armed at the deadline and wakes the wait for it."""
         if len(data) > MAX_FRAME:
             return False
+        if alarm is not None:
+            alarm.arm(deadline)
         while True:
             if gate is not None and gate() is not None:
                 return False
@@ -118,6 +180,8 @@ class Out:
             p.register(self.fd, select.POLLOUT)
             for g in gate.fds() if gate is not None else ():
                 p.register(g, select.POLLIN)  # a stop, the client's exit or more output
+            if alarm is not None:
+                p.register(alarm.fd, select.POLLIN)  # the deadline, a suspend included
             p.poll(max(0, int(t * 1000 + 0.999)))
             drain_wake()
 
@@ -133,7 +197,10 @@ def diag(msg):
 def finish(code):
     """Exit. Only here, after every cleanup step, are the queued diagnostics written:
     to a pipe, FIFO or tty stderr, non-blocking, FLUSH_S in total, the rest dropped.
-    Any other stderr (a file, a socket) gets none; the exit status carries the class."""
+    Any other stderr (a file, a socket) gets none; the exit status carries the class.
+    The status is decided: stops are blocked from here on, so one arriving while the
+    interpreter shuts down (its handlers back to the default) cannot replace it."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP))
     if ERR is not None:
         end = now() + FLUSH_S
         for line in NOTES:
@@ -291,6 +358,7 @@ def sweep(deadline):
                     os.kill(pid, signal.SIGKILL)
                     if os.waitpid(pid, os.WNOHANG)[0] == 0:
                         poll([WAKE_R], min(0.01, max(0, deadline - now())))
+                        drain_wake()
                 except ChildProcessError:
                     pass
                 except OSError:
@@ -365,7 +433,7 @@ def run_helper(argv, env, deadline, stop_aborts, watch=(), max_out=65536, stderr
 
     try:
         while not p.exited():
-            if stop_aborts and SIGS:
+            if stop_aborts and stopping():
                 raise Stopped()
             if watch and poll(watch, 0):
                 raise Interrupted()
@@ -601,18 +669,21 @@ class S:
     ciddir = cidfile = None
     cid = None
     out = None
+    alarm = None  # the Alarm of foreground()'s waits
 
 
-def end_deadline():
+def end_deadline(at=None):
+    """The one cleanup deadline; set on first use from at (the clock observation that
+    classified the ending step) or, without one, from now()."""
     if S.cdl is None:
-        S.cdl = now() + S.cleanup_s
+        S.cdl = (now() if at is None else at) + S.cleanup_s
     return S.cdl
 
 
-def exit_by():
+def exit_by(at=None):
     """Once a terminal event is classified, the one cleanup deadline has started: its
     relay and the client's own exit (its acceptance) are due by its first half."""
-    return end_deadline() - S.cleanup_s / 2
+    return end_deadline(at) - S.cleanup_s / 2
 
 
 def fail_early(code, why):
@@ -635,7 +706,7 @@ def read_preflight(cmd):
     try:
         code, data = run_helper(cmd, S.env, S.deadline, True, max_out=1 << 20, stderr_inherit=True)
     except Stopped:
-        fail_early(128 + SIGS[0], "stop requested")
+        fail_early(stop_code(), "stop requested")
     if code is None:
         if data == "deadline":
             fail_early(124, "startup deadline expired")
@@ -782,7 +853,7 @@ def fail(code, why, kill_first=True):
 
 def eligible(frames):
     """At the commit of publication: why it must not happen now, or None."""
-    if SIGS:
+    if stopping():
         return "stop requested"
     if now() >= S.deadline:
         return "startup deadline expired"
@@ -847,8 +918,8 @@ def startup():
             if term is not None and c.code != term:
                 fail(80, "exit %d does not match the terminal event" % c.code, False)
             fail(c.code, "the client exited (%d)" % c.code, False)
-        if SIGS:
-            fail(128 + SIGS[0], "stop requested")
+        if stopping():
+            fail(stop_code(), "stop requested")
         if now() >= S.deadline:
             fail(80 if term is not None else 124, "startup deadline expired")
         until = S.deadline if term is None else min(S.deadline, exit_by())
@@ -873,7 +944,7 @@ def publish(fr, frame, o):
                 fail(124, "startup deadline expired (verification)")
             fail(80, "container not verified running (ID, name, image, label, store bind)")
     except Stopped:
-        fail(128 + SIGS[0], "stop requested")
+        fail(stop_code(), "stop requested")
     except Interrupted:
         fail(80, "client exit or output during the readiness verification")
     gate = Gate(fr)
@@ -882,7 +953,7 @@ def publish(fr, frame, o):
         return
     why = gate.why or "publication write not possible before the deadline"
     if why == "stop requested":
-        fail(128 + SIGS[0], why)
+        fail(stop_code(), why)
     fail(124 if why == "startup deadline expired" else 80, why)
 
 
@@ -890,16 +961,34 @@ def foreground(fr):
     """After publication: relay a valid terminal event; forward stop signals; ordinary
     completion only with a valid terminal event, EOF and the matching exit status. Once
     the client exited or its output ended, the rest is bounded by half the cleanup
-    time."""
+    time. The first stop forwarded while neither has happened starts the stop grace
+    (STOP_GRACE_S, never renewed): only a valid terminal event or a clean EOF classified
+    strictly before it ends hands over, once, to that bound; at or after it, even with
+    the frame already readable, the run fails. In time: one clock read, taken after the
+    turn's exit check, read and classification, is before the cutoff; a handover starts
+    the cleanup deadline from that same read, not a later one. The exit bound is checked
+    again just before the relay, and by that read for an exit or EOF seen in the turn;
+    the cleanup deadline after the final reaping, before ordinary completion. Both
+    cutoffs are CLOCK_BOOTTIME: time
+    suspended counts, and every wait here for one of them (for a stop, the client's exit
+    or output, or the relay of its terminal event) also polls S.alarm, armed at it, so
+    a cutoff passed during a suspend is seen at the resume. Not the waits of the startup
+    before, nor of the cleanup after (their deadlines, if passed during a suspend, are
+    seen once the rest of that poll timeout has run)."""
     c = S.client
-    term, lost, forwarded, end_by = None, False, 0, None
+    term, lost, end_by, grace = None, False, None, None
+    late = "no terminal event or EOF within the %d s stop grace" % STOP_GRACE_S
     while True:
-        while forwarded < len(SIGS):
-            sig = SIGS[forwarded]
-            forwarded += 1
-            c.send(signal.SIGINT if sig == signal.SIGINT else signal.SIGTERM)
+        for sig in list(PENDING)[:2]:  # per turn: at most one TERM and one INT
+            PENDING.pop(sig, None)
+            if grace is None and end_by is None:
+                grace = now() + STOP_GRACE_S  # immediately before the first forward
+            c.send(sig)
         if end_by is not None and now() >= end_by:
             why = "no client exit in time after its output ended"
+            break
+        if grace is not None and now() >= grace:
+            why = late
             break
         exited = c.exited()
         why = None
@@ -908,6 +997,7 @@ def foreground(fr):
             frame = fr.pop()
         except Bad as e:
             frame, why = None, "protocol: %s" % e
+        t = None
         if frame is not None:
             try:
                 t = terminal(load(frame), True) if term is None else None
@@ -915,13 +1005,31 @@ def foreground(fr):
                 t = None
             if t is None:
                 why = "protocol: unexpected output frame after readiness"
-            else:
-                term, end_by = t, exit_by()  # the cleanup deadline starts here
-                if not lost and not S.out.write(frame + b"\n", min(now() + S.relay_s, end_by)):
-                    lost = True
-                    diag("stdout stalled or closed: the terminal event was not relayed")
-                continue
+        # One observation, after this turn's exit check, read and classification: what
+        # they saw happened before it. Each cutoff is judged by it, and a handover
+        # starts the exit bound from it, never from a later read (a suspend after it
+        # neither makes a late result in time nor gives it a fresh bound).
+        at = now()
+        if grace is not None and at >= grace:
+            why = late  # a result reached at the cutoff is late
+            break
         if why is not None:
+            break
+        if t is not None:
+            term, end_by, grace = t, exit_by(at), None  # the cleanup deadline starts here
+            if now() >= end_by:  # passed since the classification (a suspend): no relay
+                why = "the exit bound passed before the terminal event was relayed"
+                break
+            if not lost and not S.out.write(frame + b"\n", min(now() + S.relay_s, end_by), alarm=S.alarm):
+                lost = True
+                diag("stdout stalled or closed: the terminal event was not relayed")
+            continue
+        if end_by is None and fr.eof:
+            # The cleanup deadline starts at a clean EOF, from that read: also when the
+            # exit was seen in the same turn (its cleanup gets no fresh budget either).
+            end_by, grace = exit_by(at), None
+        if end_by is not None and at >= end_by:  # the exit or EOF just seen came too late
+            why = "no client exit in time after its output ended"
             break
         if exited and not fr.eof:
             why = "the client exited; its output is held open by another process"
@@ -929,18 +1037,24 @@ def foreground(fr):
         if fr.eof and exited:
             c.reap()
             if term is not None and c.code == term and not lost:
-                if quiesce(end_deadline()):  # orphaned descendants, if any
+                # Orphaned descendants, if any: bounded by the cleanup deadline, which
+                # must not have passed when it returns (time suspended counts).
+                quiet = quiesce(end_deadline())
+                if quiet and now() < S.cdl:
                     drop_ciddir()
                     finish(c.code)
-                why = "local processes left after the client exited"
+                why = ("local processes left after the client exited" if not quiet
+                       else "the cleanup deadline passed while reaping after the client exited")
             else:
                 why = "client lost after readiness (exit %d%s)" % (
                     c.code, "" if term is not None else ", no terminal event")
             break
-        if end_by is None and fr.eof:
-            end_by = exit_by()  # the cleanup deadline starts at EOF
-        t = 3600 if end_by is None else end_by - now()
-        poll([WAKE_R, c.pidfd] + ([] if fr.eof else [c.out]), t)
+        until = end_by if end_by is not None else grace
+        fds = [WAKE_R, c.pidfd] + ([] if fr.eof else [c.out])
+        if until is not None:
+            S.alarm.arm(until)
+            fds.append(S.alarm.fd)
+        poll(fds, 3600 if until is None else until - now())
         drain_wake()
     diag(why)
     cleanup(True)
@@ -993,6 +1107,13 @@ def main():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         prereq("cannot become a child subreaper")
+    if not timer_abi_ok(ctypes.sizeof(ctypes.c_long), ctypes.sizeof(ctypes.c_void_p),
+                        ctypes.sizeof(ITimerSpec)):
+        prereq("needs 64-bit (LP64) Linux: the timerfd's struct itimerspec layout")
+    try:
+        S.alarm = Alarm(libc)
+    except (OSError, AttributeError):
+        prereq("needs a CLOCK_BOOTTIME timerfd")
 
     try:
         supervised(cmd)
@@ -1007,8 +1128,8 @@ def main():
 
 
 def supervised(cmd):
-    if SIGS:
-        fail_early(128 + SIGS[0], "stop requested")
+    if stopping():
+        fail_early(stop_code(), "stop requested")
     if now() >= S.deadline:
         fail_early(124, "startup deadline expired")
     # One Docker context for every later call (preflight, run, inspect, remove).
@@ -1016,7 +1137,7 @@ def supervised(cmd):
     try:
         code, out = run_helper(["docker", "context", "show"], S.env, S.deadline, True)
     except Stopped:
-        fail_early(128 + SIGS[0], "stop requested")
+        fail_early(stop_code(), "stop requested")
     if code is None and out == "deadline":
         fail_early(124, "startup deadline expired")
     ctx = out.decode("ascii", "replace").strip() if code == 0 else ""
@@ -1027,8 +1148,8 @@ def supervised(cmd):
     S.f, drun = read_preflight(cmd)
     S.pins = Pins(S.f)
     make_ciddir()
-    if SIGS:
-        fail_early(128 + SIGS[0], "stop requested")
+    if stopping():
+        fail_early(stop_code(), "stop requested")
     if now() >= S.deadline:
         fail_early(124, "startup deadline expired")
     try:

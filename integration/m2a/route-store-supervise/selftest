@@ -105,6 +105,13 @@ run)
       trap 'kill $s; cat "$F/stop.out"; [ -f "$F/stop.hold" ] && { sleep 300 & echo $! >"$F/hold.pid"; }; exit "$(cat "$F/stop.rc" 2>/dev/null || echo 0)"' TERM
       wait $s
       exit 97 ;;
+    nonresp)  # never answers a stop: logs each delivery (the marker) and keeps running
+      sleep 300 </dev/null >/dev/null 2>&1 &
+      s=$!
+      trap 'echo TERM >>"$F/delivered"' TERM
+      trap 'echo INT >>"$F/delivered"' INT
+      while kill -0 $s 2>/dev/null; do wait $s; done
+      exit 97 ;;
   esac ;;
 container)
   for a in "$@"; do cid=$a; done
@@ -1048,6 +1055,610 @@ class CleanupPath(Base):
         os.close(filler)
         self.assertEqual(r.code, 81, r.err)
         self.assertLess((boottime() - t) * 1000, 1000 + 1500)
+
+
+## the stop grace after readiness ------------------------------------------------------
+
+EOF = object()
+
+
+class Done(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class Rig:
+    """The real foreground() of a freshly loaded supervise, on a scripted clock. The
+    fakes stand in for what it calls: the client (exit flag, sent signals), its output
+    (frames, or EOF, readable from a scripted time; a read can end at a later time),
+    poll (advances the clock to the next scripted event or by its timeout), stdout,
+    cleanup, quiesce and finish. Times are binary fractions, so every comparison is
+    exact. reads[point]: once that point is reached ("exited": the client's exit seen,
+    "eof": EOF read, "classified": a frame classified, "quiesce": the final reaping),
+    the next clock reads return these times in turn, a suspend between two reads."""
+
+    T0 = 100.0
+
+    def __init__(self, test, events=(), classify_at=None):
+        m = self.m = load_supervise()
+        test.addCleanup(os.close, m.WAKE_R)
+        test.addCleanup(os.close, m.WAKE_W)
+        self.t, self.events, self.pipe, self.polls = self.T0, list(events), [], 0
+        self.sent, self.relayed, self.cleanups = [], [], []
+        self.armed, self.relay_alarms = [], []
+        self.exited, self.rc = False, None
+        self.reads, self.queued, self.quiesced = {}, [], []
+        rig = self
+
+        class Client:
+            pidfd, out, code = -1, -1, None
+
+            def exited(self):
+                if rig.exited:
+                    rig.reached("exited")
+                return rig.exited
+
+            def send(self, sig):
+                rig.sent.append((rig.t, sig))
+
+            def reap(self):
+                self.code = rig.rc
+                return True
+
+        class Out:
+            def write(self, data, deadline, gate=None, alarm=None):
+                rig.relayed.append((rig.t, data, deadline))
+                rig.relay_alarms.append(alarm)
+                return True
+
+        class Alarm:
+            fd = -1
+
+            def arm(self, deadline):
+                rig.armed.append((rig.t, deadline))
+
+        def cleanup(kill_first):
+            rig.cleanups.append((rig.t, kill_first))
+            return "removed"
+
+        def finish(code):
+            raise Done(code)
+
+        m.S.client, m.S.out, m.S.cleanup_s, m.S.relay_s, m.S.cdl = Client(), Out(), 10.0, 5.0, None
+        m.S.alarm = Alarm()
+        self.real_poll = m.poll
+        def quiesce(deadline):
+            rig.quiesced.append((rig.t, deadline))
+            rig.reached("quiesce")
+            rig.now()  # a scripted read here: the reaping ends at that time
+            return True
+
+        m.now, m.poll, m.cleanup, m.finish = self.now, self.poll, cleanup, finish
+        m.quiesce, m.drop_ciddir = quiesce, (lambda: None)
+        real = m.terminal
+
+        def terminal(o, published):
+            if classify_at is not None:  # classification itself ends at that time
+                rig.t = max(rig.t, classify_at)
+            try:
+                return real(o, published)
+            finally:
+                rig.reached("classified")
+
+        m.terminal = terminal
+
+    def now(self):
+        if self.queued:
+            self.t = max(self.t, self.queued.pop(0))
+        return self.t
+
+    def reached(self, point):
+        if point in self.reads:
+            self.queued = list(self.reads.pop(point))
+
+    # scripted actions
+    def sig(self, *nums):
+        return lambda: [self.m.on_signal(n, None) for n in nums]
+
+    def arrive(self, data, read_ends=None):
+        return lambda: self.pipe.append((data, read_ends))
+
+    def exit(self, rc, eof=False):
+        def act():
+            if eof:
+                self.pipe.append((EOF, None))
+            self.exited, self.rc = True, rc
+        return act
+
+    def poll(self, _fds, timeout_s, _events=None):
+        self.polls += 1
+        if self.polls > 1000:
+            raise AssertionError("runaway loop")
+        if self.pipe:
+            return {}  # readable: no wait
+        end = self.t + max(0, timeout_s)
+        if self.events and self.events[0][0] <= end:
+            at, act = self.events.pop(0)
+            self.t = max(self.t, at)
+            act()
+        else:
+            self.t = end
+        return {}
+
+    def run(self):
+        rig = self
+
+        class Frames:
+            fd = -1
+
+            def __init__(self):
+                self.buf, self.eof = [], False
+
+            def fill(self):
+                if not self.buf and not self.eof and rig.pipe:
+                    data, read_ends = rig.pipe.pop(0)
+                    if read_ends is not None:
+                        rig.t = max(rig.t, read_ends)
+                    if data is EOF:
+                        self.eof = True
+                        rig.reached("eof")
+                    else:
+                        self.buf.append(data)
+
+            def pop(self):
+                return self.buf.pop(0) if self.buf else None
+
+        try:
+            self.m.foreground(Frames())
+        except Done as e:
+            return e.code
+        raise AssertionError("foreground returned")
+
+    def notes(self):
+        return b"".join(self.m.NOTES).decode()
+
+
+TERM, INT, HUP = signal.SIGTERM, signal.SIGINT, signal.SIGHUP
+STOP_FRAME = STOPPED.encode()
+
+
+class StopGraceBoundaries(unittest.TestCase):
+    """The 10 s stop grace at its boundaries, deterministically (scripted clock)."""
+
+    def rig(self, events, classify_at=None):
+        r = Rig(self, classify_at=classify_at)
+        r.events = [(at, make(r)) for at, make in events]
+        return r
+
+    def test_terminal_strictly_before_the_cutoff_hands_over_once(self):
+        r = self.rig([(100.0, lambda r: r.sig(TERM)),
+                      (109.75, lambda r: r.arrive(STOP_FRAME)),
+                      (112.0, lambda r: r.exit(0, eof=True))])  # past the grace: exit_by rules
+        self.assertEqual(r.run(), 0, r.notes())
+        self.assertEqual(r.cleanups, [])
+        self.assertEqual(r.sent, [(100.0, TERM)])
+        # exit_by: the cleanup deadline starts at the classification (109.75 + 10), half of it.
+        self.assertEqual(r.relayed, [(109.75, STOP_FRAME + b"\n", 114.75)])
+        self.assertNotIn("grace", r.notes())
+
+    def test_at_or_after_the_cutoff_loses_even_if_readable(self):
+        for label, events, classify_at in [
+            ("no_output", [], None),
+            ("terminal_arrives_at_cutoff", [(110.0, lambda r: r.arrive(STOP_FRAME))], None),
+            ("terminal_read_ends_at_cutoff", [(109.5, lambda r: r.arrive(STOP_FRAME, 110.0))], None),
+            ("terminal_classified_at_cutoff", [(109.5, lambda r: r.arrive(STOP_FRAME))], 110.0),
+            ("eof_at_cutoff", [(110.0, lambda r: r.arrive(EOF))], None),
+            ("eof_read_ends_at_cutoff", [(109.5, lambda r: r.arrive(EOF, 110.0))], None),
+            ("exit_with_eof_at_cutoff", [(110.0, lambda r: r.exit(0, eof=True))], None),
+        ]:
+            with self.subTest(label):
+                r = self.rig([(100.0, lambda r: r.sig(TERM))] + events, classify_at)
+                self.assertEqual(r.run(), 81)
+                self.assertEqual(r.cleanups, [(110.0, True)])
+                self.assertEqual(r.relayed, [], "relayed at or after the cutoff")
+                self.assertIn("within the 10 s stop grace", r.notes())
+
+    def test_clean_eof_before_the_cutoff_hands_over_and_is_not_success(self):
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.arrive(EOF)),
+                      (111.0, lambda r: r.exit(0))])
+        self.assertEqual(r.run(), 81)
+        self.assertEqual(r.cleanups, [(111.0, True)])
+        self.assertIn("client lost after readiness (exit 0, no terminal event)", r.notes())
+        self.assertNotIn("grace", r.notes())
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.arrive(EOF))])
+        self.assertEqual(r.run(), 81)
+        self.assertEqual(r.cleanups, [(114.75, True)])  # the existing bound, from the EOF
+        self.assertIn("no client exit in time after its output ended", r.notes())
+
+    def test_exit_phase_begun_before_the_stop_keeps_its_bound(self):
+        for label, first, at_end in [("terminal", STOP_FRAME, 105.0), ("eof", EOF, 105.0)]:
+            with self.subTest(label):
+                r = self.rig([(100.0, lambda r, f=first: r.arrive(f)), (101.0, lambda r: r.sig(TERM))])
+                self.assertEqual(r.run(), 81)
+                self.assertEqual(r.sent, [(101.0, TERM)])
+                self.assertEqual(r.cleanups, [(at_end, True)])
+                self.assertNotIn("grace", r.notes())
+                self.assertIn("no client exit in time after its output ended", r.notes())
+
+    def test_later_stops_do_not_renew_the_grace(self):
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (104.0, lambda r: r.sig(INT)),
+                      (108.0, lambda r: r.sig(HUP)), (109.5, lambda r: r.sig(TERM))])
+        self.assertEqual(r.run(), 81)
+        self.assertEqual(r.sent, [(100.0, TERM), (104.0, INT), (108.0, TERM), (109.5, TERM)])
+        self.assertEqual(r.cleanups, [(110.0, True)])
+        self.assertEqual({d for _, d in r.armed}, {110.0})  # the timer is not renewed either
+
+    def test_a_flood_is_coalesced_and_forwarding_bounded_per_turn(self):
+        flood = [HUP, TERM, INT] * 5000
+        r = self.rig([(100.0, lambda r: r.sig(*flood)), (105.0, lambda r: r.sig(*flood))])
+        self.assertEqual(r.run(), 81)
+        self.assertEqual(r.sent, [(100.0, TERM), (100.0, INT), (105.0, TERM), (105.0, INT)])
+        self.assertEqual(r.cleanups, [(110.0, True)])
+        self.assertEqual(r.m.PENDING, {})
+        self.assertEqual(r.m.stop_code(), 128 + HUP)  # the first raw signal, HUP not mapped
+
+    def test_client_exit_with_stdout_open_fails_at_once_in_the_grace(self):
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (101.0, lambda r: r.exit(0))])
+        self.assertEqual(r.run(), 81)
+        self.assertEqual(r.cleanups, [(101.0, True)])
+        self.assertIn("its output is held open by another process", r.notes())
+
+    def test_signal_bookkeeping_and_wake_drain_are_bounded(self):
+        for first in (TERM, INT, HUP):
+            m = Rig(self).m
+            m.on_signal(first, None)
+            for _ in range(20000):
+                for s in (HUP, INT, TERM):
+                    m.on_signal(s, None)
+            self.assertEqual(m.STOP, {"first": first})
+            self.assertEqual(m.stop_code(), 128 + first)
+            want = [INT, TERM] if first == INT else [TERM, INT]
+            self.assertEqual(list(m.PENDING), want)  # each mapped stop once, in arrival order
+        # The wakeup pipe filled to capacity: one drain is one bounded read, not a loop.
+        try:
+            while True:
+                os.write(m.WAKE_W, b"\x0f" * 4096)
+        except BlockingIOError:
+            pass
+        m.drain_wake()
+        self.assertTrue(select.select([m.WAKE_R], [], [], 0)[0], "one drain emptied a full pipe")
+        for _ in range(64):
+            m.drain_wake()
+        self.assertFalse(select.select([m.WAKE_R], [], [], 0)[0])
+
+
+class HandoverAnchor(unittest.TestCase):
+    """Regressions: a suspend between two clock reads of one turn. The read that found a
+    terminal event or EOF in time anchors the cleanup deadline (a later read must not
+    give it a fresh one), and an exit bound passed by the relay, the exit and EOF being
+    seen, or the final reaping is never ordinary completion. Scripted clock."""
+
+    def rig(self, events, reads):
+        r = Rig(self)
+        r.events = [(at, make(r)) for at, make in events]
+        r.reads = reads
+        return r
+
+    def test_terminal_in_time_then_suspended_gets_no_fresh_bound(self):
+        # In time at 109.75 (grace to 110); suspended to 125 before any further read.
+        # A second read as the anchor would give cdl 135, exit bound 130: the relay and
+        # the exit at 126 would complete with 0, though the stop was 26 s before.
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.arrive(STOP_FRAME)),
+                      (126.0, lambda r: r.exit(0, eof=True))],
+                     {"classified": [109.75, 125.0]})
+        self.assertEqual(r.run(), 81, r.notes())
+        self.assertEqual(r.m.S.cdl, 119.75)  # from the in-time read
+        self.assertEqual(r.relayed, [], "relayed past the exit bound")
+        self.assertEqual(r.cleanups, [(125.0, True)])
+        self.assertEqual(r.quiesced, [])
+        self.assertIn("the exit bound passed before the terminal event was relayed", r.notes())
+        self.assertNotIn("grace", r.notes())
+
+    def test_terminal_in_time_with_the_suspend_inside_the_bound_relays(self):
+        # Control: the same, suspended only to 112 (bound 114.75): relayed, exit 0.
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.arrive(STOP_FRAME)),
+                      (113.0, lambda r: r.exit(0, eof=True))],
+                     {"classified": [109.75, 112.0]})
+        self.assertEqual(r.run(), 0, r.notes())
+        self.assertEqual(r.m.S.cdl, 119.75)
+        self.assertEqual(r.relayed, [(112.0, STOP_FRAME + b"\n", 114.75)])
+        self.assertEqual(r.cleanups, [])
+
+    def test_eof_in_time_then_suspended_gets_no_fresh_bound(self):
+        # A second read as the anchor would give cdl 135 and a cleanup at 130.
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.arrive(EOF))],
+                     {"eof": [109.75, 125.0]})
+        self.assertEqual(r.run(), 81, r.notes())
+        self.assertEqual(r.m.S.cdl, 119.75)
+        self.assertEqual(r.cleanups, [(125.0, True)])
+        self.assertIn("no client exit in time after its output ended", r.notes())
+        self.assertNotIn("grace", r.notes())
+
+    def test_eof_and_exit_in_time_then_suspended_gets_no_fresh_cleanup_budget(self):
+        # EOF and the exit seen together at 109.75 (grace to 110), no terminal event;
+        # suspended to 125 before the cleanup's first read. Anchored there, cleanup
+        # would set its own deadline then: cdl 135, a fresh budget.
+        r = self.rig([(100.0, lambda r: r.sig(TERM)), (109.75, lambda r: r.exit(0, eof=True))],
+                     {"eof": [109.75, 125.0]})
+        m = r.m
+
+        def cleanup(kill_first):  # what the real cleanup does first: end_deadline()
+            cdl = m.end_deadline()
+            r.cleanups.append((r.now(), kill_first, cdl))
+            return "removed"
+
+        m.cleanup = cleanup
+        self.assertEqual(r.run(), 81, r.notes())
+        self.assertEqual(m.S.cdl, 119.75)  # from the in-time read
+        self.assertEqual(r.cleanups, [(125.0, True, 119.75)])  # not renewed
+        self.assertEqual(r.quiesced, [])
+        self.assertIn("client lost after readiness (exit 0, no terminal event)", r.notes())
+        self.assertNotIn("grace", r.notes())
+
+    def test_exit_and_eof_seen_past_the_exit_bound_are_not_completion(self):
+        # Relayed at 100 (bound 105, cdl 110); the turn's first read is 104.5, then the
+        # host suspends: the read after the exit and EOF were seen is past the bound.
+        for label, after in [("at_the_bound", 105.0), ("past_it", 106.0)]:
+            with self.subTest(label):
+                r = self.rig([(104.5, lambda r: r.exit(0, eof=True))], {"exited": [after]})
+                r.pipe.append((STOP_FRAME, None))
+                self.assertEqual(r.run(), 81, r.notes())
+                self.assertEqual(r.relayed, [(100.0, STOP_FRAME + b"\n", 105.0)])
+                self.assertEqual(r.quiesced, [])
+                self.assertEqual(r.cleanups, [(after, True)])
+                self.assertIn("no client exit in time after its output ended", r.notes())
+        r = self.rig([(104.5, lambda r: r.exit(0, eof=True))], {"exited": [104.75]})
+        r.pipe.append((STOP_FRAME, None))
+        self.assertEqual(r.run(), 0, r.notes())  # control: just inside
+        self.assertEqual(r.quiesced, [(104.75, 110.0)])
+
+    def test_final_reaping_past_the_cleanup_deadline_is_not_completion(self):
+        for ends, code in [(109.75, 0), (110.0, 81), (130.0, 81)]:
+            with self.subTest(ends=ends):
+                r = self.rig([(104.0, lambda r: r.exit(0, eof=True))], {"quiesce": [ends]})
+                r.pipe.append((STOP_FRAME, None))
+                self.assertEqual(r.run(), code, r.notes())
+                self.assertEqual(r.quiesced, [(104.0, 110.0)])
+                if code:
+                    self.assertEqual(r.cleanups, [(ends, True)])
+                    self.assertIn("the cleanup deadline passed while reaping", r.notes())
+                else:
+                    self.assertEqual(r.cleanups, [])
+
+
+class TimerAbi(unittest.TestCase):
+    """The ctypes struct itimerspec is used only where it is the libc's (LP64)."""
+
+    def test_guard(self):
+        m = load_supervise()
+        for fd in (m.WAKE_R, m.WAKE_W):
+            self.addCleanup(os.close, fd)
+        ok = m.timer_abi_ok
+        self.assertTrue(ok(8, 8, 32))  # x86_64, aarch64, ... (LP64)
+        for label, sizes in [("x32", (4, 4, 16)), ("i386_arm32", (4, 4, 16)),
+                             ("long_not_ptr", (8, 4, 32)), ("ptr_not_long", (4, 8, 16)),
+                             ("odd_struct", (8, 8, 16))]:
+            self.assertFalse(ok(*sizes), label)
+        import ctypes
+        self.assertEqual(ctypes.sizeof(m.ITimerSpec), 4 * ctypes.sizeof(ctypes.c_long))
+        self.assertEqual(ok(ctypes.sizeof(ctypes.c_long), ctypes.sizeof(ctypes.c_void_p),
+                            ctypes.sizeof(m.ITimerSpec)), sys.maxsize > 2 ** 32)
+
+
+class TimerAbiRefused(Base):
+    def test_x32_layout_is_refused_before_any_spawn(self):
+        # ctypes reporting x32's sizes (4-byte long and pointer, 16-byte struct as
+        # declared): exit 2 before the context helper or anything else is started.
+        shim = os.path.join(tempfile.mkdtemp(prefix="rs-supervise-shim."), "shim.py")
+        self.addCleanup(shutil.rmtree, os.path.dirname(shim), True)
+        with open(shim, "w") as f:
+            f.write("import ctypes, runpy, sys\n"
+                    "real = ctypes.sizeof\n"
+                    "x32 = {'c_long': 4, 'c_void_p': 4, 'TimeSpec': 8, 'ITimerSpec': 16}\n"
+                    "ctypes.sizeof = lambda t: x32.get(getattr(t, '__name__', ''), None) or real(t)\n"
+                    "sup = sys.argv[1]\nsys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sup, run_name='__main__')\n")
+        r = self.run_(shim=shim, files={"run.out": ready_line() + "\n"})
+        r.wait()
+        self.assertEqual(r.code, 2, r.err)
+        self.assertIn("needs 64-bit (LP64) Linux", r.err)
+        self.assertEqual(r.file("calls"), "", "something was spawned")
+        self.assertEqual(r.out, "")
+
+
+class Suspend:
+    """A scripted suspend and resume in the real waits (supervise's own poll() and
+    Out.write, on select.poll) for real fds that stay silent. It stands in for
+    select (the waits' only way to block) and for the Alarm (the timerfd), on the rig's
+    clock as CLOCK_BOOTTIME: the host suspends once, just as the first wait with a
+    timeout begins. Boottime jumps by suspend_s; the poll timeout, counted on
+    CLOCK_MONOTONIC, has not run at all. At the resume the timer is readable if it is
+    armed at or before the new boottime (timekeeping_resume: the sleep time is added
+    to the boot offset, then tick_resume retriggers the hrtimers). The real poll then
+    runs; a wait still blocked 2 s after the resume is sleeping out its monotonic
+    timeout: the cutoff was not seen at the resume."""
+
+    POLLIN, POLLOUT = select.POLLIN, select.POLLOUT
+
+    def __init__(self, test, rig, suspend_s):
+        self.rig, self.suspend_s, self.suspended, self.armed = rig, suspend_s, False, []
+        self.fd, self.w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)  # the timer, readable or not
+        self.silent = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)  # never written, never closed
+        for fd in (self.fd, self.w) + self.silent:
+            test.addCleanup(os.close, fd)
+        rig.m.select, rig.m.S.alarm, rig.m.poll = self, self, rig.real_poll
+        rig.m.S.client.pidfd = rig.m.S.client.out = self.silent[0]  # the client: silent
+
+    def due(self):
+        return bool(self.armed) and self.armed[-1][1] <= self.rig.t
+
+    def arm(self, deadline):  # timerfd_settime: a new expiry, any earlier one dropped
+        self.armed.append((self.rig.t, deadline))
+        try:
+            os.read(self.fd, 64)
+        except BlockingIOError:
+            pass
+        if self.due():
+            os.write(self.w, b"\x01")
+
+    def poll(self):
+        k, real = self, select.poll()
+
+        class Wait:
+            def register(self, fd, events):
+                real.register(fd, events)
+
+            def poll(self, ms):
+                if ms > 0 and not k.suspended:
+                    k.suspended = True
+                    k.rig.t += k.suspend_s  # suspended: boottime runs on, monotonic not
+                    if k.due():
+                        os.write(k.w, b"\x01")  # the resume fires the expired timer
+                got = real.poll(min(ms, 2000))
+                if not got and ms > 2000:
+                    raise AssertionError("still blocked 2 s after the resume (t=%r, timeout %d ms)"
+                                         % (k.rig.t, ms))
+                return got
+
+        return Wait()
+
+
+class StopGraceSuspend(unittest.TestCase):
+    """A CLOCK_BOOTTIME cutoff (the stop grace, the exit bound after a handover) passed
+    while the host is suspended is seen at the resume, though no fd ever wakes the
+    wait. Real foreground() and its real poll() on silent fds, scripted suspend."""
+
+    def rig(self, suspend_s):
+        r = Rig(self)
+        return r, Suspend(self, r, suspend_s)
+
+    def test_grace_passed_while_suspended_is_seen_at_the_resume(self):
+        r, k = self.rig(60.0)
+        r.m.on_signal(TERM, None)
+        t = time.monotonic()
+        self.assertEqual(r.run(), 81, r.notes())
+        self.assertLess(time.monotonic() - t, 2.0)
+        self.assertEqual(r.sent, [(100.0, TERM)])
+        self.assertEqual(k.armed, [(100.0, 110.0)])  # the timer at the cutoff itself
+        self.assertEqual(r.cleanups, [(160.0, True)])
+        self.assertEqual(r.relayed, [])
+        self.assertIn("no terminal event or EOF within the 10 s stop grace", r.notes())
+
+    def test_exit_bound_after_the_handover_passed_while_suspended(self):
+        for label, first, armed, relayed in [
+            ("terminal", STOP_FRAME, [(100.0, 105.0)], [(100.0, STOP_FRAME + b"\n", 105.0)]),
+            ("eof", EOF, [(100.0, 105.0)], []),
+        ]:
+            with self.subTest(label):
+                r, k = self.rig(60.0)
+                r.m.on_signal(TERM, None)
+                r.pipe.append((first, None))  # classified in the first turn, inside the grace
+                t = time.monotonic()
+                self.assertEqual(r.run(), 81, r.notes())
+                self.assertLess(time.monotonic() - t, 2.0)
+                self.assertEqual(r.relayed, relayed)
+                self.assertEqual(r.relay_alarms, [k] if relayed else [])  # the relay too
+                self.assertEqual(k.armed, armed)  # the exit bound, not the dropped grace
+                self.assertEqual(r.cleanups, [(160.0, True)])
+                self.assertIn("no client exit in time after its output ended", r.notes())
+                self.assertNotIn("grace", r.notes())
+
+    def test_relay_to_a_stalled_stdout_ends_at_the_resume(self):
+        r = Rig(self)
+        k = Suspend(self, r, 60.0)
+        rd, wr = os.pipe2(os.O_CLOEXEC)  # the caller's stdout, never read: full
+        self.addCleanup(os.close, rd)
+        self.addCleanup(os.close, wr)
+        out = r.m.Out(wr)
+        self.addCleanup(os.close, out.fd)
+        try:
+            while True:
+                os.write(out.fd, b"\x00" * 4096)
+        except BlockingIOError:
+            pass
+        t = time.monotonic()
+        self.assertFalse(out.write(STOP_FRAME + b"\n", 105.0, alarm=k))
+        self.assertLess(time.monotonic() - t, 2.0)
+        self.assertEqual(k.armed, [(100.0, 105.0)])
+        self.assertEqual(r.t, 160.0)
+
+
+class BootAlarm(unittest.TestCase):
+    """The real timerfd of supervise's Alarm (no suspend: that is the kernel's part)."""
+
+    def test_fires_at_the_absolute_boottime_deadline_not_the_poll_timeout(self):
+        m = load_supervise()
+        for fd in (m.WAKE_R, m.WAKE_W):
+            self.addCleanup(os.close, fd)
+        import ctypes
+        a = m.Alarm(ctypes.CDLL(None, use_errno=True))
+        self.addCleanup(os.close, a.fd)
+        self.assertFalse(os.get_inheritable(a.fd))
+        self.assertFalse(os.get_blocking(a.fd))
+        silent = os.pipe2(os.O_CLOEXEC)
+        for fd in silent:
+            self.addCleanup(os.close, fd)
+        p = select.poll()
+        p.register(silent[0], select.POLLIN)
+        p.register(a.fd, select.POLLIN)
+        t = boottime()
+        a.arm(t + 0.25)
+        self.assertEqual(p.poll(30000), [(a.fd, select.POLLIN)])  # not the 30 s timeout
+        self.assertGreaterEqual(boottime(), t + 0.25)
+        self.assertLess(boottime() - t, 2.0)
+        a.arm(boottime() + 100)  # re-armed: the expiry above is dropped
+        self.assertEqual(p.poll(0), [])
+        a.arm(boottime() - 1)  # already passed: readable at once
+        self.assertEqual(p.poll(1000), [(a.fd, select.POLLIN)])
+        a.arm(boottime() + 100.5)
+        self.assertEqual(p.poll(0), [])
+
+
+class StopGraceRun(Base):
+    def test_nonresponsive_client_meets_the_grace_under_a_signal_flood(self):
+        # Real 10 s grace (fixed: no option shortens it). Ready, then one TERM whose
+        # delivery the client logs and ignores; then TERM/INT/HUP until the exit, through
+        # the grace and the cleanup. Generous watchdog; markers, not sleeps, sequence it.
+        r = self.run_(ms=20000, cleanup_ms=1000, files={"run.out": ready_line() + "\n", "run.tail": "nonresp"})
+        self.assertTrue(r.until(lambda: r.stdout_has('"event":"ready"')))
+        fd = os.pidfd_open(r.p.pid)
+        self.addCleanup(os.close, fd)
+        t = boottime()
+        signal.pidfd_send_signal(fd, TERM)
+        self.assertTrue(r.until(lambda: "TERM" in r.file("delivered")), "stop not forwarded")
+        stop = threading.Event()
+
+        def flood():
+            n = 0
+            while not stop.is_set():
+                try:
+                    signal.pidfd_send_signal(fd, (TERM, INT, HUP)[n % 3])
+                except ProcessLookupError:
+                    return
+                n += 1
+                if n % 16 == 0:
+                    time.sleep(0.001)
+
+        th = threading.Thread(target=flood, daemon=True)
+        th.start()
+        try:
+            r.wait(timeout=60)
+        finally:
+            stop.set()
+            th.join(10)
+        elapsed = boottime() - t
+        self.assertEqual(r.code, 81, r.err)
+        self.assertEqual(r.out, ready_line() + "\n", "anything but ready on stdout")
+        self.assertIn("no terminal event or EOF within the 10 s stop grace", r.err)
+        self.assertEqual(r.outcome(), "removed", r.err)
+        self.assertGreaterEqual(elapsed, 10.0, "ended before the grace")
+        self.assertLess(elapsed, 10.0 + 1.0 + 1.0 + 3.0, "grace renewed or cleanup unbounded")
+        self.assertGreaterEqual(float(r.file("rm.at")), t + 10.0 - 0.01, "cleanup before the grace ended")
+        self.assertEqual([c[:2] for c in r.helper_calls()],
+                         [["container", "inspect"], ["container", "inspect"], ["container", "rm"]])
+        self.assertByIdOnly(r)
+        self.assertQuiet(r)
 
 
 class Ownership(Base):
