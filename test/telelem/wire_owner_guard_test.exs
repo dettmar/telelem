@@ -512,19 +512,39 @@ defmodule Telelem.WireOwnerGuardTest do
     assert Authority.snapshot(ctx.auth).grants == %{}
   end
 
-  test "late queued start: the launcher expires at A, the witness kills the helper, the late child does no work",
+  test "late queued start: the launcher ends at A (:expired, or :witness_down after the witness's own close at A), the witness kills the helper, the late child does no work",
        ctx do
     r = start_h!(ctx)
     :ok = :sys.suspend(ctx.sup)
     sup = ctx.sup
     t0 = now()
 
-    assert OwnerGuard.start(ctx.sup, gopts(ctx, r, idle(), activation_ms: 100)) ==
-             {:error, :expired}
+    # The launcher (this process) and the runnable witness both act at A.
+    res = OwnerGuard.start(ctx.sup, gopts(ctx, r, idle(), activation_ms: 100))
+    assert res in [{:error, :expired}, {:error, :witness_down}]
 
     assert now() >= t0 + 100
-    [{:"$gen_call", {helper, _}, {:start_child, _}}] = mailbox(ctx.sup)
-    assert_receive {:telelem_owner_witness, _, :activation_never_released}, @t
+    [{:"$gen_call", {helper, _}, {:start_child, call}}] = mailbox(ctx.sup)
+    %{witness: w, ref: ref} = find_meta(call)
+
+    # The witness sends its report as its last act before returning
+    # normally. On :witness_down the launcher took its :DOWN, so the report
+    # (same sender and receiver, sent first) is already here: an abnormal
+    # witness exit sends no report and cannot pass as this label.
+    case res do
+      {:error, :witness_down} ->
+        assert_received {:telelem_owner_witness, ^ref, :activation_never_released}
+        refute Process.alive?(w)
+
+      {:error, :expired} ->
+        assert_receive {:telelem_owner_witness, ^ref, :activation_never_released}, @t
+    end
+
+    wm = Process.monitor(w)
+    assert_receive {:DOWN, ^wm, :process, ^w, wr}, @t
+    assert wr in [:normal, :noproc]
+    refute_received {:telelem_owner_witness, _, _}
+    refute_received {:telelem_owner_witness, _, _, _}
     refute Process.alive?(helper)
 
     # Processed after A: the child's init refuses and spawns nothing.
