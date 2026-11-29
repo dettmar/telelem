@@ -10,7 +10,7 @@
 #       --image-id sha256:HEX64 --manifest-sha256 HEX64 --tenant T --route R
 #   scripts/route-store/boot-artifact --store HOST_DIR --boot BOOT_DIR --out OUT \
 #       --image-id sha256:HEX64 --commit HEX40 --artifact-sha256 HEX64 \
-#       --boot-sha256 HEX64 --tenant T --route R
+#       --boot-sha256 HEX64 --tenant T --route R [--startup-deadline-ms N]
 #
 # Optional on all: --container-name NAME (default: unique telelem-route-store-*).
 # Harness only (start): --harness-control attaches stdin for the lifecycle suite; see
@@ -135,19 +135,133 @@
 #     "not_authorized" and authorizes no serving, binding or startup. Exit 0 is never
 #     readiness (see foreground.ex). Exit statuses as above, plus 6 runtime refused and
 #     1 internal or store_down (foreground.ex).
-#   - Startup deadline: none here. This launcher execs the docker client, so it cannot
-#     bound the time to "ready" without becoming a supervisor (read stdout, keep a
-#     timer, `docker kill NAME` on expiry, since killing the client does not stop the
-#     container). The VM bounds only its own wait for init (about 10 s, then exit 6
-#     boot_not_started); a boot that never reaches RouteStore.Foreground.main/1 is not
-#     bounded. The caller must pass --container-name, key readiness on "ready" and
-#     apply its own deadline by container name.
+#   - Startup deadline: none without --startup-deadline-ms (below). This launcher then
+#     execs the docker client and cannot bound the time to "ready". The VM bounds only
+#     its own wait for init (about 10 s, then exit 6 boot_not_started); a boot that
+#     never reaches RouteStore.Foreground.main/1 is not bounded. The caller must pass
+#     --container-name, key readiness on "ready" and apply its own deadline.
 #   - Stable staging: every check above is at one moment. A read-only bind does not
 #     freeze host bytes; OUT, BOOT_DIR and the checkout's pre-BEAM files must be
 #     trusted, stable staging that nothing untrusted writes until the VM exits.
 #     artifact_entry.sh rechecks the mounted bytes before erl, and the VM corroborates
 #     them after load; neither makes the host copy immutable.
+#
+# boot-artifact supervised startup (opt-in: --startup-deadline-ms N, 1..3600000 ms).
+# Without the flag nothing above changes: the same checks, then exec of the same docker
+# argv. With it, after the argv checks of step 1 this launcher execs
+# `python3 -I scripts/route-store/supervise` (Python 3.9+ stdlib, Linux 5.4+: pidfd),
+# which stays in the foreground. Its stdout must be a pipe or FIFO (the reader of the
+# ready event); anything else is refused (exit 2) before any process is started.
+#   - Budget: N ms on CLOCK_BOOTTIME from this launcher's start (/proc/uptime), so it
+#     includes every check. The supervisor first resolves the Docker context once
+#     (`docker context show`; exported as DOCKER_CONTEXT to every later call: the
+#     name is pinned, not its endpoint or the daemon behind it), then runs steps 0-7
+#     as its child (`launch boot-artifact-preflight ...`, internal: the same checks,
+#     then the docker argv on stdout instead of an exec).
+#   - Owned processes: every process it starts (context helper, preflight, docker
+#     client, inspect/rm helpers) is its child in a new session, held by a pidfd from
+#     the spawn on; signals go by pidfd; a process group is killed only while its
+#     leader is unreaped. It is a child subreaper: a descendant that left its group
+#     and was orphaned becomes its child and is killed and reaped by pidfd. A helper
+#     counts as finished only after its leader exited and its group and any orphan
+#     were killed and reaped (a descendant left holding its stdout does not hold the
+#     run up). A helper is not started without time left before its deadline and its
+#     result is not accepted after it. A process that started but could not be
+#     tracked (no pidfd) is killed with its group at once and left to that sweep; for
+#     the docker client this counts as started (it may have sent create), never as
+#     not_created. A stop
+#     signal (TERM, INT, HUP) or the deadline during the context helper or the
+#     preflight kills and reaps that whole tree: exit 128+N or 124, "container
+#     not_created". A preflight refusal keeps its own line and status.
+#   - Cidfile: never caller-supplied. Before creating anything, TMPDIR (or /tmp) must
+#     be an absolute canonical directory owned by root or the caller, not group- or
+#     other-writable unless sticky, and not inside --store, --boot or --out (else exit
+#     2). Each run then makes its own fresh directory there (mkdtemp, mode 0700) and
+#     adds `--cidfile DIR/cid` right after `run`; overlapping launches never
+#     share a path. The complete ID in it (exactly 64 lowercase hex, a regular file of
+#     the caller) is evidence that docker created the container, not that it started.
+#     The directory is removed once the outcome is confirmed, kept (and reported) when
+#     it is not.
+#   - Output: the VM's stdout is read as frames: complete newline-terminated lines of
+#     at most 4096 bytes of compact ASCII JSON, without duplicate keys, floats or
+#     non-finite numbers; at most one frame plus one byte is ever buffered, and any
+#     parser failure (syntax, depth) is a protocol failure that goes through cleanup.
+#     Nothing is relayed before it is classified. Accepted frames:
+#     "ready" (exactly RouteStore.Foreground's keys and types at every level; the
+#     tenant, route, commit, artifact and boot-manifest pins; mode boot_artifact,
+#     listener "none", serving "not_authorized", runtime gate_pass, os_pid "1"; a
+#     record whose integers are positive with at most 310 digits and whose
+#     last_plan_digest is null exactly when rev is 1) and the terminal events
+#     stopped, store_down and error (boot 5, runtime 6, start 3, foreground internal
+#     1), each with its closed keys and values; after readiness only stopped/closed,
+#     store_down and the internal error. Anything else is a protocol failure.
+#   - Readiness: "ready" is written to stdout at most once, only after the cidfile
+#     holds a complete ID and `docker container inspect ID` (no --format: its JSON
+#     array, parsed strictly) holds exactly one record with that full ID, name /NAME,
+#     the image ID, label telelem.route-store=boot-artifact, exactly one writable mount
+#     (bind /sbx/store from HOST_DIR) and State running; that inspect is abandoned as
+#     soon as the client exits or writes more, and not started at all when its output
+#     after "ready" is already buffered (80). The write is a bounded
+#     non-blocking whole-frame write (one atomic pipe write, on a description of its
+#     own: the inherited stdout's flags are never changed) gated by a recheck
+#     before every attempt: no stop, deadline not passed, client not exited, no further
+#     output or EOF pending. A frame that cannot be written in time is not published.
+#   - After publication it stays in the foreground. TERM and INT are forwarded to the
+#     client by pidfd (HUP as TERM; --sig-proxy passes them on). Ordinary completion
+#     needs a valid terminal event relayed in full, EOF, the client's own exit with the
+#     status that event implies (stopped 0, store_down 1, internal error 1) within half
+#     the cleanup time, and no descendant left: then that status. Once the client has
+#     exited (or its output ended) nothing is waited for beyond that bound; an output
+#     still held open by another process after the client's exit is a failure. Only
+#     the VM ever
+#     reports "stopped". Anything else (client lost, other frames, stalled stdout,
+#     wrong status): cleanup, exit 81.
+#   - Cleanup (every failure): one absolute deadline, 10 s after the first ending step
+#     (a failure, the classification of a terminal event before or after publication,
+#     or after publication EOF), for all of it; nothing restarts it. After a terminal
+#     event its relay and the client's own exit are due within the first half. First quiesce: the
+#     client is SIGKILLed at once (before publication: it must send no further
+#     request; when it already exited by itself it is only reaped), and every owned
+#     process and orphaned descendant is killed and reaped. Only then, and only with a
+#     complete ID: inspect by that ID (identity as above, any state, so a container
+#     that is only Created qualifies) and `docker container rm -f ID` (a SIGKILL, not an
+#     orderly store stop). Nothing acts by name. Docker helpers end 1 s (at most a
+#     quarter of the cleanup time) before the deadline; a final quiesce reaps them by
+#     it. A daemon request already sent (create, start) cannot be cancelled. One
+#     stderr line: "route-store: supervisor: container removed|not_created|
+#     unconfirmed[ REASON...] id=ID|none name=NAME cidfile=PATH". removed = rm -f of
+#     the verified ID returned 0; unconfirmed = no complete ID (create may or may not
+#     have happened), a failed or mismatched lookup, a failed remove, or any owned
+#     process or orphan not reaped by the deadline (even after a successful remove);
+#     it never means absent.
+#   - Exit statuses: before publication 124 deadline, 128+N stop, 80 not confirmed
+#     (protocol, record, ID, verification, commit recheck, write), the preflight's own
+#     status, 127 docker not runnable, or the client's own status when it exited by
+#     itself (80 if that disagrees with its terminal event). After publication: the
+#     implied status on ordinary completion, else 81. 2: supervisor prerequisites
+#     (Python, pidfd, /proc/self/task/*/children, stdout type, TMPDIR).
+#   - Diagnostics are queued and written only after cleanup has finished, just before
+#     the exit: to a pipe, FIFO or tty stderr, non-blocking on a description of their
+#     own, 1 s in total, the rest dropped. Any other stderr (a file, a socket) gets
+#     none; the exit status still tells the class. A relayed terminal event gets at
+#     most 5 s, within that first half of the cleanup deadline.
+#   - Limits: SIGKILL (or loss) of the supervisor itself leaves the client and the
+#     container running, as without supervision. The commit recheck and the write
+#     are separate steps: an event in between is handled after publication (so
+#     "ready" can be followed at once by a terminal event). The store lock's release
+#     is not checked. A descendant that escapes both its group and the subreaper
+#     (none of the tools here does) is not seen. Docker CLI behaviour this relies on
+#     is held for real-host acceptance: --cidfile written only after create returns
+#     and before start, refused for an existing path, removed on a failed create,
+#     kept after exit; inspect of a Created container listing its mounts; a client
+#     killed after create leaving no ID ("unconfirmed"); --rm removal races reported
+#     as failures; `docker context show` and DOCKER_CONTEXT with DOCKER_HOST set.
 set -euo pipefail
+
+# --startup-deadline-ms: the budget starts here (/proc/uptime: CLOCK_BOOTTIME, cs).
+t0=
+{ read -r up _ </proc/uptime && [[ $up =~ ^[0-9]+\.[0-9]{2}$ ]] &&
+  t0=$((${up%.*} * 100 + 10#${up#*.})); } 2>/dev/null || :
 
 ME=route-store
 die() { printf '%s: %s\n' "$ME" "$*" >&2; exit 2; }
@@ -165,6 +279,10 @@ PREBEAM=(scripts/route-store/artifact_entry.sh scripts/route-store/boot_mounts.s
 (($# >= 1)) || die "usage: launch provision|start|boot-validated|boot-artifact --store HOST_DIR ..."
 mode=$1
 shift
+# Internal (scripts/route-store/supervise only): boot-artifact's checks, then its docker
+# argv on stdout instead of an exec.
+emit=0
+if [[ $mode == boot-artifact-preflight ]]; then mode=boot-artifact emit=1; fi
 case $mode in
   provision | start) IMAGE="${TELELEM_IMAGE:-telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0}" ;;
   boot-validated | boot-artifact)
@@ -173,6 +291,7 @@ case $mode in
 esac
 
 store= name= harness=0 pass=() boot= image_id= msha= tenant= route= out= commit= asha= bsha=
+sdl= fwd=()
 idre='^[a-zA-Z0-9_-]{1,64}$'
 if [[ $mode == boot-artifact ]]; then
   # Closed argv: each flag once, every value non-empty, nothing passed through.
@@ -188,12 +307,14 @@ if [[ $mode == boot-artifact ]]; then
       --tenant) v=tenant ;;
       --route) v=route ;;
       --container-name) v=name ;;
+      --startup-deadline-ms) v=sdl ;;
       --manifest-sha256) die "boot-artifact takes separate pins: --artifact-sha256 and --boot-sha256" ;;
-      *) die "boot-artifact takes only --store --boot --out --image-id --commit --artifact-sha256 --boot-sha256 --tenant --route [--container-name]" ;;
+      *) die "boot-artifact takes only --store --boot --out --image-id --commit --artifact-sha256 --boot-sha256 --tenant --route [--container-name] [--startup-deadline-ms N]" ;;
     esac
     (($# >= 2)) && [[ -n $2 ]] || die "$1 needs a non-empty value"
     [[ -z ${!v} ]] || die "$1 given twice"
     printf -v "$v" '%s' "$2"
+    [[ $v == sdl ]] || fwd+=("$1" "$2")
     shift 2
   done
   [[ -n $store && -n $boot && -n $out && -n $image_id && -n $commit && -n $asha && -n $bsha &&
@@ -206,6 +327,15 @@ if [[ $mode == boot-artifact ]]; then
   [[ $asha != "$bsha" ]] || die "--artifact-sha256 and --boot-sha256 are separate pins and must differ"
   [[ $tenant =~ $idre && $route =~ $idre && $tenant != -* && $route != -* ]] ||
     die "--tenant and --route must be ids [a-zA-Z0-9_-]{1,64} not starting with '-'"
+  if [[ -n $sdl ]]; then
+    ((emit == 0)) || die "--startup-deadline-ms is not an option of the internal preflight"
+    [[ $sdl =~ ^[1-9][0-9]{0,6}$ ]] && ((sdl <= 3600000)) ||
+      die "--startup-deadline-ms must be an integer 1..3600000"
+    [[ -n $t0 ]] || die "--startup-deadline-ms needs a readable /proc/uptime"
+    command -v python3 >/dev/null 2>&1 || die "python3 not found (needed by --startup-deadline-ms)"
+    exec python3 -I "$HERE/supervise" --t0-cs "$t0" --startup-ms "$sdl" -- \
+      "$HERE/launch" boot-artifact-preflight "${fwd[@]}"
+  fi
 elif [[ $mode == boot-validated ]]; then
   # Closed argv: each flag once (even if an earlier value was empty), nothing passed
   # through unchecked.
@@ -391,16 +521,23 @@ if [[ $mode == boot-artifact ]]; then
   add_bind "$WRAP" /opt/lock/with-route-store-lock ro
   add_bind "$boot" /sbx/boot ro
   add_bind "$store" /sbx/store
-  exec docker run --rm --pull never --log-driver none --name "$name" --label telelem.route-store="$mode" \
-    --sig-proxy=true --init=false \
-    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --user "$(id -u):$(id -g)" --workdir / --no-healthcheck \
-    "${bmounts[@]}" \
-    --entrypoint /usr/bin/env \
-    "$IMAGE" -i \
-    PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 \
-    ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0 \
-    /bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit"
+  drun=(run --rm --pull never --log-driver none --name "$name" --label telelem.route-store="$mode"
+    --sig-proxy=true --init=false
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+    --user "$(id -u):$(id -g)" --workdir / --no-healthcheck
+    "${bmounts[@]}"
+    --entrypoint /usr/bin/env
+    "$IMAGE" -i
+    PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8
+    ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0
+    /bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit")
+  if ((emit)); then
+    # The supervisor's record (NUL-separated): what it pins, then this argv.
+    printf '%s\0' telelem-route-store-preflight-v1 "$name" "$image_id" "$store" "$boot" \
+      "$out" "$tenant" "$route" "$commit" "$asha" "$bsha" -- "${drun[@]}"
+    exit 0
+  fi
+  exec docker "${drun[@]}"
 fi
 
 if [[ $mode == boot-validated ]]; then

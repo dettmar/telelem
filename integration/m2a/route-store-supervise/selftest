@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""No-daemon checks of scripts/route-store/supervise (TEL-015, the opt-in supervised
+boot-artifact start). Host only, Python stdlib, no Docker daemon, container, network,
+listener, TLS or store:
+
+  python3 -I -B integration/m2a/route-store-supervise/selftest [-v] [TestCase[.test]]
+
+The supervisor runs against a fake preflight (fakepre: prints the preflight record,
+hangs, refuses, or leaves an escaped descendant) and a fake `docker` first on PATH
+(fakedocker: context, run, inspect and rm, scripted per test, logging every call with
+the DOCKER_CONTEXT it saw). This is evidence about the supervisor's own ownership,
+classification, bounds and cleanup order only. Docker CLI behaviour (cidfile timing
+and retention, inspect of a Created container, --rm races, context resolution) is held
+for real-host acceptance. ready.json is the "ready" event of RouteStore.Foreground for
+the pins below (test/route_store/supervise_test.exs checks it against the real code).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+SUP = os.path.join(ROOT, "scripts", "route-store", "supervise")
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+READY = json.loads(read(os.path.join(HERE, "ready.json")))
+
+NAME = "telelem-route-store-boot-artifact-test"
+IMG = "sha256:" + "a" * 64
+STORE, BOOT, OUT = "/srv/telelem-test/store", "/srv/telelem-test/boot", "/srv/telelem-test/out"
+TENANT, ROUTE, COMMIT, ASHA, BSHA = "t1", "r1", "c" * 40, "1" * 64, "2" * 64
+STOPPED = '{"event":"stopped","reason":"sigterm","store":"closed"}'
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def compact(o):
+    return json.dumps(o, separators=(",", ":"))
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def load_supervise():
+    loader = importlib.machinery.SourceFileLoader("rs_supervise", SUP)
+    spec = importlib.util.spec_from_loader("rs_supervise", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+FAKEDOCKER = r"""#!/bin/sh
+F=$FAKE
+{ printf 'ctx=%s' "${DOCKER_CONTEXT-}"; for a in "$@"; do printf '\037%s' "$a"; done; printf '\n'; } >>"$F/calls"
+alive() { [ -f "$F/$1" ] && kill -0 "$(cat "$F/$1")" 2>/dev/null && echo yes || echo no; }
+case "$1" in
+context)
+  [ -f "$F/context.hang" ] && exec sleep 300
+  if [ -f "$F/context.leave" ]; then  # a descendant that keeps stdout open
+    sleep 300 &
+    echo $! >"$F/ctxchild.pid"
+  fi
+  echo ctxA
+  exit 0 ;;
+run)
+  [ "$2" = --cidfile ] || exit 99
+  echo $$ >"$F/run.pid"
+  if [ -f "$F/cid.fixed" ]; then cat "$F/cid.fixed" >"$3"
+  elif [ ! -f "$F/cid.none" ]; then printf %s "$3" | sha256sum | cut -c1-64 | tr -d '\n' >"$3"; fi
+  [ -f "$F/run.out" ] && cat "$F/run.out"
+  case $(cat "$F/run.tail" 2>/dev/null || echo hang) in
+    exit*) t=$(cat "$F/run.tail"); exit "${t#exit}" ;;
+    hang) exec sleep 300 ;;
+    orphan)
+      setsid sleep 300 </dev/null >/dev/null 2>&1 &
+      echo $! >"$F/orphan.pid"
+      exec sleep 300 ;;
+    sleepexit)  # exits by itself shortly after its output
+      sleep 0.5
+      exit 0 ;;
+    holdexit)  # exits while a descendant keeps its stdout open
+      sleep 300 &
+      echo $! >"$F/hold.pid"
+      exit 0 ;;
+    term)
+      sleep 300 </dev/null >/dev/null 2>&1 &
+      s=$!
+      trap 'kill $s; cat "$F/stop.out"; [ -f "$F/stop.hold" ] && { sleep 300 & echo $! >"$F/hold.pid"; }; exit "$(cat "$F/stop.rc" 2>/dev/null || echo 0)"' TERM
+      wait $s
+      exit 97 ;;
+  esac ;;
+container)
+  for a in "$@"; do cid=$a; done
+  case "$2" in
+  inspect)
+    echo "inspect client_alive=$(alive run.pid) orphan_alive=$(alive orphan.pid)" >>"$F/order"
+    [ -f "$F/inspect.hang" ] && exec sleep 300
+    [ -f "$F/inspect.sleep" ] && sleep "$(cat "$F/inspect.sleep")"
+    [ -f "$F/inspect.rc" ] && exit "$(cat "$F/inspect.rc")"
+    # As `docker container inspect ID` prints it: an indented JSON array, then "\n".
+    extra=
+    [ -f "$F/inspect.extra_rw" ] && extra=',
+            {"Type": "bind", "Source": "/x", "Destination": "/x", "Mode": "", "RW": true, "Propagation": "private"}'
+    cat <<JSON
+[
+    {
+        "Id": "$cid",
+        "Created": "2026-11-28T00:00:00.000000000Z",
+        "State": {
+            "Status": "$(cat "$F/inspect.status" 2>/dev/null || echo running)",
+            "Running": $(cat "$F/inspect.running" 2>/dev/null || echo true),
+            "Pid": 4242
+        },
+        "Image": "$IMG",
+        "Name": "$(cat "$F/inspect.name" 2>/dev/null || echo "/$NAME")",
+        "Mounts": [
+            {"Type": "bind", "Source": "$OUT/rt", "Destination": "/opt/artifact/rt", "Mode": "", "RW": false, "Propagation": "private"},
+            {"Type": "bind", "Source": "$STORE", "Destination": "/sbx/store", "Mode": "", "RW": true, "Propagation": "private"}$extra
+        ],
+        "Config": {
+            "Labels": {
+                "telelem.route-store": "boot-artifact"
+            }
+        }
+    }
+]
+JSON
+    exit 0 ;;
+  rm)
+    echo "rm client_alive=$(alive run.pid) orphan_alive=$(alive orphan.pid)" >>"$F/order"
+    read -r up _ </proc/uptime
+    echo "$up" >"$F/rm.at"
+    [ -f "$F/rm.hang" ] && exec sleep 300
+    exit "$(cat "$F/rm.rc" 2>/dev/null || echo 0)" ;;
+  esac ;;
+esac
+exit 98
+"""
+
+FAKEPRE = r"""#!/bin/sh
+F=$FAKE
+case $(cat "$F/pre.mode" 2>/dev/null || echo ok) in
+  hang) sleep 300; exit 0 ;;
+  orphanhang)
+    setsid sleep 300 </dev/null >/dev/null 2>&1 &
+    echo $! >"$F/orphan.pid"
+    sleep 300; exit 0 ;;
+  refuse) echo "route-store: --out is not canonical" >&2; exit 2 ;;
+  garbage) printf 'not a record'; exit 0 ;;
+esac
+printf '%s\0' telelem-route-store-preflight-v1 "$NAME" "$IMG" "$STORE" "$BOOT" "$OUT" \
+  "$TENANT" "$ROUTE" "$COMMIT" "$ASHA" "$BSHA" -- run --rm --name "$NAME" \
+  --label telelem.route-store=boot-artifact "$IMG" -i /bin/sh entry
+"""
+
+
+class Run:
+    """One supervisor run in a fresh directory, with scripted fakes."""
+
+    def __init__(self, ms=3000, cleanup_ms=1000, relay_ms=300, stdout=None, stderr=None, files=None,
+                 tmp=None, env=None, shim=None):
+        self.d = tempfile.mkdtemp(prefix="rs-supervise-test.")
+        self.fake = os.path.join(self.d, "fake")
+        self.bin = os.path.join(self.d, "bin")
+        self.tmp = os.path.join(self.d, "tmp")
+        for p in (self.fake, self.bin, self.tmp):
+            os.mkdir(p, 0o700)
+        self.tmp = tmp or self.tmp  # a shared TMPDIR for overlapping launches
+        for name, text in (("docker", FAKEDOCKER), ("fakepre", FAKEPRE)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        for k, v in (files or {}).items():
+            with open(os.path.join(self.fake, k), "w") as f:
+                f.write(v)
+        self.out_path = os.path.join(self.d, "stdout")
+        self.err_path = os.path.join(self.d, "stderr")
+        env_over, env = env, {
+            "PATH": self.bin + ":/usr/bin:/bin",
+            "FAKE": self.fake,
+            "TMPDIR": self.tmp,
+            "NAME": NAME, "IMG": IMG, "STORE": STORE, "BOOT": BOOT, "OUT": OUT,
+            "TENANT": TENANT, "ROUTE": ROUTE, "COMMIT": COMMIT, "ASHA": ASHA, "BSHA": BSHA,
+        }
+        env.update(env_over or {})
+        self.buf, self.reader = bytearray(), None
+        if stdout is None:  # the supported sink: a pipe, drained by a reader thread
+            rd, out = os.pipe()
+            self.reader = threading.Thread(target=self._drain, args=(rd,), daemon=True)
+            self.reader.start()
+        else:
+            out = stdout
+        self.errbuf, self.err_at, self.err_reader = bytearray(), None, None
+        if stderr is None:  # diagnostics go only to a pipe, FIFO or tty
+            erd, err = os.pipe()
+            self.err_reader = threading.Thread(target=self._drain_err, args=(erd,), daemon=True)
+            self.err_reader.start()
+        else:
+            err = stderr
+        self.t0 = boottime()
+        self.p = subprocess.Popen(
+            [sys.executable, "-I", "-B"] + ([shim] if shim else []) + [SUP, "--t0-cs", str(int(self.t0 * 100)),
+             "--startup-ms", str(ms), "--cleanup-ms", str(cleanup_ms), "--relay-ms", str(relay_ms),
+             "--", "/bin/sh", os.path.join(self.bin, "fakepre")],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env)
+        if stdout is None:
+            os.close(out)
+        if stderr is None:
+            os.close(err)
+
+    def _drain_err(self, rd):
+        while True:
+            b = os.read(rd, 65536)
+            if not b:
+                break
+            if self.err_at is None:
+                self.err_at = boottime()
+            self.errbuf += b
+        os.close(rd)
+
+    def _drain(self, rd):
+        while True:
+            b = os.read(rd, 65536)
+            if not b:
+                break
+            self.buf += b
+        os.close(rd)
+
+    def wait(self, timeout=30):
+        self.code = self.p.wait(timeout)
+        self.ms = (boottime() - self.t0) * 1000
+        for t in (self.reader, self.err_reader):
+            if t is not None:
+                t.join(10)
+        self.out = bytes(self.buf).decode("utf-8", "replace")
+        self.err = bytes(self.errbuf).decode("utf-8", "replace")
+        return self
+
+    def _read(self, path):
+        try:
+            with open(path, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def file(self, name):
+        return self._read(os.path.join(self.fake, name))
+
+    def calls(self):
+        return [line.split("\x1f") for line in self.file("calls").splitlines()]
+
+    def helper_calls(self):
+        return [c[1:] for c in self.calls() if c[1] not in ("run", "context")]
+
+    def until(self, pred, timeout=10):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def stdout_has(self, text):
+        return text.encode() in bytes(self.buf)
+
+    def alive(self, pidfile):
+        txt = self.file(pidfile).strip()
+        if not txt:
+            return False
+        try:
+            os.kill(int(txt), 0)
+        except ProcessLookupError:
+            return False
+        with open("/proc/%s/stat" % txt) as f:  # a zombie still answers kill -0
+            return f.read().split(") ")[1][0] != "Z"
+
+    def outcome(self):
+        m = re.search(r"^route-store: supervisor: container (\S+)", self.err, re.M)
+        return m.group(1) if m else None
+
+    def cleanup(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+
+# Ordinary fault injection for the cases a normal host cannot produce on demand: right
+# after the docker client's spawn, os.pidfd_open (RS_FAULT=pidfd) or the first later
+# post-spawn step, os.set_blocking on its output (RS_FAULT=blocking), fails once.
+SHIM = r"""
+import os, runpy, subprocess, sys
+sys.dont_write_bytecode = True
+real_open, real_block, real_init = os.pidfd_open, os.set_blocking, subprocess.Popen.__init__
+fault = os.environ.get("RS_FAULT", "pidfd")
+last, done = [], []
+def init(self, args, *a, **k):
+    last[:] = [list(args)]
+    real_init(self, args, *a, **k)
+def client():
+    return not done and last and last[0][:2] == ["docker", "run"]
+def pidfd_open(pid, *a):
+    if fault == "pidfd" and client():
+        done.append(pid)
+        raise OSError(24, "Too many open files (injected)")
+    return real_open(pid, *a)
+def set_blocking(fd, flag):
+    if fault == "blocking" and client():
+        done.append(fd)
+        raise OSError(9, "Bad file descriptor (injected)")
+    return real_block(fd, flag)
+subprocess.Popen.__init__ = init
+os.pidfd_open = pidfd_open
+os.set_blocking = set_blocking
+sup = sys.argv[1]
+sys.argv = sys.argv[1:]
+runpy.run_path(sup, run_name="__main__")
+"""
+
+
+def ready_line(o=None):
+    return compact(READY if o is None else o)
+
+
+class Base(unittest.TestCase):
+    def run_(self, **kw):
+        r = Run(**kw)
+        self.addCleanup(r.cleanup)
+        self.addCleanup(lambda: r.p.poll() is None and r.p.kill())
+        return r
+
+    def assertByIdOnly(self, r):
+        calls = r.calls()
+        self.assertEqual(calls[0][1:], ["context", "show"])  # resolved once, then pinned
+        for c in calls[1:]:
+            self.assertEqual(c[0], "ctx=ctxA", c)
+        for args in r.helper_calls():
+            self.assertTrue(HEX64.match(args[-1]), args)
+            self.assertNotIn(NAME, args)
+            self.assertIn(args[:2], (["container", "inspect"], ["container", "rm"]), args)
+
+    def run_cid(self, r):
+        for c in r.calls():
+            if c[1] == "run":
+                self.assertEqual(c[2], "--cidfile")
+                return c[3]
+        return None
+
+    def assertQuiet(self, r):
+        for pidfile in ("run.pid", "orphan.pid", "hold.pid", "ctxchild.pid"):
+            self.assertFalse(r.alive(pidfile), pidfile + " left running")
+
+
+## the frame classifier (in-process) ---------------------------------------------------
+
+
+class Frames(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_supervise()
+
+        class F:
+            tenant, route, commit, asha, bsha = TENANT, ROUTE, COMMIT, ASHA, BSHA
+
+        cls.pins = F()
+
+    def ok(self, o):
+        return self.m.ready_ok(self.m.load(compact(o).encode()), self.pins)
+
+    def mutate(self, path, value):
+        o = json.loads(json.dumps(READY))
+        t = o
+        for k in path[:-1]:
+            t = t[k]
+        if value is KeyError:
+            del t[path[-1]]
+        else:
+            t[path[-1]] = value
+        return o
+
+    def test_fixture_in_any_key_order(self):
+        def reorder(o, rev):
+            if isinstance(o, dict):
+                return {k: reorder(o[k], rev) for k in sorted(o, reverse=rev)}
+            return o
+
+        for rev in (False, True):
+            self.assertTrue(self.ok(reorder(READY, rev)))
+
+    def test_pins_shape_and_types(self):
+        bad = [
+            (("tenant_id",), "t2"), (("boot", "tenant_id"), "t2"), (("record", "route_id"), "r2"),
+            (("commit",), "b" * 40), (("artifact_sha256",), "3" * 64),
+            (("boot", "manifest_sha256"), "3" * 64), (("serving",), "authorized"),
+            (("listener",), "tcp"), (("mode",), "boot_validated"), (("runtime",), "x"),
+            (("os_pid",), "7"), (("os_pid",), 1), (("event",), "READY"), (("extra",), 1),
+            (("runtime",), KeyError), (("boot",), KeyError), (("record", "x"), {}),
+            (("boot", "deployments"), []), (("boot", "deployments"), ["b", "a"]),
+            (("boot", "deployments"), ["a", "a"]), (("record", "deployments"), ["a", "a"]),
+            (("record", "deployments"), ["a"]), (("record", "preferred"), "z"),
+            (("record", "digest"), "E" * 64), (("record", "max_attempts"), 3),
+            (("record", "max_attempts"), True), (("record", "fallback_on_refusal"), 1),
+            # Store integers: positive, at most 310 digits; rev 1 <=> no last plan digest.
+            (("record", "rev"), 0), (("record", "rev"), -1), (("record", "rev"), True),
+            (("record", "rev"), "1"), (("record", "rev"), 10 ** 310),
+            (("record", "deadline_ms"), 0), (("record", "deadline_ms"), 10 ** 310),
+            (("record", "last_plan_digest"), "d" * 64),
+        ]
+        for path, value in bad:
+            self.assertFalse(self.ok(self.mutate(path, value)), (path, value))
+        o = self.mutate(("record", "rev"), 2)
+        self.assertFalse(self.ok(o))
+        o["record"]["last_plan_digest"] = "d" * 64
+        self.assertTrue(self.ok(o))
+        o["record"]["rev"] = 10 ** 309
+        self.assertTrue(self.ok(o))
+
+    def test_syntax_outside_the_closed_frame(self):
+        line = ready_line()
+        for bad in [
+            line.replace('"event":"ready"', '"event":"ready","event":"ready"'),
+            line.replace('"event":"ready"', '"event": "ready"'),
+            line.replace('"rev":1', '"rev":1.0'),
+            line.replace('"rev":1', '"rev":1e0'),
+            line.replace('"rev":1', '"rev":NaN'),
+            line.replace('"rev":1', '"rev":01'),
+            line[:-1],
+            line + "x" * 4096,
+        ]:
+            with self.assertRaises((self.m.Bad, ValueError)):
+                o = self.m.load(bad.encode())
+                if not self.m.ready_ok(o, self.pins):
+                    raise self.m.Bad("rejected")
+
+    def test_terminal_events_per_phase(self):
+        t = self.m.terminal
+        cases = [
+            ({"event": "stopped", "reason": "sigterm", "store": "closed"}, 0, 0),
+            ({"event": "stopped", "reason": "other", "store": "not_opened"}, 0, None),
+            ({"event": "store_down", "reason": "exited"}, 1, 1),
+            ({"event": "error", "op": "foreground", "reason": "internal"}, 1, 1),
+            ({"event": "error", "op": "boot", "reason": "manifest_digest_mismatch"}, 5, None),
+            ({"event": "error", "op": "start", "reason": "fetch_failed"}, 3, None),
+            ({"event": "error", "op": "runtime", "reason": "a", "codes": ["a", "b"]}, 6, None),
+            ({"event": "error", "op": "runtime", "reason": "b", "codes": ["a", "b"]}, None, None),
+            ({"event": "error", "op": "runtime", "reason": "a"}, None, None),
+            ({"event": "stopped", "reason": "sigterm"}, None, None),
+            ({"event": "stopped", "reason": "sigkill", "store": "closed"}, None, None),
+            ({"event": "store_down", "reason": "exited", "x": 1}, None, None),
+            ({"event": "error", "op": "boot", "reason": "a b"}, None, None),
+            ({"event": "error", "op": "other", "reason": "x"}, None, None),
+            ({"event": "ready"}, None, None),
+            ([], None, None),
+        ]
+        for o, pre, post in cases:
+            self.assertEqual(t(o, False), pre, o)
+            self.assertEqual(t(o, True), post, o)
+
+
+    def test_no_write_after_the_cutoff(self):
+        # Controlled clock: before the cutoff the pipe is full; it becomes writable
+        # (drained) only once the clock is past the cutoff. Nothing may be written.
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, rd)
+        self.addCleanup(os.close, wr)
+        os.set_blocking(wr, False)
+        try:
+            while True:
+                os.write(wr, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        out = object.__new__(self.m.Out)
+        out.fd = wr
+        clock = iter([0.0, 0.5])
+        real_now = self.m.now
+        self.m.now = lambda: next(clock, 2.0)  # 0, 0.5, then past the cutoff (1.0)
+        self.addCleanup(setattr, self.m, "now", real_now)
+
+        def drain():
+            time.sleep(0.2)
+            os.set_blocking(rd, False)
+            try:
+                while os.read(rd, 65536):
+                    pass
+            except BlockingIOError:
+                pass
+
+        t = threading.Thread(target=drain)
+        t.start()
+        self.assertFalse(out.write(b"late\n", 1.0))
+        t.join()
+        os.set_blocking(rd, False)
+        with self.assertRaises(BlockingIOError):
+            os.read(rd, 1)  # empty: the frame was not written after the cutoff
+        # Already past the cutoff with a writable pipe: no attempt at all.
+        self.m.now = lambda: 2.0
+        self.assertFalse(out.write(b"late\n", 1.0))
+        with self.assertRaises(BlockingIOError):
+            os.read(rd, 1)
+
+    def test_parser_failures_are_contained(self):
+        try:  # within one frame: parsed (Python 3.14) or a contained depth failure (3.11)
+            self.assertEqual(self.m.terminal(self.m.load(("[" * 2000 + "]" * 2000).encode()), False), None)
+        except self.m.Bad:
+            pass
+        with self.assertRaises(self.m.Bad):  # RecursionError inside the parser
+            self.m.strict_json('{"a":' * 100000 + "1" + "}" * 100000)
+
+    def test_inspect_output_framing(self):
+        cid = "d" * 64
+        f = {"name": NAME, "image": IMG, "store": STORE}
+
+        def record(**over):
+            c = {"Id": cid, "Name": "/" + NAME, "Image": IMG,
+                 "State": {"Status": "running", "Running": True},
+                 "Config": {"Labels": {"telelem.route-store": "boot-artifact"}},
+                 "Mounts": [{"Type": "bind", "Source": OUT + "/rt", "Destination": "/opt/artifact/rt", "RW": False},
+                            {"Type": "bind", "Source": STORE, "Destination": "/sbx/store", "RW": True}]}
+            c.update(over)
+            return c
+
+        ok = (json.dumps([record()], indent=4) + "\n").encode()  # docker's own framing
+        self.assertTrue(self.m.inspect_ok(ok, cid, f, True))
+        created = (json.dumps([record(State={"Status": "created", "Running": False})]) + "\n").encode()
+        self.assertFalse(self.m.inspect_ok(created, cid, f, True))
+        self.assertTrue(self.m.inspect_ok(created, cid, f, False))
+        extra = record()
+        extra["Mounts"] = extra["Mounts"] + [{"Type": "bind", "Source": "/x", "Destination": "/x", "RW": True}]
+        bad = [
+            json.dumps([record(), record()]),
+            json.dumps([extra]),
+            json.dumps([record(Name="/other")]),
+            json.dumps([record(Id="e" * 64)]),
+            json.dumps(record()),
+            json.dumps([record()]) + "\n[]",
+            # The former text template (fields, then a mount line, then docker's own "\n").
+            "%s\n/%s\n%s\nboot-artifact\nrunning\ntrue\nbind /sbx/store %s\n\n" % (cid, NAME, IMG, STORE),
+            "[" * 5000 + "]" * 5000,
+        ]
+        for text in bad:
+            self.assertFalse(self.m.inspect_ok(text.encode(), cid, f, False), text[:80])
+
+
+## the supervised run (black box) ------------------------------------------------------
+
+
+class Readiness(Base):
+    def test_publish_once_forward_stop_ordinary_completion(self):
+        r = self.run_(files={"run.out": ready_line() + "\n", "run.tail": "term",
+                             "stop.out": STOPPED + "\n"})
+        self.assertTrue(r.until(lambda: r.stdout_has('"event":"ready"')))
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        self.assertEqual(r.code, 0, r.err)
+        self.assertEqual(r.out, ready_line() + "\n" + STOPPED + "\n")
+        self.assertEqual(r.err, "")
+        [inspect] = r.helper_calls()
+        self.assertEqual(inspect[:2], ["container", "inspect"])
+        self.assertByIdOnly(r)
+        cidfile = self.run_cid(r)
+        self.assertTrue(cidfile.startswith(r.tmp + "/telelem-route-store-cid."))
+        self.assertFalse(os.path.exists(os.path.dirname(cidfile)), "ciddir kept after a confirmed end")
+        self.assertQuiet(r)
+
+    def test_ordinary_completion_needs_terminal_event_and_matching_exit(self):
+        for label, stop_out, rc in [
+            ("wrong_status", STOPPED + "\n", "1"),
+            ("no_terminal", "", "0"),
+            ("incomplete_terminal", STOPPED, "0"),
+            ("invalid_terminal", '{"event":"stopped","reason":"sigterm"}\n', "0"),
+            ("second_ready", ready_line() + "\n", "0"),
+        ]:
+            with self.subTest(label):
+                r = self.run_(files={"run.out": ready_line() + "\n", "run.tail": "term",
+                                     "stop.out": stop_out, "stop.rc": rc})
+                self.assertTrue(r.until(lambda: r.stdout_has('"event":"ready"')))
+                r.p.send_signal(signal.SIGTERM)
+                r.wait()
+                self.assertEqual(r.code, 81, r.err)
+                self.assertEqual(r.out, ready_line() + "\n" + (STOPPED + "\n" if label == "wrong_status" else ""))
+                self.assertIsNotNone(r.outcome(), r.err)
+                self.assertByIdOnly(r)
+                self.assertQuiet(r)
+
+    def test_frames_are_classified_before_any_relay(self):
+        for label, text in [
+            ("substring", '{"event":"error","note":"\\"event\\":\\"ready\\""}\n'),
+            ("extra_key", '{"event":"error","op":"boot","reason":"x","extra":1}\n'),
+            ("not_json", "hello\n"),
+            ("incomplete", '{"event":"error","op":"boot","reason":"x"}'),
+            ("bad_ready", ready_line(dict(READY, serving="authorized")) + "\n"),
+        ]:
+            with self.subTest(label):
+                r = self.run_(files={"run.out": text, "run.tail": "exit5",
+                                     "inspect.status": "created", "inspect.running": "false"})
+                r.wait()
+                self.assertEqual(r.code, 80, r.err)
+                self.assertEqual(r.out, "", "an unclassified frame was relayed")
+                self.assertByIdOnly(r)
+                self.assertQuiet(r)
+
+    def test_vm_refusal_before_readiness(self):
+        err = '{"event":"error","op":"boot","reason":"manifest_digest_mismatch"}'
+        r = self.run_(files={"run.out": err + "\n", "run.tail": "exit5", "inspect.rc": "1"})
+        r.wait()
+        self.assertEqual(r.code, 5, r.err)
+        self.assertEqual(r.out, err + "\n")
+        self.assertEqual(r.outcome(), "unconfirmed")  # a failed lookup is never "absent"
+        r = self.run_(files={"run.out": err + "\n", "run.tail": "exit3", "inspect.rc": "1"})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertIn("does not match the terminal event", r.err)
+
+    def test_commit_recheck_excludes_known_terminal_output(self):
+        r = self.run_(files={"run.out": ready_line() + "\n" + STOPPED + "\n", "run.tail": "hang",
+                             "inspect.status": "running"})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertEqual(r.out, "")
+        self.assertIn("output or exit after ready, before publication", r.err)
+        self.assertEqual(r.outcome(), "removed")
+        self.assertQuiet(r)
+
+    def test_id_evidence_and_verification(self):
+        for cid in ("", "d" * 63, "D" * 64, "d" * 64 + "\n"):
+            with self.subTest(cid=cid):
+                r = self.run_(files={"run.out": ready_line() + "\n", "cid.fixed": cid})
+                r.wait()
+                self.assertEqual(r.code, 80, r.err)
+                self.assertEqual(r.out, "")
+                self.assertIn("container unconfirmed no_container_id id=none", r.err)
+                self.assertEqual(r.helper_calls(), [])
+        for label, files, want in [
+            ("name", {"inspect.name": "/other"}, "unconfirmed"),
+            ("lookup_failed", {"inspect.rc": "1"}, "unconfirmed"),
+            ("created", {"inspect.status": "created", "inspect.running": "false"}, "removed"),
+        ]:
+            with self.subTest(label):
+                files.update({"run.out": ready_line() + "\n"})
+                r = self.run_(files=files)
+                r.wait()
+                self.assertEqual(r.code, 80, r.err)
+                self.assertEqual(r.out, "")
+                self.assertEqual(r.outcome(), want, r.err)
+                rms = [c for c in r.helper_calls() if c[1] == "rm"]
+                self.assertEqual(bool(rms), want == "removed")
+                self.assertByIdOnly(r)
+
+
+class StopsAndBounds(Base):
+    def test_stop_during_hung_context_helper(self):
+        r = self.run_(ms=20000, files={"context.hang": ""})
+        time.sleep(0.3)
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        self.assertEqual(r.code, 143, r.err)
+        self.assertLess(r.ms, 3000)
+        self.assertIn("container not_created", r.err)
+
+    def test_stop_during_hung_preflight_with_escaped_descendant(self):
+        r = self.run_(ms=20000, files={"pre.mode": "orphanhang"})
+        self.assertTrue(r.until(lambda: r.alive("orphan.pid")))
+        r.p.send_signal(signal.SIGINT)
+        r.wait()
+        self.assertEqual(r.code, 130, r.err)
+        self.assertLess(r.ms, 3000)
+        self.assertIn("container not_created", r.err)
+        self.assertNotIn("local_processes_unconfirmed", r.err)
+        self.assertFalse(r.alive("orphan.pid"), "escaped preflight descendant left running")
+        self.assertEqual(os.listdir(r.tmp), [], "no cidfile directory before the client")
+
+    def test_preflight_deadline_and_refusal(self):
+        r = self.run_(ms=400, files={"pre.mode": "hang"})
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertLess(r.ms, 2500)
+        r = self.run_(files={"pre.mode": "refuse"})
+        r.wait()
+        self.assertEqual(r.code, 2)
+        self.assertIn("route-store: --out is not canonical", r.err)
+        r = self.run_(files={"pre.mode": "garbage"})
+        r.wait()
+        self.assertEqual(r.code, 80)
+
+    def test_stop_during_hung_publication_inspect(self):
+        r = self.run_(ms=20000, cleanup_ms=1000, files={"run.out": ready_line() + "\n", "inspect.hang": ""})
+        self.assertTrue(r.until(lambda: "inspect" in r.file("order")))
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        self.assertEqual(r.code, 143, r.err)
+        self.assertEqual(r.out, "")
+        # Prompt stop, then one cleanup episode whose own lookup hangs: bounded by it.
+        self.assertLess(r.ms, 3000 + 1000)
+        self.assertIn("id_not_verified", r.err)
+        self.assertQuiet(r)
+
+    def test_silent_client_deadline(self):
+        r = self.run_(ms=500, files={"inspect.status": "created", "inspect.running": "false"})
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertEqual(r.outcome(), "removed")
+        self.assertLess(r.ms, 500 + 1000 + 1500)
+        self.assertByIdOnly(r)
+        r = self.run_(ms=500, files={"cid.none": ""})
+        r.wait()
+        self.assertEqual(r.code, 124)
+        self.assertIn("container unconfirmed no_container_id id=none", r.err)
+        self.assertEqual(r.helper_calls(), [])
+
+    def test_shared_cleanup_budget_across_inspect_and_remove(self):
+        r = self.run_(ms=300, cleanup_ms=2000, files={
+            "inspect.sleep": "0.6", "inspect.status": "created", "inspect.running": "false",
+            "rm.hang": ""})
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertIn("container unconfirmed remove_failed", r.err)
+        # inspect 0.6 s + a hung rm cut at the one cleanup deadline (2 s, 0.5 s reserve).
+        self.assertLess(r.ms, 300 + 2000 + 1000)
+        self.assertGreater(r.ms, 300 + 1400)
+        order = r.file("order").splitlines()
+        self.assertEqual([x.split()[0] for x in order], ["inspect", "rm"])
+
+    def test_quiesce_and_reap_before_docker_cleanup(self):
+        r = self.run_(ms=500, files={"run.tail": "orphan", "inspect.status": "created",
+                                     "inspect.running": "false"})
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertEqual(r.outcome(), "removed", r.err)
+        order = r.file("order").splitlines()
+        self.assertEqual(order, ["inspect client_alive=no orphan_alive=no",
+                                 "rm client_alive=no orphan_alive=no"])
+        self.assertQuiet(r)
+
+
+class Output(Base):
+    def full_pipe(self):
+        rd, wr = os.pipe()
+        os.set_blocking(wr, False)
+        try:
+            while True:
+                os.write(wr, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(wr, True)
+        self.addCleanup(os.close, rd)
+        return rd, wr
+
+    def test_stalled_stdout_never_publishes_late(self):
+        rd, wr = self.full_pipe()
+        r = self.run_(ms=800, stdout=wr, files={"run.out": ready_line() + "\n"})
+        os.close(wr)
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertLess(r.ms, 800 + 1000 + 1500)
+        self.assertEqual(r.outcome(), "removed")
+        os.set_blocking(rd, False)
+        data = b""
+        try:
+            while True:
+                b = os.read(rd, 65536)
+                if not b:
+                    break
+                data += b
+        except BlockingIOError:
+            pass
+        self.assertNotIn(b"ready", data, "ready written after the deadline")
+
+    def test_stalled_stdout_after_publication(self):
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, rd)
+        r = self.run_(relay_ms=300, stdout=wr, files={"run.out": ready_line() + "\n", "run.tail": "term",
+                                                       "stop.out": STOPPED + "\n"})
+        os.close(wr)
+        got = b""
+        end = time.monotonic() + 10
+        while b"\n" not in got and time.monotonic() < end:
+            if select.select([rd], [], [], 0.1)[0]:
+                b = os.read(rd, 4096)
+                if not b:
+                    break
+                got += b
+        self.assertEqual(got, (ready_line() + "\n").encode())
+        filler = os.open("/proc/self/fd/%d" % rd, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            while True:
+                os.write(filler, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        t = boottime()
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        os.close(filler)
+        self.assertEqual(r.code, 81, r.err)
+        self.assertIn("stdout stalled or closed", r.err)
+        self.assertLess((boottime() - t) * 1000, 300 + 1000 + 1500)
+
+    def test_stalled_stderr_is_contained(self):
+        rd, wr = self.full_pipe()
+        r = self.run_(ms=400, stderr=wr)
+        os.close(wr)
+        r.wait()
+        self.assertEqual(r.code, 124)
+        self.assertLess(r.ms, 400 + 1000 + 3 * 500 + 1500)
+
+
+class Lifecycle(Base):
+    """Regressions: bounded ends when a descendant holds a pipe open, helper trees
+    quiesced before the run advances, bounded frame buffering, contained parser
+    failures, supported sinks and a safe TMPDIR checked before any spawn or state."""
+
+    def test_client_exit_with_stdout_held_open_before_readiness(self):
+        r = self.run_(ms=20000, files={"run.tail": "holdexit"})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertIn("its output is held open by another process", r.err)
+        self.assertLess(r.ms, 3000, "waited for an EOF that cannot come")
+        self.assertIsNotNone(r.outcome())
+        self.assertQuiet(r)
+
+    def test_client_exit_with_stdout_held_open_after_readiness(self):
+        r = self.run_(ms=20000, files={"run.out": ready_line() + "\n", "run.tail": "term",
+                                       "stop.out": STOPPED + "\n", "stop.hold": ""})
+        self.assertTrue(r.until(lambda: r.stdout_has('"event":"ready"')))
+        t = boottime()
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        self.assertEqual(r.code, 81, r.err)
+        self.assertIn("its output is held open by another process", r.err)
+        self.assertLess((boottime() - t) * 1000, 3000)
+        self.assertQuiet(r)
+
+    def test_helper_tree_is_quiesced_before_advancing(self):
+        # The context helper exits leaving a descendant on its stdout: the run goes on
+        # at once (no wait for that EOF) and the descendant is gone.
+        r = self.run_(ms=20000, files={"context.leave": "", "pre.mode": "refuse"})
+        r.wait()
+        self.assertEqual(r.code, 2, r.err)
+        self.assertLess(r.ms, 3000)
+        self.assertQuiet(r)
+
+    def test_frame_buffering_and_parser_failures_go_through_cleanup(self):
+        for label, text in [
+            ("no_newline", "x" * 200000),
+            ("many_frames", ("{}\n" * 50000)),
+            ("deep", "[" * 2000 + "]" * 2000 + "\n"),
+        ]:
+            with self.subTest(label):
+                r = self.run_(ms=20000, files={"run.out": text, "run.tail": "hang",
+                                               "inspect.status": "created", "inspect.running": "false"})
+                r.wait()
+                self.assertEqual(r.code, 80, r.err)
+                self.assertIn("protocol", r.err)
+                self.assertNotIn("Traceback", r.err)
+                self.assertEqual(r.outcome(), "removed", r.err)
+                self.assertLess(r.ms, 4000)
+                self.assertQuiet(r)
+
+    def test_extra_writable_mount_is_never_ready(self):
+        r = self.run_(files={"run.out": ready_line() + "\n", "inspect.extra_rw": ""})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertEqual(r.out, "")
+        self.assertIn("id_not_verified", r.err)
+
+    def test_unsupported_stdout_is_refused_before_any_spawn(self):
+        with open(os.path.join(tempfile.gettempdir(), "rs-supervise-%d.out" % os.getpid()), "wb") as f:
+            self.addCleanup(os.unlink, f.name)
+            r = self.run_(stdout=f.fileno())
+            r.wait()
+        self.assertEqual(r.code, 2, r.err)
+        self.assertIn("stdout must be a pipe or FIFO", r.err)
+        self.assertEqual(r.file("calls"), "", "something was spawned")
+
+    def test_unsafe_tmpdir_is_refused_before_per_run_state(self):
+        base = tempfile.mkdtemp(prefix="rs-supervise-tmp.")
+        self.addCleanup(shutil.rmtree, base, True)
+        group = os.path.join(base, "group")
+        os.mkdir(group)
+        os.chmod(group, 0o770)
+        link = os.path.join(base, "link")
+        os.symlink(group, link)
+        store = os.path.join(base, "store")
+        inside = os.path.join(store, "tmp")
+        os.makedirs(inside, 0o700)
+        for label, tmp, env in [
+            ("group_writable", group, {}),
+            ("symlink", link, {}),
+            ("relative", "tmp", {}),
+            ("inside_store", inside, {"STORE": store}),
+        ]:
+            with self.subTest(label):
+                r = self.run_(tmp=tmp, env=env)
+                r.wait()
+                self.assertEqual(r.code, 2, r.err)
+                self.assertIn("not a safe root", r.err)
+                self.assertNotIn("run", [c[1] for c in r.calls()])
+                for d in (group, inside):
+                    self.assertEqual(os.listdir(d), [], "per-run state created in " + d)
+
+
+class CleanupPath(Base):
+    """Regressions: one absolute cleanup deadline covering spawn and acceptance of
+    every helper, diagnostics only after cleanup, a readiness inspect abandoned when
+    the client exits, and a conservative end for an untracked client."""
+
+    def test_readiness_inspect_interrupted_by_client_exit(self):
+        r = self.run_(ms=20000, cleanup_ms=1000, files={
+            "run.out": ready_line() + "\n", "run.tail": "sleepexit", "inspect.hang": ""})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertEqual(r.out, "")
+        self.assertIn("client exit or output during the readiness verification", r.err)
+        self.assertLess(r.ms, 500 + 1000 + 1500, "waited on the hung inspect")
+        self.assertIn("unconfirmed", r.outcome())  # the cleanup lookup hangs too: bounded
+        self.assertQuiet(r)
+
+    def test_no_late_helper(self):
+        # The cleanup lookup takes the whole helper budget: no rm is started after it.
+        r = self.run_(ms=300, cleanup_ms=1000, files={
+            "inspect.sleep": "5", "inspect.status": "created", "inspect.running": "false"})
+        r.wait()
+        self.assertEqual(r.code, 124, r.err)
+        self.assertIn("container unconfirmed id_not_verified", r.err)
+        self.assertEqual([c for c in r.helper_calls() if c[1] == "rm"], [])
+        self.assertLess(r.ms, 300 + 1000 + 1500)
+        # In isolation: no spawn without time left; no result accepted after the deadline.
+        mark = os.path.join(tempfile.mkdtemp(prefix="rs-supervise-mark."), "m")
+        self.addCleanup(shutil.rmtree, os.path.dirname(mark), True)
+        code = (
+            "import importlib.machinery as m, importlib.util as u, sys, time\n"
+            "sys.dont_write_bytecode = True\n"
+            "l = m.SourceFileLoader('sv', %r); s = u.module_from_spec(u.spec_from_loader('sv', l)); l.exec_module(s)\n"
+            "print(s.run_helper(['sh', '-c', 'touch %s.0'], {}, s.now() - 1, False))\n"
+            "print(s.run_helper(['sh', '-c', 'sleep 0.6; touch %s.1'], {'PATH': '/usr/bin:/bin'}, s.now() + 0.2, False))\n"
+            "print(s.quiesce(s.now() + 2))\n" % (SUP, mark, mark))
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, timeout=20)
+        self.assertEqual(p.stdout.decode().split("\n")[:3], ["(None, 'deadline')", "(None, 'deadline')", "True"],
+                         p.stderr)
+        time.sleep(0.8)
+        self.assertFalse(os.path.exists(mark + ".0"), "spawned without time left")
+        self.assertFalse(os.path.exists(mark + ".1"), "helper outlived its deadline")
+
+    def test_no_diagnostic_before_cleanup(self):
+        r = self.run_(ms=300, files={"inspect.status": "created", "inspect.running": "false"})
+        r.wait()
+        self.assertEqual(r.outcome(), "removed", r.err)
+        rm_at = float(r.file("rm.at"))  # /proc/uptime: rounded down to a centisecond
+        self.assertIsNotNone(r.err_at)
+        self.assertLess(rm_at, r.err_at, "a diagnostic was written before the cleanup's remove")
+        # A stalled stderr cannot delay cleanup (nothing is written until it is over) and
+        # costs at most the 1 s flush bound at the exit.
+        rd, wr = Output.full_pipe(self)
+        r = self.run_(ms=300, stderr=wr, files={"inspect.status": "created", "inspect.running": "false"})
+        os.close(wr)
+        r.wait()
+        self.assertEqual(r.code, 124)
+        self.assertLess(float(r.file("rm.at")) - r.t0, 0.3 + 0.5, "cleanup started late")
+        self.assertLess(r.ms, 300 + 1000 + 1000 + 1500)
+        # A file stderr gets no diagnostics at all (no unbounded plain write).
+        with open(os.path.join(tempfile.mkdtemp(prefix="rs-supervise-err."), "e"), "wb") as f:
+            self.addCleanup(shutil.rmtree, os.path.dirname(f.name), True)
+            r = self.run_(ms=300, stderr=f.fileno(), files={"inspect.status": "created",
+                                                             "inspect.running": "false"})
+            r.wait()
+        self.assertEqual(r.code, 124)
+        self.assertEqual(os.path.getsize(f.name), 0)
+
+    def test_untracked_client_is_never_not_created(self):
+        shim = os.path.join(tempfile.mkdtemp(prefix="rs-supervise-shim."), "shim.py")
+        self.addCleanup(shutil.rmtree, os.path.dirname(shim), True)
+        with open(shim, "w") as f:
+            f.write(SHIM)
+        for fault in ("pidfd", "blocking"):
+            with self.subTest(fault):
+                r = self.run_(ms=3000, shim=shim, env={"RS_FAULT": fault}, files={
+                    "run.tail": "orphan", "inspect.status": "created", "inspect.running": "false"})
+                r.wait()
+                self.assertEqual(r.code, 80, r.err)
+                self.assertIn("lost track of the docker client", r.err)
+                self.assertNotIn("not_created", r.err)
+                self.assertIn(r.outcome(), ("removed", "unconfirmed"))
+                if r.outcome() == "removed":  # the client got as far as writing its ID
+                    self.assertByIdOnly(r)
+                self.assertNotIn("local_processes_unconfirmed", r.err)
+                self.assertQuiet(r)
+
+    def test_buffered_output_after_ready_skips_the_inspect(self):
+        # "stopped" arrives in the same read as "ready": it is already buffered, so no
+        # watched pipe would wake a hung inspect; readiness is refused before it.
+        r = self.run_(ms=20000, cleanup_ms=1000, files={
+            "run.out": ready_line() + "\n" + STOPPED + "\n", "inspect.hang": ""})
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertEqual(r.out, "")
+        self.assertIn("output or exit after ready, before publication", r.err)
+        self.assertEqual(len(r.file("order").splitlines()), 1, "a readiness inspect was started")
+        self.assertLess(r.ms, 1000 + 1500)
+
+    def test_terminal_relay_is_inside_the_one_cleanup_deadline(self):
+        # Before readiness: a stalled stdout and a client that never exits after its
+        # terminal event. Relay (5 s allowed) and the wait for the exit both end within
+        # the first half of the cleanup deadline that started at that event.
+        rd, wr = Output.full_pipe(self)
+        err = '{"event":"error","op":"boot","reason":"manifest_digest_mismatch"}'
+        r = self.run_(ms=20000, cleanup_ms=1000, relay_ms=5000, stdout=wr,
+                      files={"run.out": err + "\n", "inspect.rc": "1"})
+        os.close(wr)
+        r.wait()
+        self.assertEqual(r.code, 80, r.err)
+        self.assertIn("no client exit in time after the terminal event", r.err)
+        self.assertLess(r.ms, 1000 + 1500, "the relay or the exit wait outlived the deadline")
+        self.assertQuiet(r)
+        # After readiness: the relayed "stopped" meets a stalled stdout.
+        rd, wr = os.pipe()
+        self.addCleanup(os.close, rd)
+        r = self.run_(cleanup_ms=1000, relay_ms=5000, stdout=wr, files={
+            "run.out": ready_line() + "\n", "run.tail": "term", "stop.out": STOPPED + "\n"})
+        os.close(wr)
+        got, end = b"", time.monotonic() + 10
+        while b"\n" not in got and time.monotonic() < end:
+            if select.select([rd], [], [], 0.1)[0]:
+                got += os.read(rd, 4096)
+        self.assertEqual(got, (ready_line() + "\n").encode())
+        filler = os.open("/proc/self/fd/%d" % rd, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            while True:
+                os.write(filler, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        t = boottime()
+        r.p.send_signal(signal.SIGTERM)
+        r.wait()
+        os.close(filler)
+        self.assertEqual(r.code, 81, r.err)
+        self.assertLess((boottime() - t) * 1000, 1000 + 1500)
+
+
+class Ownership(Base):
+    def test_overlapping_launches_own_distinct_cidfiles(self):
+        tmp = tempfile.mkdtemp(prefix="rs-supervise-shared.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        runs = [self.run_(ms=600, tmp=tmp, files={"inspect.status": "created", "inspect.running": "false"})
+                for _ in range(3)]
+        for r in runs:
+            r.wait()
+        cids = set()
+        for r in runs:
+            self.assertEqual(r.code, 124, r.err)
+            self.assertEqual(r.outcome(), "removed", r.err)
+            cidfile = self.run_cid(r)
+            own = subprocess.run(["sha256sum"], input=cidfile.encode(), capture_output=True).stdout[:64].decode()
+            rms = [c for c in r.helper_calls() if c[1] == "rm"]
+            self.assertEqual(rms, [["container", "rm", "-f", own]])
+            cids.add(own)
+            self.assertFalse(os.path.exists(os.path.dirname(cidfile)))
+        self.assertEqual(len(cids), 3)
+        self.assertEqual(os.listdir(tmp), [])
+
+    def test_preflight_record_is_launchs(self):
+        # The record fakepre plays is the one launch's internal preflight prints (its
+        # success path needs a real artifact, so it is checked statically here).
+        launch = read(os.path.join(ROOT, "scripts", "route-store", "launch"))
+        m = re.search(r"if \(\(emit\)\); then\n.*?printf '%s\\0' (.*?)\n    exit 0\n", launch, re.S)
+        self.assertIsNotNone(m)
+        fields = m.group(1).replace("\\\n", " ").split()
+        self.assertEqual(fields, [
+            "telelem-route-store-preflight-v1", '"$name"', '"$image_id"', '"$store"', '"$boot"',
+            '"$out"', '"$tenant"', '"$route"', '"$commit"', '"$asha"', '"$bsha"', "--",
+            '"${drun[@]}"'])
+        self.assertIn("exec docker \"${drun[@]}\"\nfi", launch)
+        self.assertIn('MAGIC = "telelem-route-store-preflight-v1"', read(SUP))
+
+    def test_usage_errors(self):
+        p = subprocess.run([sys.executable, "-I", "-B", SUP, "--t0-cs", "1"], capture_output=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(b"internal usage error", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

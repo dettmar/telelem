@@ -1,0 +1,1048 @@
+#!/usr/bin/env python3
+"""Opt-in startup supervisor of `scripts/route-store/launch boot-artifact
+--startup-deadline-ms N` (M2a, TEL-015). Internal: launch execs it; the contract
+(readiness, exit statuses, cleanup report, limits) is in launch's header, "boot-artifact
+supervised startup". Python 3.9+ stdlib only, Linux 5.4+ (pidfd, waitid P_PIDFD).
+
+  python3 -I supervise --t0-cs T0 --startup-ms N [--cleanup-ms N] [--relay-ms N] \
+      -- PREFLIGHT_CMD [ARG ...]
+
+T0 is launch's start in /proc/uptime centiseconds (CLOCK_BOOTTIME, the clock used for
+every deadline here). PREFLIGHT_CMD is `launch boot-artifact-preflight ARGS`: every
+host-side check of boot-artifact, then the docker argv on stdout (NUL-separated, see
+read_preflight) instead of an exec.
+
+Process ownership. Every process this supervisor starts (the context helper, the
+preflight, the attached docker client, inspect/rm helpers) is its own child, in its own
+new session, held by a pidfd opened right after the spawn (the child cannot have been
+reaped: only this process reaps, by pidfd). Signals to a child go through its pidfd; a
+group kill uses the leader's PID as process-group ID only while the leader is unreaped
+(its zombie keeps that ID allocated). This process is a child subreaper, so a
+descendant that leaves the group (setsid) and is orphaned becomes its child, and a
+sweep kills and reaps it by pidfd from /proc/self/task/*/children. A helper counts as
+finished only once its whole tree is gone.
+"""
+import ctypes
+import json
+import os
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_FRAME = 4096  # = PIPE_BUF: one frame is one atomic pipe write
+FLUSH_S = 1.0  # total bound of the queued diagnostics, written after cleanup
+MAGIC = "telelem-route-store-preflight-v1"
+
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+CODE = re.compile(r"[A-Za-z0-9_]{1,128}\Z")
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
+CTX = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,127}\Z")
+FRAME = re.compile(rb"[\x21-\x7e]{2,4095}\Z")  # printable ASCII, no whitespace
+
+
+def now():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+## signals ------------------------------------------------------------------------------
+
+SIGS = []  # stop signals received, in order (handlers only append)
+WAKE_R, WAKE_W = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
+
+def on_signal(signum, _frame):
+    SIGS.append(signum)
+
+
+def drain_wake():
+    try:
+        while os.read(WAKE_R, 512):
+            pass
+    except BlockingIOError:
+        pass
+
+
+def poll(fds, timeout_s, events=select.POLLIN):
+    """{fd: revents} for ready fds; waits at most timeout_s (never negative)."""
+    p = select.poll()
+    for fd in fds:
+        p.register(fd, events if fd != WAKE_R else select.POLLIN)
+    return dict(p.poll(max(0, int(timeout_s * 1000 + 0.999))))
+
+
+## output -------------------------------------------------------------------------------
+
+
+def reopen_nonblocking(fd):
+    """A new open file description of the pipe, FIFO or tty on fd, with O_NONBLOCK: the
+    inherited (shared) description and its flags are never changed."""
+    return os.open("/proc/self/fd/%d" % fd, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+
+
+class Out:
+    """Bounded writes of whole frames (each <= PIPE_BUF, so one atomic write) to the
+    caller's stdout, which must be a pipe or FIFO (checked before any spawn)."""
+
+    def __init__(self, fd):
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise OSError("not a pipe or FIFO")
+        self.fd = reopen_nonblocking(fd)
+
+    def write(self, data, deadline, gate=None):
+        """True if the whole frame was written. Nothing is written when gate() (the
+        eligibility recheck, called before every attempt) refuses, the deadline passes
+        or the write fails: a frame <= PIPE_BUF to a pipe is all or nothing."""
+        if len(data) > MAX_FRAME:
+            return False
+        while True:
+            if gate is not None and gate() is not None:
+                return False
+            if now() >= deadline:  # the cutoff, checked before every write attempt
+                return False
+            try:
+                return os.write(self.fd, data) == len(data)
+            except BlockingIOError:
+                pass
+            except OSError:
+                return False
+            t = deadline - now()
+            if t <= 0:
+                return False
+            p = select.poll()
+            p.register(self.fd, select.POLLOUT)
+            for g in gate.fds() if gate is not None else ():
+                p.register(g, select.POLLIN)  # a stop, the client's exit or more output
+            p.poll(max(0, int(t * 1000 + 0.999)))
+            drain_wake()
+
+
+ERR = None  # stderr's own non-blocking description, or None: no diagnostics
+NOTES = []  # diagnostics, queued: nothing is written before cleanup has finished
+
+
+def diag(msg):
+    NOTES.append(("route-store: supervisor: %s\n" % msg).encode("ascii", "replace")[:MAX_FRAME])
+
+
+def finish(code):
+    """Exit. Only here, after every cleanup step, are the queued diagnostics written:
+    to a pipe, FIFO or tty stderr, non-blocking, FLUSH_S in total, the rest dropped.
+    Any other stderr (a file, a socket) gets none; the exit status carries the class."""
+    if ERR is not None:
+        end = now() + FLUSH_S
+        for line in NOTES:
+            while True:
+                try:
+                    os.write(ERR, line)  # <= PIPE_BUF: whole or nothing
+                    break
+                except BlockingIOError:
+                    if now() >= end:
+                        sys.exit(code)
+                    poll([ERR], end - now(), select.POLLOUT)
+                except OSError:
+                    sys.exit(code)
+    sys.exit(code)
+
+
+def open_err():
+    try:
+        st = os.fstat(2)
+        if stat.S_ISFIFO(st.st_mode) or (stat.S_ISCHR(st.st_mode) and os.isatty(2)):
+            return reopen_nonblocking(2)
+    except OSError:
+        pass
+    return None
+
+
+## owned processes ----------------------------------------------------------------------
+
+
+class Untracked(Exception):
+    """The process started (it may already have acted: sent a daemon request, forked)
+    but no pidfd could be opened for it."""
+
+
+class Proc:
+    live = []  # started, tracked and not yet reaped
+    untracked = []  # Popen objects of started, untracked processes (kept so that
+    # subprocess never reaps them behind our back; the sweep kills and reaps them)
+
+    def __init__(self, argv, env, stderr_inherit):
+        self.p = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=None if stderr_inherit else subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            env=env,
+        )
+        self.pid = self.pgid = self.p.pid
+        self.code = None
+        try:
+            self.pidfd = os.pidfd_open(self.p.pid)
+        except OSError:
+            # Still unreaped (only we reap, and subprocess will not: returncode is
+            # set), so the PID and its group ID are this child's: SIGKILL both and
+            # leave the reaping to sweep(), which counts it like any orphan.
+            for kill in (lambda: os.killpg(self.pgid, signal.SIGKILL),
+                         lambda: os.kill(self.pid, signal.SIGKILL)):
+                try:
+                    kill()
+                except OSError:
+                    pass
+            self.p.returncode = -signal.SIGKILL
+            self.close_out()
+            Proc.untracked.append(self.p)
+            raise Untracked()
+        Proc.live.append(self)  # owned (killed and reaped by quiesce) from here on
+        try:
+            self.out = self.p.stdout.fileno()  # our own pipe end, not an inherited one
+            os.set_blocking(self.out, False)
+        except Exception:
+            # Started and tracked, but not usable: it may have acted already. Kill it
+            # with its group now; it stays in Proc.live for quiesce to reap.
+            self.kill()
+            raise Untracked()
+
+    def exited(self):
+        return self.code is not None or bool(poll([self.pidfd], 0))
+
+    def reap(self):
+        if self.code is not None:
+            return True
+        r = os.waitid(os.P_PIDFD, self.pidfd, os.WEXITED | os.WNOHANG)
+        if r is None or r.si_pid == 0:
+            return False
+        self.code = r.si_status if r.si_code == os.CLD_EXITED else 128 + r.si_status
+        self.p.returncode = self.code
+        os.close(self.pidfd)
+        Proc.live.remove(self)
+        return True
+
+    def send(self, sig):
+        if self.code is None:
+            try:
+                signal.pidfd_send_signal(self.pidfd, sig)
+            except ProcessLookupError:
+                pass
+
+    def kill(self):
+        """SIGKILL the leader and its whole group (the leader is unreaped, so its PID is
+        still this group's ID even if it already exited)."""
+        if self.code is None:
+            try:
+                os.killpg(self.pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            self.send(signal.SIGKILL)
+
+    def close_out(self):
+        try:
+            self.p.stdout.close()
+        except OSError:
+            pass
+
+
+def wait_fd(fd, deadline):
+    while not poll([fd], 0):
+        t = deadline - now()
+        if t <= 0:
+            return False
+        poll([fd], t)
+    return True
+
+
+def children():
+    kids = set()
+    try:
+        for tid in os.listdir("/proc/self/task"):
+            with open("/proc/self/task/%s/children" % tid) as f:
+                kids.update(int(x) for x in f.read().split())
+    except OSError:
+        return None
+    return kids
+
+
+def sweep(deadline):
+    """Kill and reap, by pidfd, every child that is not a live owned process (orphaned
+    descendants, reparented here by the subreaper). True only if none is left."""
+    while True:
+        kids = children()
+        if kids is None:
+            return False
+        kids -= {p.pid for p in Proc.live}
+        if not kids:
+            return True
+        if now() >= deadline:
+            return False
+        for pid in kids:
+            try:
+                fd = os.pidfd_open(pid)  # our unreaped child: the PID cannot be reused
+            except OSError:
+                # No pidfd: it is still our unreaped child, so its PID is ours to use.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        poll([WAKE_R], min(0.01, max(0, deadline - now())))
+                except ChildProcessError:
+                    pass
+                except OSError:
+                    pass
+                continue
+            try:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if not wait_fd(fd, deadline):
+                    return False
+                os.waitid(os.P_PIDFD, fd, os.WEXITED)
+            finally:
+                os.close(fd)
+
+
+def quiesce_one(p, deadline):
+    """Kill and reap p and its group, then sweep orphans. True only if all are gone."""
+    p.kill()
+    while not p.reap():
+        if not wait_fd(p.pidfd, deadline):
+            return False
+    return sweep(deadline)
+
+
+def quiesce(deadline):
+    """Every owned process, its group and every orphan: killed and reaped."""
+    ok = True
+    for p in list(Proc.live):
+        ok = quiesce_one(p, deadline) and ok
+    return sweep(deadline) and ok and not Proc.live
+
+
+class Stopped(Exception):
+    pass
+
+
+class Interrupted(Exception):
+    """A watched fd (the client's pidfd or output) became readable."""
+
+
+def run_helper(argv, env, deadline, stop_aborts, watch=(), max_out=65536, stderr_inherit=False):
+    """Run one owned helper within deadline: it is not spawned without time left, and
+    its result is accepted only if the leader exited, its group and any orphan were
+    killed and reaped and its stdout reached EOF, all before deadline. Returns (code,
+    stdout), else (None, why) with why in deadline/overflow/spawn/untracked/
+    not_quiesced. Raises Stopped on a stop signal if stop_aborts, Interrupted when a
+    watched fd becomes readable. A helper that did not finish is SIGKILLed with its
+    group (reaped by a later quiesce)."""
+    if deadline - now() <= 0:
+        return None, "deadline"
+    try:
+        p = Proc(argv, env, stderr_inherit)
+    except Untracked:
+        return None, "untracked"
+    except OSError:
+        return None, "spawn"
+    buf = bytearray()
+
+    def drain():  # read what is there; True at EOF; never more than max_out + 1
+        while True:
+            try:
+                b = os.read(p.out, max_out + 1 - len(buf))
+            except BlockingIOError:
+                return False
+            if not b:
+                return True
+            buf.extend(b)
+            if len(buf) > max_out:
+                raise OverflowError()
+
+    try:
+        while not p.exited():
+            if stop_aborts and SIGS:
+                raise Stopped()
+            if watch and poll(watch, 0):
+                raise Interrupted()
+            t = deadline - now()
+            if t <= 0:
+                return None, "deadline"
+            poll([WAKE_R, p.pidfd, p.out] + list(watch), t)
+            drain_wake()
+            drain()
+        # The leader exited: end its tree (a descendant may still hold stdout), then
+        # everything written is in the pipe and EOF follows.
+        if not quiesce_one(p, deadline) or not drain():
+            return None, "not_quiesced"
+        if now() > deadline:
+            return None, "deadline"  # a late result is not accepted
+        return p.code, bytes(buf)
+    except OverflowError:
+        return None, "overflow"
+    finally:
+        if p.code is None:
+            p.kill()
+        p.close_out()
+
+
+## JSON input: VM frames and docker inspect ---------------------------------------------
+
+
+class Bad(Exception):
+    pass
+
+
+def no_dup(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise Bad("duplicate key")
+        d[k] = v
+    return d
+
+
+def bad_number(_s):
+    raise Bad("not an integer")
+
+
+def strict_json(text):
+    """JSON without duplicate keys, floats or non-finite numbers. Any parser failure
+    (syntax, depth, size) is Bad, never an escaping exception."""
+    try:
+        return json.loads(text, object_pairs_hook=no_dup, parse_float=bad_number,
+                          parse_constant=bad_number)
+    except Bad:
+        raise
+    except (ValueError, RecursionError, MemoryError) as e:
+        raise Bad(type(e).__name__)
+
+
+def load(frame):
+    if not FRAME.match(frame):
+        raise Bad("not a compact ASCII frame")
+    return strict_json(frame.decode("ascii"))
+
+
+def is_str(v, rx):
+    return type(v) is str and bool(rx.match(v))
+
+
+def store_int(v):
+    # Telelem.Route.Revision: a positive integer; FileStore's JSON decode refuses more
+    # than 310 digits.
+    return type(v) is int and 1 <= v and len(str(v)) <= 310
+
+
+def keys(o, want):
+    return type(o) is dict and set(o) == set(want)
+
+
+class Pins:
+    def __init__(self, f):
+        self.tenant, self.route, self.commit, self.asha, self.bsha = (
+            f["tenant"], f["route"], f["commit"], f["asha"], f["bsha"])
+
+
+def ready_ok(o, pins):
+    """Exactly RouteStore.Foreground's "ready" event (keys and types at every level)
+    with the pinned tenant, route, commit, artifact and boot-manifest digests, the
+    non-serving fields, os_pid "1" and a store record Revision/FileStore would accept
+    in shape (the digest itself is not recomputed)."""
+    top = ["artifact_sha256", "boot", "commit", "event", "listener", "mode", "os_pid",
+           "record", "runtime", "serving", "tenant_id"]
+    if not keys(o, top):
+        return False
+    b, r = o["boot"], o["record"]
+    if not keys(b, ["deployments", "downstream_cert_sha256", "fixture_ca_sha256",
+                    "manifest_sha256", "tenant_id"]):
+        return False
+    if not keys(r, ["deadline_ms", "deployments", "digest", "fallback_on_refusal",
+                    "last_plan_digest", "max_attempts", "preferred", "rev", "route_id"]):
+        return False
+    fixed = (o["event"] == "ready" and o["mode"] == "boot_artifact"
+             and o["listener"] == "none" and o["serving"] == "not_authorized"
+             and o["runtime"] == "gate_pass" and o["os_pid"] == "1"
+             and o["artifact_sha256"] == pins.asha and o["commit"] == pins.commit
+             and o["tenant_id"] == pins.tenant and b["tenant_id"] == pins.tenant
+             and b["manifest_sha256"] == pins.bsha and r["route_id"] == pins.route)
+    if not fixed:
+        return False
+    bd = b["deployments"]
+    if not (type(bd) is list and 1 <= len(bd) <= 16 and all(is_str(x, ID) for x in bd)
+            and bd == sorted(set(bd))):
+        return False
+    if not (is_str(b["downstream_cert_sha256"], HEX64) and is_str(b["fixture_ca_sha256"], HEX64)):
+        return False
+    rd = r["deployments"]
+    if not (type(rd) is list and len(rd) == 2 and all(is_str(x, ID) for x in rd)
+            and rd[0] != rd[1] and r["preferred"] in rd):
+        return False
+    if not (store_int(r["rev"]) and store_int(r["deadline_ms"]) and is_str(r["digest"], HEX64)
+            and type(r["fallback_on_refusal"]) is bool and type(r["max_attempts"]) is int
+            and r["max_attempts"] in (1, 2)):
+        return False
+    lp = r["last_plan_digest"]
+    return (lp is None) if r["rev"] == 1 else is_str(lp, HEX64)
+
+
+def terminal(o, published):
+    """The VM exit status a valid terminal event implies, or None. Before publication:
+    stopped (not_opened or closed), store_down, or an error (boot 5, runtime 6, start
+    3, foreground internal 1). After it: stopped/closed, store_down or the internal
+    error of a failed close."""
+    if type(o) is not dict:
+        return None
+    ev = o.get("event")
+    if ev == "stopped" and keys(o, ["event", "reason", "store"]):
+        ok = o["reason"] in ("sigterm", "other") and o["store"] in (
+            ("closed",) if published else ("closed", "not_opened"))
+        return 0 if ok else None
+    if ev == "store_down" and keys(o, ["event", "reason"]) and o["reason"] == "exited":
+        return 1
+    if ev != "error":
+        return None
+    op = o.get("op")
+    if op == "foreground" and keys(o, ["event", "op", "reason"]) and o["reason"] == "internal":
+        return 1
+    if published:
+        return None
+    if op in ("boot", "start") and keys(o, ["event", "op", "reason"]) and is_str(o["reason"], CODE):
+        return 5 if op == "boot" else 3
+    if op == "runtime" and keys(o, ["event", "op", "reason", "codes"]):
+        c = o["codes"]
+        if (type(c) is list and 1 <= len(c) <= 16 and all(is_str(x, CODE) for x in c)
+                and o["reason"] == c[0]):
+            return 6
+    return None
+
+
+def inspect_ok(out, cid, f, running):
+    """`docker container inspect ID` output (a JSON array and a newline): exactly one
+    record with that full ID, name /NAME, the image ID, label telelem.route-store=
+    boot-artifact and exactly one writable mount, the store bind at /sbx/store; with
+    running, also State running. A container that is only Created qualifies without."""
+    try:
+        a = strict_json(out.decode("utf-8"))
+    except (Bad, UnicodeDecodeError):
+        return False
+    if not (type(a) is list and len(a) == 1 and type(a[0]) is dict):
+        return False
+    c = a[0]
+    cfg, st, mounts = c.get("Config"), c.get("State"), c.get("Mounts")
+    if not (type(cfg) is dict and type(st) is dict and type(mounts) is list):
+        return False
+    labels = cfg.get("Labels")
+    rw = [m for m in mounts if type(m) is dict and m.get("RW") is not False]
+    ok = (c.get("Id") == cid and c.get("Name") == "/" + f["name"] and c.get("Image") == f["image"]
+          and type(labels) is dict and labels.get("telelem.route-store") == "boot-artifact"
+          and len(rw) == 1 and rw[0].get("RW") is True and rw[0].get("Type") == "bind"
+          and rw[0].get("Destination") == "/sbx/store" and rw[0].get("Source") == f["store"])
+    return ok and (not running or (st.get("Status") == "running" and st.get("Running") is True))
+
+
+class Frames:
+    """Complete newline-terminated frames from a non-blocking pipe. Reads only while no
+    complete frame is buffered and never past MAX_FRAME + 1 bytes, so the buffer stays
+    bounded. Raises Bad for an oversized or (at EOF) incomplete frame."""
+
+    def __init__(self, fd):
+        self.fd, self.buf, self.eof = fd, bytearray(), False
+
+    def fill(self):
+        while not self.eof and b"\n" not in self.buf:
+            if len(self.buf) > MAX_FRAME:
+                raise Bad("oversized frame")
+            try:
+                b = os.read(self.fd, MAX_FRAME + 1 - len(self.buf))
+            except BlockingIOError:
+                return
+            if not b:
+                self.eof = True
+            self.buf += b
+
+    def pop(self):
+        i = self.buf.find(b"\n")
+        if i < 0:
+            if len(self.buf) > MAX_FRAME:
+                raise Bad("oversized frame")
+            if self.eof and self.buf:
+                raise Bad("incomplete final frame")
+            return None
+        if i + 1 > MAX_FRAME:
+            raise Bad("oversized frame")
+        f = bytes(self.buf[:i])
+        del self.buf[: i + 1]
+        return f
+
+    def pending(self):
+        return bool(self.buf) or self.eof or bool(poll([self.fd], 0))
+
+
+## the supervised run -------------------------------------------------------------------
+
+
+class S:
+    """Run state. cdl: the one absolute cleanup deadline, set when the first ending
+    step begins (see end_deadline) and never moved."""
+
+    cdl = None
+
+    deadline = cleanup_s = relay_s = 0.0
+    env = None
+    f = {"name": "-"}  # preflight fields
+    pins = None
+    client = None
+    started = published = False
+    ciddir = cidfile = None
+    cid = None
+    out = None
+
+
+def end_deadline():
+    if S.cdl is None:
+        S.cdl = now() + S.cleanup_s
+    return S.cdl
+
+
+def exit_by():
+    """Once a terminal event is classified, the one cleanup deadline has started: its
+    relay and the client's own exit (its acceptance) are due by its first half."""
+    return end_deadline() - S.cleanup_s / 2
+
+
+def fail_early(code, why):
+    """No client was started: quiesce (by the one cleanup deadline), report, exit."""
+    diag("no readiness published: %s" % why)
+    ok = quiesce(end_deadline())
+    diag("container %s" % ("not_created" if ok else "unconfirmed local_processes_unconfirmed"))
+    if S.ciddir is not None and ok:
+        try:
+            os.rmdir(S.ciddir)
+        except OSError:
+            pass
+    finish(code)
+
+
+def read_preflight(cmd):
+    """Run the preflight (stderr inherited: its refusal line is the operator's) and
+    parse its NUL-separated record: MAGIC NAME IMAGE_ID STORE BOOT OUT TENANT ROUTE
+    COMMIT ARTIFACT_SHA256 BOOT_SHA256 -- run ARG..."""
+    try:
+        code, data = run_helper(cmd, S.env, S.deadline, True, max_out=1 << 20, stderr_inherit=True)
+    except Stopped:
+        fail_early(128 + SIGS[0], "stop requested")
+    if code is None:
+        if data == "deadline":
+            fail_early(124, "startup deadline expired")
+        fail_early(80, "preflight output unusable (%s)" % data)
+    if code != 0:
+        fail_early(code, "preflight refused (exit %d)" % code)
+    parts = data.split(b"\0")
+    if len(parts) < 15 or parts[-1] != b"" or parts[11] != b"--":
+        fail_early(80, "preflight output unusable")
+    p = [os.fsdecode(x) for x in parts[:-1]]
+    f = dict(zip(["magic", "name", "image", "store", "boot", "out", "tenant", "route",
+                  "commit", "asha", "bsha"], p[:11]))
+    run = p[12:]
+    ok = (f["magic"] == MAGIC and NAME.match(f["name"])
+          and re.match(r"sha256:[0-9a-f]{64}\Z", f["image"])
+          and all(f[k].startswith("/") for k in ("store", "boot", "out"))
+          and ID.match(f["tenant"]) and ID.match(f["route"])
+          and re.match(r"[0-9a-f]{40}\Z", f["commit"]) and HEX64.match(f["asha"])
+          and HEX64.match(f["bsha"]) and run[0] == "run" and "--cidfile" not in run
+          and run.count("--name") == 1 and run[run.index("--name") + 1] == f["name"]
+          and "telelem.route-store=boot-artifact" in run)
+    if not ok:
+        fail_early(80, "preflight output unusable")
+    return f, run
+
+
+def under(a, b):
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def make_ciddir():
+    """A fresh directory only this run can have created (mkdtemp: O_EXCL mkdir, mode
+    0700) in a safe root, checked before anything is created: TMPDIR (or /tmp) is an
+    absolute canonical directory, owned by root or the caller, not group- or
+    other-writable unless sticky, and not inside --store, --boot or --out."""
+    root = os.environ.get("TMPDIR") or "/tmp"
+    try:
+        st = os.lstat(root)
+        ok = (root.startswith("/") and os.path.realpath(root) == root and stat.S_ISDIR(st.st_mode)
+              and st.st_uid in (0, os.geteuid())
+              and (st.st_mode & 0o022 == 0 or st.st_mode & stat.S_ISVTX)
+              and not any(under(root, os.path.realpath(S.f[k])) for k in ("store", "boot", "out")))
+    except OSError:
+        ok = False
+    if not ok:
+        fail_early(2, "TMPDIR (or /tmp) is not a safe root for the private cidfile directory")
+    try:
+        d = tempfile.mkdtemp(prefix="telelem-route-store-cid.", dir=root)
+    except OSError:
+        fail_early(2, "cannot create a private cidfile directory")
+    S.ciddir, S.cidfile = d, os.path.join(d, "cid")
+
+
+def cid_read():
+    """The complete container ID docker wrote: a regular file of ours, exactly 64
+    lowercase hex. Evidence that the container was created, not that it started."""
+    S.cid = None
+    try:
+        fd = os.open(S.cidfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size != 64:
+            return False
+        b = os.read(fd, 65)
+    finally:
+        os.close(fd)
+    if len(b) == 64 and HEX64.match(b.decode("ascii", "replace")):
+        S.cid = b.decode("ascii")
+        return True
+    return False
+
+
+def verify(deadline, running, stop_aborts, watch=()):
+    """Inspect by the complete ID only (see inspect_ok)."""
+    code, out = run_helper(["docker", "container", "inspect", S.cid], S.env, deadline,
+                           stop_aborts, watch, max_out=1 << 20)
+    return code == 0 and inspect_ok(out, S.cid, S.f, running)
+
+
+def cleanup(kill_first):
+    """The one cleanup episode, all of it before CDL: the run's one absolute cleanup
+    deadline (end_deadline: set by whichever ending step came first, never moved), so
+    a failed earlier quiescence does not buy more time. Nothing is written to stderr
+    until it is over (finish). Quiesce first: with
+    kill_first SIGKILL the client at once (it must send no further request), else give
+    it half the cleanup time to exit by itself; kill and reap every owned process and
+    orphaned descendant. Only then, and only with a complete ID: verify, remove by ID.
+    Docker helpers end a reserve before CDL; a final quiesce reaps them by CDL. Any
+    process not reaped makes the outcome unconfirmed. A daemon request already sent
+    cannot be cancelled. Returns the outcome."""
+    cdl = end_deadline()
+    reserve = min(1.0, S.cleanup_s / 4)
+    c = S.client
+    if c is not None and not kill_first:
+        half = cdl - S.cleanup_s / 2  # the client's own exit: the first half only
+        while not c.exited() and now() < half:
+            wait_fd(c.pidfd, half)
+    quiet = quiesce(cdl - reserve)
+    if c is not None:
+        c.close_out()
+    note = ""
+    if not quiet:
+        cid_read()  # the client may still be writing: act on nothing
+        outcome, note = "unconfirmed", " local_processes_unconfirmed"
+    elif not S.started:
+        outcome = "not_created"
+    elif not cid_read():
+        outcome, note = "unconfirmed", " no_container_id"
+    elif not verify(cdl - reserve, False, False):
+        outcome, note = "unconfirmed", " id_not_verified"
+    else:
+        code, _ = run_helper(["docker", "container", "rm", "-f", S.cid], S.env, cdl - reserve, False)
+        outcome, note = ("removed", "") if code == 0 else ("unconfirmed", " remove_failed")
+    if not quiesce(cdl):
+        outcome, note = "unconfirmed", note + " helpers_not_reaped"
+    diag("container %s%s id=%s name=%s cidfile=%s" % (
+        outcome, note, S.cid or "none", S.f["name"], S.cidfile))
+    if outcome != "unconfirmed":
+        drop_ciddir()
+    return outcome
+
+
+def drop_ciddir():
+    try:
+        os.unlink(S.cidfile)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        os.rmdir(S.ciddir)
+    except OSError:
+        pass
+
+
+def fail(code, why, kill_first=True):
+    """No readiness was published: one cleanup episode, then exit code."""
+    diag("no readiness published: %s" % why)
+    cleanup(kill_first)
+    finish(code)
+
+
+def eligible(frames):
+    """At the commit of publication: why it must not happen now, or None."""
+    if SIGS:
+        return "stop requested"
+    if now() >= S.deadline:
+        return "startup deadline expired"
+    if S.client.exited():
+        return "the client exited"
+    if frames.pending():
+        return "output or exit after ready, before publication"
+    return None
+
+
+class Gate:
+    def __init__(self, frames):
+        self.frames, self.why = frames, None
+
+    def __call__(self):
+        self.why = eligible(self.frames)
+        return self.why
+
+    def fds(self):
+        return [WAKE_R, S.client.pidfd, self.frames.fd]
+
+
+def startup():
+    """Until publication. Returns the Frames reader once "ready" is published. Each turn
+    first classifies the complete output and exit already known, then a stop, then the
+    deadline: an exit or a VM event already in hand is reported as such, not as a stop
+    or a timeout. Once the client has exited, its output is not waited for: what it
+    wrote is in the pipe; a pipe still open then is held by another process."""
+    c = S.client
+    fr = Frames(c.out)
+    term = None  # implied exit status of a valid terminal event
+    while True:
+        if term is not None and now() >= exit_by():
+            fail(80, "no client exit in time after the terminal event")
+        exited = c.exited()  # before reading: all it wrote is then in the pipe
+        try:
+            fr.fill()
+            frame = fr.pop()
+        except Bad as e:
+            fail(80, "protocol: %s" % e)
+        if frame is not None:
+            try:
+                o = load(frame)
+            except Bad as e:
+                fail(80, "protocol: unrecognized output frame (%s)" % e)
+            if term is not None:
+                fail(80, "protocol: output after a terminal event")
+            t = terminal(o, False)
+            if t is not None:
+                term = t  # the cleanup deadline starts here (exit_by)
+                if not S.out.write(frame + b"\n", min(now() + S.relay_s, exit_by())):
+                    diag("relay of a terminal event failed (stdout stalled or closed)")
+                continue
+            if not (type(o) is dict and o.get("event") == "ready"):
+                fail(80, "protocol: unexpected output frame")
+            publish(fr, frame, o)
+            return fr
+        if exited:
+            if not fr.eof:
+                fail(80, "the client exited; its output is held open by another process")
+            c.reap()
+            if term is not None and c.code != term:
+                fail(80, "exit %d does not match the terminal event" % c.code, False)
+            fail(c.code, "the client exited (%d)" % c.code, False)
+        if SIGS:
+            fail(128 + SIGS[0], "stop requested")
+        if now() >= S.deadline:
+            fail(80 if term is not None else 124, "startup deadline expired")
+        until = S.deadline if term is None else min(S.deadline, exit_by())
+        poll([WAKE_R, c.pidfd] + ([] if fr.eof else [c.out]), until - now())
+        drain_wake()
+
+
+def publish(fr, frame, o):
+    """Validate a "ready" frame and publish it once, or fail. The write itself is
+    gated: eligibility is rechecked before every attempt; the frame goes out whole or
+    not at all."""
+    if not ready_ok(o, S.pins):
+        fail(80, "ready record does not match the pinned fields")
+    if not cid_read():
+        fail(80, "ready without a complete container ID in the cidfile")
+    if fr.pending():  # already buffered output wakes no watched fd: check it first
+        fail(80, "output or exit after ready, before publication")
+    try:
+        # Watched: the client's exit or further output ends the wait at once.
+        if not verify(S.deadline, True, True, (S.client.pidfd, fr.fd)):
+            if now() >= S.deadline:
+                fail(124, "startup deadline expired (verification)")
+            fail(80, "container not verified running (ID, name, image, label, store bind)")
+    except Stopped:
+        fail(128 + SIGS[0], "stop requested")
+    except Interrupted:
+        fail(80, "client exit or output during the readiness verification")
+    gate = Gate(fr)
+    if S.out.write(frame + b"\n", S.deadline, gate):
+        S.published = True
+        return
+    why = gate.why or "publication write not possible before the deadline"
+    if why == "stop requested":
+        fail(128 + SIGS[0], why)
+    fail(124 if why == "startup deadline expired" else 80, why)
+
+
+def foreground(fr):
+    """After publication: relay a valid terminal event; forward stop signals; ordinary
+    completion only with a valid terminal event, EOF and the matching exit status. Once
+    the client exited or its output ended, the rest is bounded by half the cleanup
+    time."""
+    c = S.client
+    term, lost, forwarded, end_by = None, False, 0, None
+    while True:
+        while forwarded < len(SIGS):
+            sig = SIGS[forwarded]
+            forwarded += 1
+            c.send(signal.SIGINT if sig == signal.SIGINT else signal.SIGTERM)
+        if end_by is not None and now() >= end_by:
+            why = "no client exit in time after its output ended"
+            break
+        exited = c.exited()
+        why = None
+        try:
+            fr.fill()
+            frame = fr.pop()
+        except Bad as e:
+            frame, why = None, "protocol: %s" % e
+        if frame is not None:
+            try:
+                t = terminal(load(frame), True) if term is None else None
+            except Bad:
+                t = None
+            if t is None:
+                why = "protocol: unexpected output frame after readiness"
+            else:
+                term, end_by = t, exit_by()  # the cleanup deadline starts here
+                if not lost and not S.out.write(frame + b"\n", min(now() + S.relay_s, end_by)):
+                    lost = True
+                    diag("stdout stalled or closed: the terminal event was not relayed")
+                continue
+        if why is not None:
+            break
+        if exited and not fr.eof:
+            why = "the client exited; its output is held open by another process"
+            break
+        if fr.eof and exited:
+            c.reap()
+            if term is not None and c.code == term and not lost:
+                if quiesce(end_deadline()):  # orphaned descendants, if any
+                    drop_ciddir()
+                    finish(c.code)
+                why = "local processes left after the client exited"
+            else:
+                why = "client lost after readiness (exit %d%s)" % (
+                    c.code, "" if term is not None else ", no terminal event")
+            break
+        if end_by is None and fr.eof:
+            end_by = exit_by()  # the cleanup deadline starts at EOF
+        t = 3600 if end_by is None else end_by - now()
+        poll([WAKE_R, c.pidfd] + ([] if fr.eof else [c.out]), t)
+        drain_wake()
+    diag(why)
+    cleanup(True)
+    finish(81)
+
+
+def main():
+    global ERR
+    a = sys.argv[1:]
+    opts = {"--cleanup-ms": "10000", "--relay-ms": "5000"}
+    try:
+        i = a.index("--")
+        head, cmd = a[:i], a[i + 1:]
+        if len(head) % 2 or not cmd:
+            raise ValueError
+        for k, v in zip(head[::2], head[1::2]):
+            if k not in ("--t0-cs", "--startup-ms", "--cleanup-ms", "--relay-ms") or not re.match(r"[0-9]{1,15}\Z", v):
+                raise ValueError
+            opts[k] = v
+        t0, sms = int(opts["--t0-cs"]), int(opts["--startup-ms"])
+        cms, rms = int(opts["--cleanup-ms"]), int(opts["--relay-ms"])
+        if not (1 <= sms <= 3600000 and 100 <= cms <= 600000 and 10 <= rms <= 600000):
+            raise ValueError
+    except (ValueError, KeyError):
+        opts = None
+    ERR = open_err()
+
+    def prereq(text):
+        diag(text)
+        finish(2)
+
+    if opts is None:
+        prereq("internal usage error (see scripts/route-store/launch)")
+
+    if not (hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD") and hasattr(signal, "pidfd_send_signal")):
+        prereq("needs Linux >= 5.4 and Python >= 3.9 (pidfd)")
+    if children() is None:
+        prereq("needs /proc/self/task/*/children")
+    try:
+        S.out = Out(1)
+    except OSError:
+        prereq("stdout must be a pipe or FIFO (the reader of the ready event)")
+    S.deadline = t0 / 100 + sms / 1000
+    S.cleanup_s, S.relay_s = cms / 1000, rms / 1000
+
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # never auto-reap: PIDs stay ours
+    signal.set_wakeup_fd(WAKE_W, warn_on_full_buffer=False)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        prereq("cannot become a child subreaper")
+
+    try:
+        supervised(cmd)
+    except SystemExit:
+        raise
+    except BaseException as e:  # never leave the client or a helper behind
+        diag("internal error (%s)" % type(e).__name__)
+        if S.started:
+            cleanup(True)
+            finish(81 if S.published else 80)
+        fail_early(80, "internal error")
+
+
+def supervised(cmd):
+    if SIGS:
+        fail_early(128 + SIGS[0], "stop requested")
+    if now() >= S.deadline:
+        fail_early(124, "startup deadline expired")
+    # One Docker context for every later call (preflight, run, inspect, remove).
+    S.env = dict(os.environ)
+    try:
+        code, out = run_helper(["docker", "context", "show"], S.env, S.deadline, True)
+    except Stopped:
+        fail_early(128 + SIGS[0], "stop requested")
+    if code is None and out == "deadline":
+        fail_early(124, "startup deadline expired")
+    ctx = out.decode("ascii", "replace").strip() if code == 0 else ""
+    if not CTX.match(ctx):
+        fail_early(2, "cannot resolve the current docker context")
+    S.env["DOCKER_CONTEXT"] = ctx
+
+    S.f, drun = read_preflight(cmd)
+    S.pins = Pins(S.f)
+    make_ciddir()
+    if SIGS:
+        fail_early(128 + SIGS[0], "stop requested")
+    if now() >= S.deadline:
+        fail_early(124, "startup deadline expired")
+    try:
+        S.client = Proc(["docker", "run", "--cidfile", S.cidfile] + drun[1:], S.env, True)
+    except Untracked:
+        # It ran (it may have sent create): never "not_created"; the cleanup sweep
+        # kills and reaps it with its descendants, then acts only on a complete ID.
+        S.started = True
+        fail(80, "lost track of the docker client (no pidfd)")
+    except OSError:
+        fail_early(127, "cannot start the docker client")
+    S.started = True
+    foreground(startup())
+
+
+if __name__ == "__main__":
+    main()
