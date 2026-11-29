@@ -34,23 +34,28 @@
 #   4. static: telelem_rt_build:check/1 re-derives the closure, .app/.rel/script/boot
 #      and sys.config claims from rt/ alone; probe_boot/1 writes the two
 #      verification boots.
-#   5. treated boot (artifact + probe), the ONLY qualifying run: stdout exactly
-#      TREATED. Every qualifying fact comes from that one VM: all .rel applications
-#      started with the hook running, the hook/containment/Diagnostics code equal to
+#   5. treated boot (artifact + probe), the ONLY qualifying run: exit 0, stdout
+#      byte for byte the TREATED lines each ending in LF, zero-byte stderr. Every
+#      qualifying fact comes from that one VM: all .rel applications started with
+#      the hook running, the hook/containment/Diagnostics code equal to
 #      the artifact beams, primary none, no handler, no module level, and a fresh call
 #      of the unchanged Diagnostics.check/0 returning ok.
-#   6. untreated refusal control (hook loaded, not started; no containment): stdout
-#      exactly UNTREATED, i.e. the ssl logger state and Diagnostics refusing.
+#   6. untreated refusal control (hook loaded, not started; no containment): exit 0,
+#      stdout byte for byte the UNTREATED lines each ending in LF, zero-byte stderr,
+#      i.e. the ssl logger state and Diagnostics refusing.
 #   7. config refusal control: the unmodified artifact boot with the Sol kernel-only
 #      control config instead of sys.config. The containment step sees a state that
-#      is not the pinned one and the hook halts the boot: exit exactly 5, empty stdout
-#      and stderr (the hook writes nothing).
+#      is not the pinned one and the hook halts the boot: exit exactly 5, zero-byte
+#      stdout and stderr (the hook writes nothing).
 #   8. non-qualifying observation: the unmodified artifact boot with sys.config and
-#      `-s init stop`. Its exit status and output are printed only. They are not part
-#      of the verdict: exit 0 with no output would also be seen if the hook had not
+#      `-s init stop`. Only its exit status is printed. It is not part of the
+#      verdict: exit 0 with no output would also be seen if the hook had not
 #      started at all (init ignores application start failures), so it shows nothing
 #      about containment.
-#   All runs are made before the verdict.
+#   All runs are made before the verdict. Captures are compared with cmp against
+#   expected files, never through shell substitutions (which drop trailing newlines
+#   and NUL bytes), and are never printed: diagnostics are fixed text, exit statuses,
+#   byte counts and mismatch names; the captures stay in DIR/verify.XXXXXX.
 #
 # The probe's lines are post-start observations in one VM each. They are not a claim
 # that nothing is printed or logged during boot, and not a startup authorization: a
@@ -176,12 +181,21 @@ TELEMETRY_REGISTRY_ETS
 NO_INET_PORTS_NO_SOCKETS'
 # CONFIG_CONTROL: with the kernel-only config Elixir's logger keeps its default
 # handler and level, so contain/0 sees a non-pinned state and refuses before any
-# change; the hook halts the boot with status 5 and writes nothing.
+# change; the hook halts the boot with status 5 and writes nothing (zero-byte stdout
+# and stderr).
 CONFIG_CONTROL_EXIT=5
-CONFIG_CONTROL_STDERR=''
+
+# Each capture is compared byte for byte (cmp) with an expected file: the treated and
+# untreated stdout are the lines above each with its final LF, every other expected
+# stream is zero bytes. Captured bytes are never printed: the diagnostics are fixed
+# text, the exit status and byte counts, and the captures stay in $v as evidence.
+mkdir "$v/expect"
+printf '%s\n' "$TREATED" >"$v/expect/treated.stdout"
+printf '%s\n' "$UNTREATED" >"$v/expect/untreated.stdout"
+: >"$v/expect/empty"
 
 failures=()
-boot_vm() { # NAME ERL_ARGS...  (one container; prints and returns the VM's status)
+boot_vm() { # NAME ERL_ARGS...  (one container; returns the VM's status)
   local name=$1 rc=0
   shift
   "${base[@]}" --log-driver none \
@@ -189,31 +203,27 @@ boot_vm() { # NAME ERL_ARGS...  (one container; prints and returns the VM's stat
     "$image_id" "${env_[@]}" \
     /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM /rt -noinput "$@" \
     >"$v/$name.stdout" 2>"$v/$name.stderr" || rc=$?
-  echo "$ME: $name exit $rc, stdout $(wc -l <"$v/$name.stdout") lines, stderr $(wc -c <"$v/$name.stderr") bytes"
-  sed "s/^/$ME: $name | /" "$v/$name.stdout"
-  sed "s/^/$ME: $name stderr | /" "$v/$name.stderr"
   return "$rc"
 }
-run_vm() { # NAME WANT_EXIT WANT_STDOUT WANT_STDERR ERL_ARGS...
-  local name=$1 want_rc=$2 want=$3 want_err=$4 rc=0
+bytes() { local n; n=$(wc -c <"$1") || n=unreadable; printf '%s' "${n//[!0-9a-z]/}"; }
+run_vm() { # NAME WANT_EXIT WANT_STDOUT_FILE WANT_STDERR_FILE ERL_ARGS...
+  local name=$1 want_rc=$2 want=$3 want_err=$4 rc=0 bad=0
   shift 4
   boot_vm "$name" "$@" || rc=$?
-  ((rc == want_rc)) || failures+=("${name}_exit_${rc}_not_$want_rc")
-  [[ $(cat "$v/$name.stderr") == "$want_err" ]] || failures+=("${name}_stderr_mismatch")
-  if [[ $(cat "$v/$name.stdout") == "$want" ]]; then
-    echo "$ME: ok $name exit, stdout and stderr are exactly as expected"
-  else
-    failures+=("${name}_stdout_mismatch")
-    { diff <(printf '%s\n' "$want") "$v/$name.stdout" || true; } |
-      sed -n "s/^</$ME: $name expected:/p; s/^>/$ME: $name observed:/p"
-  fi
+  echo "$ME: $name exit $rc, stdout $(bytes "$v/$name.stdout") bytes, stderr $(bytes "$v/$name.stderr") bytes"
+  ((rc == want_rc)) || { failures+=("${name}_exit_${rc}_not_$want_rc"); bad=1; }
+  cmp -s -- "$want" "$v/$name.stdout" || { failures+=("${name}_stdout_mismatch"); bad=1; }
+  cmp -s -- "$want_err" "$v/$name.stderr" || { failures+=("${name}_stderr_mismatch"); bad=1; }
+  ((bad)) || echo "$ME: ok $name exit, stdout and stderr are exactly as expected"
 }
 cfg=/rt/releases/0.1.0/sys.config
-run_vm treated 0 "$TREATED" '' -boot /probe/telelem_verify -config "$cfg" -s telelem_rt_probe main
-run_vm untreated 0 "$UNTREATED" '' -boot /probe/telelem_untreated -config "$cfg" -s telelem_rt_probe main
-run_vm config_control "$CONFIG_CONTROL_EXIT" '' "$CONFIG_CONTROL_STDERR" \
+e=$v/expect
+run_vm treated 0 "$e/treated.stdout" "$e/empty" -boot /probe/telelem_verify -config "$cfg" -s telelem_rt_probe main
+run_vm untreated 0 "$e/untreated.stdout" "$e/empty" -boot /probe/telelem_untreated -config "$cfg" -s telelem_rt_probe main
+run_vm config_control "$CONFIG_CONTROL_EXIT" "$e/empty" "$e/empty" \
   -boot /rt/releases/0.1.0/telelem -config /ctl/control.config -s init stop
-# Non-qualifying observation (see header step 8): printed, never part of the verdict.
+# Non-qualifying observation (see header step 8): only its exit status is printed, never
+# part of the verdict; its captures are neither compared nor printed.
 smoke_rc=0
 boot_vm smoke_non_qualifying -boot /rt/releases/0.1.0/telelem -config "$cfg" -s init stop || smoke_rc=$?
 echo "$ME: NON-QUALIFYING observation: bare artifact boot exit $smoke_rc (not part of the verdict)"
