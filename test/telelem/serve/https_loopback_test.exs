@@ -25,8 +25,9 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   followed by a bounded wait for the exit status; if none arrives the port
   is closed. If this test process dies, the port closes and the child
   halts on EOF. The child's watchdog (60 s) and the `timeout -s KILL`
-  wrapper (90 s) bound it regardless. The test itself sends no OS signal
-  and never uses a numeric OS PID.
+  wrapper (90 s) bound it regardless. The test itself sends no OS signal.
+  Only the unpublished-bind test uses numeric OS PIDs, and only to read
+  `/proc` (below).
 
   Observed per request: TLS 1.3, a peer verified against the child's
   disposable root (and `localhost`), ALPN `http/1.1` while the client also
@@ -57,20 +58,50 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   freed port is denied without a second delegated call. Counters and
   outcomes are read only from the child's fixed lines.
 
+  Unpublished bind (test-only, Linux `/proc`): the child arms its one launch
+  permit and binds through `Telelem.Test.Serve.HeldListenSSL`, which calls
+  `OneShotSSL.listen/2` and, once that real permitted listen has succeeded,
+  holds inside the listener's init, so `ready` is never printed (see the
+  child's moduledoc). The child's independent counters show the wrapper
+  entered once and `ThousandIsland.Transports.SSL.listen/2` and
+  `:ssl.listen/2` each called once before the barrier. Before `abort` the
+  test pins, read only from `/proc`: the wrapper as the port's own OS PID,
+  `timeout` with exactly this test's arguments, leading its own process
+  group, whose parent is this VM's `erl_child_setup`; the BEAM as the
+  wrapper's only child, equal to the PID the child reported, `beam.smp` with
+  exactly this test's VM arguments, in the wrapper's process group and this
+  VM's network namespace, each by PID and start time; and exactly one LISTEN
+  row on `127.0.0.1:<reported port>` whose socket inode is held by exactly
+  one of that BEAM's descriptors and none of this VM's. After `abort`, with
+  the exit status and end of output (`:eof`) awaited together under one
+  deadline, since pinned OTP can deliver the status before the last partial
+  output: exit status 5, no output at all (complete lines and partial
+  fragments counted, never kept, so no `ready`), the port closed, no `/proc`
+  entry with either pinned start time (a zombie counts as present) and no
+  tcp/tcp6 row with that inode, read by the same readers that found them.
+  Every `/proc` record used is validated field by field (socket table rows
+  against the exact Linux full and request/TIME_WAIT layouts); a missing,
+  unreadable, malformed or shifted entry fails the test, with fixed text
+  only. Two local regressions cover the drain (an ordinary `sh` subprocess
+  with partial output and status 5) and the row parser (synthetic rows,
+  including a LISTEN row missing its inode).
+
   Not claimed: anything about requests that reach `Requester.run/5` (the
   child's primary configuration is inert; see the child's moduledoc), a
   production listener owner or production wiring of the permit, startup
   authorization, binds that bypass the wrapper, socket or listener lifetime
-  after an abort or a failed start (in particular an abort after a bind
-  that was not yet reported), teardown by any external supervisor, or
-  Logger/telemetry silence beyond the point-in-time `Diagnostics.check/0`
+  after a failed start, after any abort other than the exercised one after
+  an unpublished bind, or beyond this one child VM (its own helper processes,
+  such as its `erl_child_setup`, are not tracked), graceful listener
+  teardown, an in-VM (same VM) abort, teardown by any external supervisor,
+  or Logger/telemetry silence beyond the point-in-time `Diagnostics.check/0`
   before the bind.
   """
   use ExUnit.Case, async: true
 
   alias Telelem.Serve.HTTP
   alias Telelem.Test.Serve.HTTPSLoopbackChild, as: Child
-  alias Telelem.Test.Serve.OneShotSSL
+  alias Telelem.Test.Serve.{HeldListenSSL, OneShotSSL}
   alias Telelem.Test.Serve.OneShotSSL.Permit
 
   @sys_config Path.expand("../../../scripts/runtime/sys.config", __DIR__)
@@ -182,30 +213,210 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   end
 
   test "lifecycle: abort while the boot barrier is held ends the child with status 5, no ready" do
-    port = open_child(:held)
+    port = open_child(:held, [:eof])
     deadline = System.monotonic_time(:millisecond) + @boot_ms
     # `held` is printed only once the stdin reader runs, and the child cannot
     # reach `ready` until `release`, which this test never sends.
     expect_line(%{owner: port}, deadline, "held")
 
     true = Port.command(port, "abort\n")
-    {result, lines} = collect_exit(port, System.monotonic_time(:millisecond) + @stop_ms, [])
-
-    if result != {:exited, 5} do
-      _ = abort_child(port)
-      flunk("child did not exit with status 5 on abort: #{inspect(result)}")
-    end
-
-    # Output is checked by count and prefix only, never shown.
-    ready = Enum.count(lines, &String.starts_with?(&1, @prefix <> "ready"))
-    assert {ready, length(lines)} == {0, 0}
-    refute Port.info(port)
+    assert_aborted_silent(port)
   end
 
   test "lifecycle: abort after ready ends the child with status 5" do
     child = start_child()
     assert abort_child(child.owner) == {:exited, 5}
-    refute Port.info(child.owner)
+    assert_port_closed(child.owner)
+  end
+
+  test "held-listen transport: every Transport callback delegated, incl. handshake/2; only the transport module differs" do
+    Code.ensure_loaded!(HeldListenSSL)
+    callbacks = ThousandIsland.Transport.behaviour_info(:callbacks)
+    assert {:handshake, 2} in callbacks
+    assert Enum.reject(callbacks, fn {f, a} -> function_exported?(HeldListenSSL, f, a) end) == []
+    assert HeldListenSSL.secure?()
+
+    # Like the wrapper it calls, this VM has no launch permit: denied before
+    # any delegated call; nothing is bound and the barrier is not reached.
+    assert HeldListenSSL.listen(0, [ip: {127, 0, 0, 1}] ++ Child.tls_options()) ==
+             {:error, :listen_permit_unarmed}
+
+    {permit_ti, permit_rest} = Keyword.pop!(Child.permit_options(0), :thousand_island_options)
+    {held_ti, held_rest} = Keyword.pop!(Child.unpublished_options(), :thousand_island_options)
+    assert held_rest == permit_rest
+    assert held_ti -- permit_ti == [transport_module: HeldListenSSL]
+    assert permit_ti -- held_ti == [transport_module: OneShotSSL]
+    assert Keyword.get_values(held_ti, :transport_options) == [Child.tls_options()]
+  end
+
+  test "lifecycle: abort after a real one-shot bind that was never published ends the pinned child BEAM and its LISTEN socket" do
+    port = open_child(:unpublished, [:eof])
+    child = %{owner: port}
+    deadline = System.monotonic_time(:millisecond) + @boot_ms
+
+    # Everything before `abort` aborts the child on failure (bounded).
+    pinned =
+      try do
+        for want <- @permit_prelude ++ ["diagnostics ok"], do: expect_line(child, deadline, want)
+        # One permit claim and exactly one delegated listen, counted
+        # independently of the permit, before the barrier holds.
+        expect_line(child, deadline, "listen calls wrapper 1 transport 1 ssl 1")
+        {bound, reported} = held_line(child, deadline)
+        redacted(fn -> pin_unpublished(port, bound, reported) end)
+      rescue
+        e ->
+          _ = abort_child(port)
+          close_port(port)
+          reraise e, __STACKTRACE__
+      end
+
+    true = Port.command(port, "abort\n")
+    assert_aborted_silent(port)
+
+    # The exit status is reported only after this VM's erl_child_setup reaped
+    # `timeout`, which exits only after reaping the BEAM. Both pinned
+    # processes and the socket inode must be gone, read by the same validated
+    # readers that found them.
+    redacted(fn ->
+      check(link("/proc/self/ns/net") == pinned.net, "network namespace after exit")
+      check(proc_after(pinned.beam) == :gone, "beam gone")
+      check(proc_after(pinned.wrapper) == :gone, "wrapper gone")
+      check(inode_rows(pinned.inode) == 0, "socket inode gone")
+    end)
+  end
+
+  # Regression for drain_exit/2 on an ordinary local subprocess (no network):
+  # on pinned OTP the final partial output can arrive after the exit status;
+  # status 5 with nonempty output, partial or complete, never reads as
+  # silence. Output is a fixed literal, counted only.
+  test "abort drain: status 5 with trailing partial output is counted, never silence" do
+    sh = System.find_executable("sh") || flunk("sh not on PATH")
+
+    for {script, want} <- [
+          {"printf partial; exit 5", %{lines: 0, fragments: 1, ready: 0}},
+          {"printf 'line\\npartial'; exit 5", %{lines: 1, fragments: 1, ready: 0}},
+          {"exit 5", %{lines: 0, fragments: 0, ready: 0}}
+        ] do
+      port = Port.open({:spawn_executable, sh}, port_options(["-c", script], [], [:eof]))
+      {result, counts} = drain_exit(port, System.monotonic_time(:millisecond) + @stop_ms)
+      assert {result, counts} == {{:exited, 5}, want}
+      assert silent?(counts) == (want.lines + want.fragments == 0)
+      assert_port_closed(port)
+    end
+  end
+
+  # Regression for tcp_row/2 on synthetic rows in the pinned runner's layouts
+  # (made-up addresses and inodes; no socket is read).
+  test "socket table rows: only the exact full and short layouts parse; a LISTEN row missing its inode is rejected" do
+    head =
+      "   0: 0100007F:E989 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0"
+
+    ptr = "0000000000000000"
+    listen = "#{head} 4242 1 #{ptr} 100 0 0 10 0"
+
+    tw =
+      "   1: 0100007F:9062 0100007F:E989 06 00000000:00000000 03:00001765 00000000     0        0 0 3 #{ptr}"
+
+    six = String.duplicate("0", 24) <> "01000000"
+
+    listen6 =
+      "   0: #{six}:ADB9 #{String.duplicate("0", 32)}:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4243 1 #{ptr} 100 0 0 10 0"
+
+    assert tcp_row(listen, :tcp) == {:ok, %{local: "0100007F:E989", st: "0A", inode: 4242}}
+    assert tcp_row(tw, :tcp) == {:ok, %{local: "0100007F:9062", st: "06", inode: 0}}
+    assert {:ok, %{inode: 4243}} = tcp_row(listen6, :tcp6)
+
+    # A LISTEN row with its inode missing: every later field shifts left by
+    # one (refcount where the inode was). Also 12-field LISTEN rows, extra or
+    # missing tail fields, a short row with a nonzero inode, a wrong-family
+    # address and a non-canonical number.
+    assert tcp_row("#{head} 1 #{ptr} 100 0 0 10 0", :tcp) == :error
+    assert tcp_row("#{head} 0 1 #{ptr}", :tcp) == :error
+    assert tcp_row("#{head} 4242 1 #{ptr}", :tcp) == :error
+    assert tcp_row(listen <> " 0", :tcp) == :error
+    assert tcp_row(String.replace(tw, " 0 3 ", " 7 3 "), :tcp) == :error
+    assert tcp_row(listen, :tcp6) == :error
+    assert tcp_row(String.replace(listen, " 4242 ", " 04242 "), :tcp) == :error
+  end
+
+  # After `abort` on a port opened with `:eof`: exit status 5 and end of
+  # output, then no output at all (complete lines and partial fragments
+  # counted, contents neither kept nor shown, so no `ready` either), and the
+  # port closed. Fixed messages only.
+  defp assert_aborted_silent(port) do
+    {result, counts} = drain_exit(port, System.monotonic_time(:millisecond) + @stop_ms)
+
+    if result != {:exited, 5} do
+      _ = abort_child(port)
+      close_port(port)
+      flunk("child did not exit with status 5 and end of output on abort: #{inspect(result)}")
+    end
+
+    if not silent?(counts), do: flunk("child output after abort: #{inspect(counts)}")
+    assert_port_closed(port)
+  end
+
+  defp silent?(counts), do: counts == %{lines: 0, fragments: 0, ready: 0}
+
+  defp assert_port_closed(port) do
+    if Port.info(port) != nil, do: flunk("child port still open after its exit status")
+    :ok
+  end
+
+  defp close_port(port) do
+    Port.close(port)
+  rescue
+    ArgumentError -> :ok
+  end
+
+  # Waits, under one absolute deadline, for both the exit status and `eof`
+  # of a port opened with `:eof`, counting output without keeping it:
+  # complete lines, partial (`:noeol`) fragments, and complete lines with
+  # the `ready` prefix. Pinned OTP 28 (erts 16.4.0.7) delivers the exit
+  # status before the final `:noeol` fragment; without `:eof` the port is
+  # already closed by then. With `:eof` the port stays open and `eof` comes
+  # after all output, so only both together end the wait. Then the port is
+  # closed and any message already queued for it is still counted. Returns
+  # `{:exited, status}`, or `{:incomplete, status_or_nil, eof?}` at the
+  # deadline.
+  defp drain_exit(port, deadline) do
+    acc = drain(port, deadline, %{status: nil, eof: false, lines: 0, fragments: 0, ready: 0})
+    close_port(port)
+    acc = drain(port, :flush, acc)
+    counts = Map.take(acc, [:lines, :fragments, :ready])
+
+    case acc do
+      %{status: s, eof: true} when is_integer(s) -> {{:exited, s}, counts}
+      %{status: s, eof: eof} -> {{:incomplete, s, eof}, counts}
+    end
+  end
+
+  defp drain(_port, deadline, %{status: s, eof: true} = acc)
+       when is_integer(s) and deadline != :flush,
+       do: acc
+
+  defp drain(port, deadline, acc) do
+    left =
+      if deadline == :flush,
+        do: 0,
+        else: max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^port, {:exit_status, s}} when acc.status == nil ->
+        drain(port, deadline, %{acc | status: s})
+
+      {^port, :eof} when not acc.eof ->
+        drain(port, deadline, %{acc | eof: true})
+
+      {^port, {:data, {:eol, line}}} ->
+        ready = if String.starts_with?(line, @prefix <> "ready"), do: 1, else: 0
+        drain(port, deadline, %{acc | lines: acc.lines + 1, ready: acc.ready + ready})
+
+      {^port, {:data, _}} ->
+        drain(port, deadline, %{acc | fragments: acc.fragments + 1})
+    after
+      left -> acc
+    end
   end
 
   # ── One-shot listen permit ──────────────────────────────────────────────
@@ -386,6 +597,340 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     {result, shown}
   end
 
+  # ── Unpublished bind: /proc identity and socket ownership ──────────────
+  #
+  # Read-only /proc evidence, Linux only. Every reader validates the whole
+  # record it relies on and fails closed: a missing, unreadable, malformed or
+  # shifted entry fails the test (before `abort` the test's rescue then aborts
+  # the child, bounded). Failures name the check in fixed text only, never a
+  # PID, path, argument or socket row, and `redacted/1` turns any other
+  # exception from these readers into one fixed failure, so no exception
+  # message or stacktrace argument carries /proc content. Absence is
+  # concluded only by the same validated readers that first found the
+  # process or socket.
+
+  defp redacted(fun) do
+    fun.()
+  rescue
+    e in ExUnit.AssertionError -> reraise e, __STACKTRACE__
+    _ -> flunk("unpublished: /proc evidence reader raised")
+  end
+
+  # `listen held <port> <os pid>`; a malformed line is reported by size only.
+  defp held_line(child, deadline) do
+    line = next_line(child, deadline)
+
+    with "listen held " <> rest <- line,
+         [port_s, pid_s] <- String.split(rest, " "),
+         {:ok, port} when port > 0 and port < 65_536 <- decimal(port_s),
+         {:ok, pid} when pid > 1 <- decimal(pid_s) do
+      {port, pid}
+    else
+      _ -> flunk("malformed or unexpected listen held line (#{byte_size(line)} bytes)")
+    end
+  end
+
+  # Pins the wrapper and the BEAM by (PID, start time) and finds the one
+  # LISTEN socket on 127.0.0.1:`bound`, held by that BEAM.
+  defp pin_unpublished(port, bound, reported) do
+    # /proc/net/tcp prints the IPv4 address in host byte order.
+    check(:erlang.system_info(:endian) == :little, "little-endian host")
+    own = own_os_pid()
+
+    wpid =
+      case Port.info(port, :os_pid) do
+        {:os_pid, n} when is_integer(n) and n > 1 -> n
+        _ -> flunk("unpublished: no OS PID for the port")
+      end
+
+    {timeout, args} = child_argv(:unpublished)
+
+    # The wrapper: this port's own OS process, `timeout` with exactly the
+    # arguments this test gave it, leading its own process group, forked by
+    # this VM's erl_child_setup.
+    w = live_stat(wpid, "wrapper")
+    check(w.pgrp == wpid, "wrapper process group")
+    check(cmdline(wpid) == [timeout | args], "wrapper cmdline")
+    setup = live_stat(w.ppid, "wrapper parent")
+    check({setup.comm, setup.ppid} == {"erl_child_setup", own}, "wrapper parent")
+
+    # The BEAM: the wrapper's only child, the PID the child VM reported
+    # itself, beam.smp with exactly this test's VM arguments, in the
+    # wrapper's process group and this VM's network namespace.
+    check(children(wpid) == [reported], "wrapper children")
+    b = live_stat(reported, "beam")
+    check({b.comm, b.ppid, b.pgrp} == {"beam.smp", wpid, wpid}, "beam stat")
+    check(b.start >= w.start, "beam start time")
+    [exe | rest] = cmdline(reported)
+    tail = vm_args(:unpublished) ++ ["--"]
+    check(Path.basename(exe) == "beam.smp", "beam executable")
+    check(Enum.take(rest, -length(tail)) == tail, "beam cmdline")
+    net = link("/proc/#{reported}/ns/net")
+    check(net == link("/proc/self/ns/net"), "network namespace")
+
+    # Exactly one LISTEN row on 127.0.0.1:`bound` in that namespace; its
+    # socket is held by exactly one of the BEAM's descriptors and none of
+    # this VM's, and this VM's own tcp/tcp6 reader (used again after the
+    # exit) sees exactly one row with that inode.
+    inode =
+      case listen_inodes(reported, bound) do
+        [inode] -> inode
+        _ -> flunk("unpublished: not exactly one LISTEN row on the reported port")
+      end
+
+    check(socket_fds(reported, inode) == 1, "beam socket fd")
+    check(socket_fds(own, inode) == 0, "test VM socket fd")
+    check(inode_rows(inode) == 1, "socket inode present")
+
+    # Still the same two processes after the scan (no PID reuse in between).
+    check(same_process(live_stat(wpid, "wrapper"), w), "wrapper re-read")
+    check(same_process(live_stat(reported, "beam"), b), "beam re-read")
+    check(children(wpid) == [reported], "wrapper children re-read")
+    check(link("/proc/#{reported}/ns/net") == net, "network namespace re-read")
+
+    %{wrapper: {wpid, w.start}, beam: {reported, b.start}, inode: inode, net: net}
+  end
+
+  defp check(true, _what), do: :ok
+  defp check(_, what), do: flunk("unpublished: #{what} check failed")
+
+  defp same_process(a, b), do: Map.delete(a, :state) == Map.delete(b, :state)
+
+  defp own_os_pid do
+    case decimal(List.to_string(:os.getpid())) do
+      # 1 when this VM is a container's init.
+      {:ok, pid} when pid > 0 -> pid
+      _ -> flunk("unpublished: own OS PID check failed")
+    end
+  end
+
+  # A canonical non-negative decimal: digits only, no sign, no leading zero.
+  defp decimal(s) do
+    if is_binary(s) and s =~ ~r/\A(0|[1-9][0-9]{0,18})\z/,
+      do: {:ok, String.to_integer(s)},
+      else: :error
+  end
+
+  defp live_stat(pid, what) do
+    case proc_stat(pid) do
+      {:ok, %{state: state} = stat} when state not in ["Z", "X", "x"] -> stat
+      _ -> flunk("unpublished: no live /proc entry for the #{what}")
+    end
+  end
+
+  # After the exit: `:gone` if the pinned PID has no /proc entry, or now names
+  # a process with another start time (reuse). The pinned start time still
+  # present (also as a zombie) is `:present`. A read or parse error fails;
+  # before concluding absence, the same reader must parse this VM's own entry.
+  defp proc_after({pid, start}) do
+    check(match?({:ok, %{}}, proc_stat(own_os_pid())), "/proc control read")
+
+    case proc_stat(pid) do
+      :absent -> :gone
+      {:ok, %{start: ^start}} -> :present
+      {:ok, %{}} -> :gone
+    end
+  end
+
+  # /proc/<pid>/stat: exactly 52 space-separated fields ending in a newline.
+  # comm (2) is everything between the first "(" after the PID and the last
+  # ")"; state (3) is one letter; every later field is a decimal integer;
+  # ppid (4), pgrp (5) and starttime (22) must be canonical non-negative
+  # decimals, starttime nonzero. Only ENOENT reads as absent.
+  @stat_fields 52
+  defp proc_stat(pid) do
+    case File.read("/proc/#{pid}/stat") do
+      {:ok, data} -> parse_stat(pid, data)
+      {:error, :enoent} -> :absent
+      {:error, _} -> flunk("unpublished: unreadable stat")
+    end
+  end
+
+  defp parse_stat(pid, data) do
+    head = "#{pid} ("
+    hs = byte_size(head)
+    size = byte_size(data)
+
+    with true <- String.starts_with?(data, head) and String.ends_with?(data, "\n"),
+         {close, 1} when close >= hs and close + 2 < size <-
+           data |> :binary.matches(")") |> List.last(),
+         comm = binary_part(data, hs, close - hs),
+         true <- comm != "" and byte_size(comm) <= 64 and not String.contains?(comm, "\n"),
+         " " <> rest <- binary_part(data, close + 1, size - close - 2),
+         [state | nums] = fields <- String.split(rest, " "),
+         true <- length(fields) == @stat_fields - 2,
+         true <- state =~ ~r/\A[A-Za-z]\z/,
+         true <- Enum.all?(nums, &(&1 =~ ~r/\A-?[0-9]{1,20}\z/)),
+         {:ok, ppid} <- decimal(Enum.at(nums, 0)),
+         {:ok, pgrp} <- decimal(Enum.at(nums, 1)),
+         {:ok, start} when start > 0 <- decimal(Enum.at(nums, 18)) do
+      {:ok, %{comm: comm, state: state, ppid: ppid, pgrp: pgrp, start: start}}
+    else
+      _ -> flunk("unpublished: malformed stat")
+    end
+  end
+
+  defp cmdline(pid) do
+    with {:ok, data} <- File.read("/proc/#{pid}/cmdline"),
+         true <- String.ends_with?(data, <<0>>),
+         [_ | _] = argv <-
+           :binary.split(binary_part(data, 0, byte_size(data) - 1), <<0>>, [:global]) do
+      argv
+    else
+      _ -> flunk("unpublished: unreadable cmdline")
+    end
+  end
+
+  # `/proc/<pid>/task/<pid>/children`: PIDs, each followed by one space.
+  defp children(pid) do
+    with {:ok, data} <- File.read("/proc/#{pid}/task/#{pid}/children"),
+         true <- data =~ ~r/\A([1-9][0-9]{0,9} )*\z/ do
+      data |> String.split() |> Enum.map(&String.to_integer/1)
+    else
+      _ -> flunk("unpublished: unreadable children list")
+    end
+  end
+
+  defp link(path) do
+    with {:ok, target} <- :file.read_link_all(path),
+         target = List.to_string(target),
+         true <- target =~ ~r/\Anet:\[[1-9][0-9]{0,19}\]\z/ do
+      target
+    else
+      _ -> flunk("unpublished: unreadable namespace link")
+    end
+  end
+
+  # Inodes of the LISTEN (st 0A) rows bound to 127.0.0.1:`port` in the
+  # process's network namespace.
+  defp listen_inodes(pid, port) do
+    local = "0100007F:" <> String.pad_leading(Integer.to_string(port, 16), 4, "0")
+
+    for %{local: ^local, st: "0A", inode: inode} <- tcp_rows("/proc/#{pid}/net/tcp", :tcp) do
+      if inode > 0, do: inode, else: flunk("unpublished: LISTEN row without inode")
+    end
+  end
+
+  # Rows in this VM's tcp and tcp6 tables (the BEAM's namespace, checked
+  # above) whose inode is `inode`.
+  defp inode_rows(inode) do
+    rows = tcp_rows("/proc/self/net/tcp", :tcp) ++ tcp_rows("/proc/self/net/tcp6", :tcp6)
+    Enum.count(rows, &(&1.inode == inode))
+  end
+
+  @tcp_header ~w(sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode)
+  @tcp6_header ~w(sl local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode)
+
+  # Every row of the table, each validated against one of the two exact
+  # layouts below (so a shifted, truncated, padded or malformed row fails
+  # instead of being skipped or misread). The whole table must end in a
+  # newline and start with the exact header.
+  defp tcp_rows(path, family) do
+    header = if family == :tcp, do: @tcp_header, else: @tcp6_header
+
+    with {:ok, data} <- File.read(path),
+         true <- String.ends_with?(data, "\n"),
+         [head | rows] <- String.split(binary_part(data, 0, byte_size(data) - 1), "\n"),
+         ^header <- String.split(head) do
+      Enum.map(rows, fn row ->
+        case tcp_row(row, family) do
+          {:ok, parsed} -> parsed
+          :error -> flunk("unpublished: malformed socket table row")
+        end
+      end)
+    else
+      _ -> flunk("unpublished: unreadable socket table")
+    end
+  end
+
+  # Row layouts of /proc/net/tcp and /proc/net/tcp6 on the pinned runner's
+  # Linux (net/ipv4/tcp_ipv4.c, net/ipv6/tcp_ipv6.c), after whitespace
+  # splitting. Common 9-field head: `N:`, local and remote `ADDR:PORT`
+  # (8 or 32 upper-case hex digits, 4 for the port), state (2 hex),
+  # `tx:rx` queues (8:8 hex), `tr:tm->when` (2:8-16 hex), retransmits (8
+  # hex), uid and timeout (decimal). Then exactly one of:
+  #
+  #   * full socket (get_tcp4_sock / get_tcp6_sock), 17 fields: inode,
+  #     refcount, pointer (16 lower-case hex), rto, ato, quick/pingpong,
+  #     cwnd, ssthresh; any state but TIME_WAIT (06), LISTEN (0A) included;
+  #   * request or TIME_WAIT socket (get_openreq*, get_timewait*_sock),
+  #     12 fields: inode (always 0), refcount, pointer; state SYN_RECV (03)
+  #     or TIME_WAIT (06) only.
+  #
+  # Anything else, including a LISTEN row with a field missing, is `:error`.
+  @full_states ~w(01 02 03 04 05 07 08 09 0A 0B)
+  @short_states ~w(03 06)
+
+  defp tcp_row(row, family) do
+    addr =
+      if family == :tcp,
+        do: ~r/\A[0-9A-F]{8}:[0-9A-F]{4}\z/,
+        else: ~r/\A[0-9A-F]{32}:[0-9A-F]{4}\z/
+
+    with [sl, local, remote, st, queues, timer, retr, uid, timeout | tail] <- String.split(row),
+         true <- sl =~ ~r/\A(0|[1-9][0-9]{0,9}):\z/,
+         true <- local =~ addr and remote =~ addr,
+         true <- queues =~ ~r/\A[0-9A-F]{8}:[0-9A-F]{8}\z/,
+         true <- timer =~ ~r/\A[0-9A-F]{2}:[0-9A-F]{8,16}\z/,
+         true <- retr =~ ~r/\A[0-9A-F]{8}\z/,
+         {:ok, _} <- decimal(uid),
+         {:ok, _} <- decimal(timeout),
+         {:ok, inode} <- tcp_tail(st, tail) do
+      {:ok, %{local: local, st: st, inode: inode}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp tcp_tail(st, [inode_s, refs, ptr, rto, ato, quick, cwnd, ssthresh])
+       when st in @full_states do
+    with {:ok, inode} <- decimal(inode_s),
+         {:ok, _} <- signed(refs),
+         true <- ptr =~ ~r/\A[0-9a-f]{16}\z/,
+         true <- Enum.all?([rto, ato, quick, cwnd], &match?({:ok, _}, decimal(&1))),
+         {:ok, _} <- signed(ssthresh) do
+      {:ok, inode}
+    end
+  end
+
+  defp tcp_tail(st, ["0", refs, ptr]) when st in @short_states do
+    with {:ok, _} <- signed(refs),
+         true <- ptr =~ ~r/\A[0-9a-f]{16}\z/ do
+      {:ok, 0}
+    end
+  end
+
+  defp tcp_tail(_st, _tail), do: :error
+
+  # A canonical decimal, optionally negative.
+  defp signed("-" <> s) when s != "0", do: decimal(s)
+  defp signed(s), do: decimal(s)
+
+  # How many of the process's descriptors link to `socket:[inode]`. A
+  # descriptor closed between listing and reading is skipped; any other
+  # read error or a non-numeric descriptor name fails.
+  defp socket_fds(pid, inode) do
+    dir = "/proc/#{pid}/fd"
+    want = ~c"socket:[#{inode}]"
+
+    fds =
+      with {:ok, fds} <- File.ls(dir),
+           true <- Enum.all?(fds, &match?({:ok, _}, decimal(&1))) do
+        fds
+      else
+        _ -> flunk("unpublished: unreadable descriptor list")
+      end
+
+    Enum.count(fds, fn fd ->
+      case :file.read_link_all(Path.join(dir, fd)) do
+        {:ok, ^want} -> true
+        {:ok, _} -> false
+        {:error, :enoent} -> false
+        _ -> flunk("unpublished: unreadable descriptor")
+      end
+    end)
+  end
+
   # ── Assertions ──────────────────────────────────────────────────────────
 
   defp assert_fixed(%{bytes: bytes, tls: tls}, code, status_line) do
@@ -514,10 +1059,32 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   # reaches only itself and its descendants that stayed in the group. This
   # test sends no signal to any process. Stdin, stdout and the exit status
   # pass through.
-  defp open_child(mode) do
+  # `extra` port options: the abort tests add `:eof` (see drain_exit/2).
+  defp open_child(mode, extra \\ []) do
+    {timeout, args} = child_argv(mode)
+
+    # Unset VM flag variables the runner may forward; no crash dump file.
+    env =
+      for(v <- ~w(ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS), do: {~c"#{v}", false}) ++
+        [{~c"ERL_CRASH_DUMP_SECONDS", ~c"0"}]
+
+    Port.open({:spawn_executable, timeout}, port_options(args, env, extra))
+  end
+
+  defp port_options(args, env, extra) do
+    [:binary, :exit_status, :use_stdio, :stderr_to_stdout, {:line, 4096}, args: args, env: env] ++
+      extra
+  end
+
+  # The wrapper executable and its arguments: `-s KILL <limit> <erl>` followed
+  # by the VM arguments (`vm_args/1`).
+  defp child_argv(mode) do
     timeout = System.find_executable("timeout") || flunk("timeout not on PATH")
     erl = System.find_executable("erl") || flunk("erl not on PATH")
+    {timeout, ["-s", "KILL", Integer.to_string(@hard_limit_s), erl] ++ vm_args(mode)}
+  end
 
+  defp vm_args(mode) do
     paths =
       Enum.flat_map(@child_apps, fn app ->
         dir = :code.lib_dir(app)
@@ -525,25 +1092,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         ["-pa", Path.join(List.to_string(dir), "ebin")]
       end)
 
-    args =
-      ["-s", "KILL", Integer.to_string(@hard_limit_s), erl] ++
-        ["-noshell", "-boot", "no_dot_erlang", "-config", @sys_config] ++
-        paths ++ ["-eval", "'Elixir.Telelem.Test.Serve.HTTPSLoopbackChild':main(#{mode})."]
-
-    # Unset VM flag variables the runner may forward; no crash dump file.
-    env =
-      for(v <- ~w(ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS), do: {~c"#{v}", false}) ++
-        [{~c"ERL_CRASH_DUMP_SECONDS", ~c"0"}]
-
-    Port.open({:spawn_executable, timeout}, [
-      :binary,
-      :exit_status,
-      :use_stdio,
-      :stderr_to_stdout,
-      {:line, 4096},
-      args: args,
-      env: env
-    ])
+    ["-noshell", "-boot", "no_dot_erlang", "-config", @sys_config] ++
+      paths ++ ["-eval", "'Elixir.Telelem.Test.Serve.HTTPSLoopbackChild':main(#{mode})."]
   end
 
   # The next line must be exactly `want` (fixed text, safe to show); any

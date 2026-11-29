@@ -53,7 +53,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   after `ThousandIsland.stop/2` returned, so it outlives the listener.
 
   Every output line is fixed text starting with `telelem-loopback `, except
-  the port number and the public root DER on the `ready` line. A refusal or
+  the port number and the public root DER on the `ready` line, and the port
+  and OS PID on the `:unpublished` mode's `listen held` line. A refusal or
   failure prints one fixed line and halts with a fixed nonzero status.
 
   ## Stdin control and bounds
@@ -112,8 +113,24 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   bound again (`port free ok`). Both then print the counters, stop the holder,
   print `stopped` and halt with status 0 without any control line and without
   `ready`. Any other start result prints `<name> unexpected` and halts with
-  status 3. Not covered here: what a listener leaves behind if the VM is
-  aborted after its bind but before `ready`.
+  status 3.
+
+  ## Unpublished bind mode (abort test only)
+
+  `main(:unpublished)` runs the permit modes' prelude (the observer and one
+  `OneShotSSL.Permit.arm/0`), then Diagnostics, and then starts Bandit with
+  `unpublished_options/0`: `permit_options(0)` with only the transport module
+  replaced by `Telelem.Test.Serve.HeldListenSSL`, the same `handshake_timeout`
+  and `tls_options/0`. That transport calls `OneShotSSL.listen/2` (permit
+  claim, then the real delegated listen) and, once it has succeeded, prints
+  the `listen calls` counter line and then `listen held <port> <os pid>` (the
+  bound 127.0.0.1 port and this VM's OS PID, both decimal), and holds inside
+  the listener's `init/1`. `Bandit.start_link/1` therefore never returns, the address is
+  never read back through `ThousandIsland.listener_info/1`, and `ready` is
+  never printed. The only way out is a halt: the `abort` line or EOF (status
+  5), the watchdog (4) or the `timeout` wrapper. If the start returns at all
+  the child prints `unpublished unexpected` and halts with status 3. The test
+  uses the port and PID only to locate this VM and its socket under `/proc`.
 
   ## The inert primary configuration
 
@@ -127,7 +144,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   """
 
   alias Telelem.Serve.{Diagnostics, HTTP, Ingress, ListenerSpec, LoggerContainment, Primary}
-  alias Telelem.Test.Serve.OneShotSSL
+  alias Telelem.Test.Serve.{HeldListenSSL, OneShotSSL}
   alias Telelem.Test.Serve.OneShotSSL.Permit
 
   @path "/v1/chat/completions"
@@ -135,7 +152,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @lifetime_ms 60_000
   @stop_wait_ms 2_000
   @handshake_ms 1_000
-  @modes [:run, :held, :permit, :revoked, :busy]
+  @modes [:run, :held, :permit, :revoked, :busy, :unpublished]
   @observed [
     {OneShotSSL, :listen, 2},
     {ThousandIsland.Transports.SSL, :listen, 2},
@@ -157,7 +174,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @doc "The `handshake_timeout` (ms) the permit modes configure."
   def handshake_ms, do: @handshake_ms
 
-  @doc "Child VM entry; `:held` adds the boot barrier; see the moduledoc for the permit modes. Never returns."
+  @doc "Child VM entry; `:held` adds the boot barrier; see the moduledoc for the permit and unpublished modes. Never returns."
   def main(mode) when mode in @modes do
     watchdog()
     control(self())
@@ -226,6 +243,20 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
          :ok <- step(port_free(port), "port free") do
       listen_calls()
       stop_holder(holder)
+    end
+  end
+
+  # The permit prelude (one `arm/0`) and Diagnostics, then a start through
+  # `HeldListenSSL`, which does not return after a successful
+  # `OneShotSSL.listen/2` (see the moduledoc). A start that returns at all is
+  # refused.
+  defp run(:unpublished) do
+    with {:ok, _holder, _ca} <- permit_prelude(),
+         options = unpublished_options(),
+         :ok <- step(Diagnostics.check(), "diagnostics") do
+      _ = Bandit.start_link(options)
+      line("unpublished unexpected")
+      @refused
     end
   end
 
@@ -452,6 +483,39 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       [transport_module: OneShotSSL, handshake_timeout: @handshake_ms],
       port
     )
+  end
+
+  @doc false
+  # The `:unpublished` mode's Bandit options: `permit_options(0)` with only
+  # the transport module replaced by `HeldListenSSL`; see the moduledoc.
+  def unpublished_options do
+    bandit_options(
+      [primary: inert_config(), path: @path],
+      tls_options(),
+      [transport_module: HeldListenSSL, handshake_timeout: @handshake_ms],
+      0
+    )
+  end
+
+  @doc false
+  # Called by `HeldListenSSL.listen/2` in the listener process right after a
+  # successful `OneShotSSL.listen/2`, before it holds: the fixed `listen
+  # calls` counter line, then one line with the bound loopback port and this
+  # VM's OS PID (`:os.getpid/0`). Halts with status 3 if the socket is not
+  # bound on 127.0.0.1 with a nonzero port.
+  def unpublished_bound(socket) do
+    listen_calls()
+
+    with {:ok, {{127, 0, 0, 1}, port}} when is_integer(port) and port > 0 <-
+           :ssl.sockname(socket),
+         os_pid = List.to_string(:os.getpid()),
+         {pid, ""} when pid > 0 <- Integer.parse(os_pid) do
+      line("listen held #{port} #{pid}")
+    else
+      _ ->
+        line("listen held refused")
+        :erlang.halt(@refused)
+    end
   end
 
   @doc """
