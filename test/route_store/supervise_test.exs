@@ -66,7 +66,7 @@ defmodule RouteStore.SuperviseTest do
       store_start: fn -> {:ok, self()} end,
       monitor: fn pid -> Process.monitor(pid) end,
       store_fetch: fn -> {:ok, %{revision: rev, last_plan_digest: r["last_plan_digest"]}} end,
-      store_stop: fn -> :ok end,
+      store_stop: fn _pid -> :ok end,
       os_pid: fn -> "1" end
     }
 
