@@ -56,7 +56,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   the port number and the public root DER on the `ready` line, the port
   and OS PID on the `:unpublished` mode's `listen held` line, and the port,
   OS PID and descriptor number on the `:owner_exit` mode's `owner held`
-  line. A refusal or
+  line, and the OS PID on the `:accepted` mode's `accepted pid` line. A
+  refusal or
   failure prints one fixed line and halts with a fixed nonzero status.
 
   ## Stdin control and bounds
@@ -64,7 +65,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   Before step 1, `main/1` starts a watchdog and one stdin reader. The reader
   forwards exactly the lines `release`, `reinit` (acted on only by
   `:permit`, see below), `cancel` (forwarded only in `:owner_exit`; in every
-  other mode it is an other line) and `stop` to `main/1` and keeps reading;
+  other mode it is an other line), `unbind` (likewise, only in `:accepted`)
+  and `stop` to `main/1` and keeps reading;
   any other
   line (the test sends `abort`), EOF or a read error
   halts the VM at once with status 5 and `flush: false`, whatever step is
@@ -189,6 +191,31 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   Not done here: no ownership transfer, no close call on the socket, no
   peer connection, no retry or second start.
 
+  ## Accepted keep-alive teardown mode (accepted test only)
+
+  `main(:accepted)` runs the permit modes' prelude (the observer and one
+  `OneShotSSL.Permit.arm/0`), then Diagnostics and, with nothing in between
+  but `diagnostics ok`, the bind with `accepted_options/0`: `permit_options(0)`
+  with only the plug replaced by the fixture-only `__MODULE__.Fixed` (one
+  fixed length-delimited `GET` response, `Telelem.Serve.HTTP` is not used)
+  and only `http_1_options` `max_requests` raised from the policy's `1` to
+  `2`, so a completed response does not end the connection. Bandit's
+  `handshake_timeout`, `read_timeout`, `shutdown_timeout` and every other
+  option keep their values. It prints `ready` like `:permit`, then `accepted
+  pid <os pid>` (decimal; the test uses it only to read `/proc`). The child
+  does not observe the connection itself: no tracing, and no inspection of
+  the handler, its socket or OTP `ssl` processes.
+
+  The next control line must be `unbind` (forwarded only in this mode; in
+  every other mode it is any other line and halts with status 5); any other
+  message first is `accepted unexpected`. On `unbind`: the ordinary
+  `ThousandIsland.stop/2` of that listener with the same bounded wait as
+  `:permit`'s `reinit` (no handler is killed, no reason forced, no socket
+  is closed by this process), then the `EXIT` of the listener's link with
+  reason `:normal` within that wait (`unbind ok`), then the counters (a
+  retry or restart would show; none is attempted). The VM stays up; the next
+  control line must be `stop`, which stops the holder (`stopped`, status 0).
+
   ## The inert primary configuration
 
   `HTTP.init/1` requires a `Primary.Config` with an ingress `max_body_bytes`.
@@ -211,7 +238,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @handshake_ms 1_000
   @cancel_ms 2_000
   @coordinator {__MODULE__, :owner_exit_coordinator}
-  @modes [:run, :held, :permit, :revoked, :busy, :unpublished, :owner_exit]
+  @modes [:run, :held, :permit, :revoked, :busy, :unpublished, :owner_exit, :accepted]
   @observed [
     {OneShotSSL, :listen, 2},
     {ThousandIsland.Transports.SSL, :listen, 2},
@@ -338,7 +365,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
            :ok <- await_cancel(),
            :ok <- cancel(held, starter, sref) do
         listen_calls()
-        await_stop(holder)
+        await_stop(holder, :owner_exit)
       else
         :incomplete ->
           line("cancel incomplete")
@@ -348,7 +375,29 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
           status
 
         _ ->
-          owner_exit_unexpected()
+          unexpected(:owner_exit)
+      end
+    end
+  end
+
+  # A keep-alive listener the test connects to, then, on `unbind`, its
+  # ordinary stop; see the moduledoc.
+  defp run(:accepted) do
+    with {:ok, holder, ca} <- permit_prelude(),
+         options = accepted_options(),
+         :ok <- step(Diagnostics.check(), "diagnostics"),
+         {:ok, pid, port} <- bind(options) do
+      line("ready #{port} #{Base.encode64(ca)}")
+      line("accepted pid #{List.to_string(:os.getpid())}")
+
+      with :ok <- await_unbind(),
+           :ok <- ThousandIsland.stop(pid, @stop_wait_ms),
+           :ok <- stopped_link(pid) do
+        line("unbind ok")
+        listen_calls()
+        await_stop(holder, :accepted)
+      else
+        _ -> unexpected(:accepted)
       end
     end
   end
@@ -469,16 +518,34 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     end
   end
 
-  defp await_stop(holder) do
+  defp await_stop(holder, mode) do
     receive do
       :stop -> stop_holder(holder)
-      _ -> owner_exit_unexpected()
+      _ -> unexpected(mode)
     end
   end
 
-  defp owner_exit_unexpected do
-    line("owner_exit unexpected")
+  defp unexpected(mode) do
+    line("#{mode} unexpected")
     @refused
+  end
+
+  # Any message before `unbind` (another control line or a holder exit) is
+  # unexpected. Bounded by the watchdog.
+  defp await_unbind do
+    receive do
+      :unbind -> :ok
+      _ -> :error
+    end
+  end
+
+  # The listener's link `EXIT` after `ThousandIsland.stop/2` returned.
+  defp stopped_link(pid) do
+    receive do
+      {:EXIT, ^pid, :normal} -> :ok
+    after
+      @stop_wait_ms -> :error
+    end
   end
 
   # Steps 1-5 of `run/0` up to the inert check, plus the observer and the
@@ -719,6 +786,15 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   end
 
   @doc false
+  # The `:accepted` mode's Bandit options: `permit_options(0)` with only the
+  # plug and `http_1_options` `max_requests` replaced; see the moduledoc.
+  def accepted_options do
+    permit_options(0)
+    |> Keyword.replace!(:plug, {__MODULE__.Fixed, @path})
+    |> Keyword.update!(:http_1_options, &Keyword.replace!(&1, :max_requests, 2))
+  end
+
+  @doc false
   # Called by `HeldListenSSL.listen/2` in the listener process before
   # `OneShotSSL.listen/2`. `:ok` with no output unless this VM runs the
   # `:owner_exit` mode; there, the final unchanged `Diagnostics.check/0`,
@@ -844,8 +920,9 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
   defp control(main, mode), do: spawn(fn -> control_loop(main, mode) end)
 
-  # `cancel` is a control line only in the `:owner_exit` mode; in every other
-  # mode it is any other line and halts, as before that mode existed.
+  # `cancel` is a control line only in the `:owner_exit` mode and `unbind`
+  # only in the `:accepted` mode; in every other mode each is any other line
+  # and halts, as before those modes existed.
   defp control_loop(main, mode) do
     case IO.gets(:stdio, "") do
       "release\n" ->
@@ -858,6 +935,10 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
       "cancel\n" when mode == :owner_exit ->
         send(main, :cancel)
+        control_loop(main, mode)
+
+      "unbind\n" when mode == :accepted ->
+        send(main, :unbind)
         control_loop(main, mode)
 
       "stop\n" ->
@@ -879,6 +960,31 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   end
 
   defp line(text), do: IO.write(:stdio, "telelem-loopback " <> text <> "\n")
+
+  defmodule Fixed do
+    @moduledoc """
+    Fixture-only plug of the `:accepted` mode: `GET` on the child's route path
+    answers `200` with the fixed `body/0` (Bandit sends it with a
+    `content-length`), anything else `404` with an empty body. Not
+    `Telelem.Serve.HTTP` and not production wiring.
+    """
+    @behaviour Plug
+
+    @body "telelem keep-alive fixture\n"
+
+    @doc "The fixed `200` body."
+    def body, do: @body
+
+    @impl true
+    def init(opts), do: opts
+
+    @impl true
+    # `path` is the init option: the child's route path.
+    def call(%Plug.Conn{method: "GET", request_path: path} = conn, path),
+      do: Plug.Conn.send_resp(conn, 200, @body)
+
+    def call(conn, _path), do: Plug.Conn.send_resp(conn, 404, "")
+  end
 
   defmodule SNI do
     @moduledoc """
