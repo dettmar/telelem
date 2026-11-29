@@ -462,13 +462,30 @@ defmodule Telelem.Serve.PrimaryTest do
 
   # ── failures after the coordinator exists ───────────────────────────────
 
-  test "suspended guards branch: confirmed activation, launch expires at A, GO not sent, one async cancel ends the request",
+  test "suspended guards branch: confirmed activation, launch ends at A (:expired, or :witness_down after the witness's own close at A), GO not sent, one async cancel ends the request",
        ctx do
     act = 50
     {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :activation_ms, act))
     :ok = :sys.suspend(ctx.pins.guards)
 
-    assert {:error, {:launch, :expired, failure}} = res = Primary.start(cfg, @auth, reader(@body))
+    before = now()
+    assert {:error, {:launch, why, failure}} = res = Primary.start(cfg, @auth, reader(@body))
+    # The launcher (this process) and the runnable witness both act at A; it
+    # returns no earlier (A = min(t + act, D), t >= before, D is far off).
+    assert why in [:expired, :witness_down]
+    assert now() >= before + act
+
+    # OwnerGuard's own report, under a ref this API never returned. The
+    # witness sends it as its last act before returning normally, to this
+    # process, which is also the launcher. On :witness_down the launcher took
+    # that witness's :DOWN, so the report (same sender and receiver, sent
+    # first) is already here: an abnormal witness exit sends no report and
+    # cannot pass as this label.
+    {:telelem_owner_witness, wref, :activation_never_released} =
+      case why do
+        :witness_down -> assert_received {:telelem_owner_witness, _, :activation_never_released}
+        :expired -> assert_receive {:telelem_owner_witness, _, :activation_never_released}, @t
+      end
 
     assert %{activation: :confirmed, go: :not_sent, cancel: :submitted, handoff: h} = failure
     assert map_size(failure) == 5
@@ -476,9 +493,10 @@ defmodule Telelem.Serve.PrimaryTest do
     launch_failed!(ctx, res, h, failure.request_id)
     assert_receive {:DOWN, ^hm, :process, ^h, _}, @t
 
-    # OwnerGuard's own report, under a ref this API never returned.
-    assert_receive {:telelem_owner_witness, wref, :activation_never_released}, @t
     refute contains?(res, wref)
+    # Exactly one witness report, never one of an owner.
+    refute_received {:telelem_owner_witness, _, _}
+    refute_received {:telelem_owner_witness, _, _, _}
 
     # The child queued at the suspended branch starts late and does no work.
     :ok = :sys.resume(ctx.pins.guards)
