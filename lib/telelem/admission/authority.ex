@@ -52,6 +52,19 @@ defmodule Telelem.Admission.Authority do
   `prior_exposure` is never `:none`. A spool with no earlier instance only
   shows that this spool directory saw none.
 
+  With `Telelem.Instance`'s `authority_spool: :none_sandbox_rehearsal`
+  (meta `:authority_spool`; absent means the M1 spool above) the authority
+  creates, opens and writes no file: no `authority.log`, no `receipts.log`,
+  no directory. Ledger transitions, fencing, monitors and timers are the
+  same. `coverage` then says what is missing instead of guessing:
+
+      %{instance_id: hex, ledger: :volatile, covers: :this_instance_life,
+        spool: :none_sandbox_rehearsal, settlement_log: :not_recorded,
+        prior_instances: :unknown, prior_exposure: :unknown}
+
+  Settled usage stays visible only in the in-memory ledger (`snapshot/1`)
+  for this instance life.
+
   ## Observations
 
   ## Terminal grants (M2a)
@@ -212,6 +225,7 @@ defmodule Telelem.Admission.Authority do
       clock: meta.clock,
       ttl: meta.reserve_ttl,
       spool_dir: meta.spool_dir,
+      spool: Map.get(meta, :authority_spool, :m1),
       ledger: ledger,
       monitors: %{},
       stale_rejections: 0,
@@ -225,9 +239,9 @@ defmodule Telelem.Admission.Authority do
         track(s, owner, gid)
       end)
 
-    File.mkdir_p!(state.spool_dir)
     iid = Base.encode16(ledger.instance_id, case: :lower)
-    state = %{state | coverage: coverage(state.spool_dir, iid)}
+    if state.spool == :m1, do: File.mkdir_p!(state.spool_dir)
+    state = %{state | coverage: coverage(state, iid)}
 
     spool(
       state,
@@ -391,7 +405,12 @@ defmodule Telelem.Admission.Authority do
         ttl
       )
 
-  defp receipt(s, g) do
+  # Spool-free: return before the line is built, so no `inspect/1` of the
+  # caller's `op_id` (or any other formatting) runs for a receipt that is
+  # never written.
+  defp receipt(%{spool: :none_sandbox_rehearsal}, _g), do: :ok
+
+  defp receipt(%{spool: :m1} = s, g) do
     spool(
       s,
       "receipts.log",
@@ -400,7 +419,21 @@ defmodule Telelem.Admission.Authority do
   end
 
   # What this ledger can and cannot vouch for (see moduledoc).
-  defp coverage(spool_dir, iid) do
+  # Spool-free sandbox rehearsal: nothing on disk to read, so nothing about an
+  # earlier life is known, and no settlement line exists.
+  defp coverage(%{spool: :none_sandbox_rehearsal}, iid) do
+    %{
+      instance_id: iid,
+      ledger: :volatile,
+      covers: :this_instance_life,
+      spool: :none_sandbox_rehearsal,
+      settlement_log: :not_recorded,
+      prior_instances: :unknown,
+      prior_exposure: :unknown
+    }
+  end
+
+  defp coverage(%{spool: :m1, spool_dir: spool_dir}, iid) do
     prior =
       case File.read(Path.join(spool_dir, "authority.log")) do
         {:ok, log} ->
@@ -422,7 +455,10 @@ defmodule Telelem.Admission.Authority do
     }
   end
 
-  defp spool(s, file, line), do: File.write!(Path.join(s.spool_dir, file), line, [:append])
+  defp spool(%{spool: :none_sandbox_rehearsal}, _file, _line), do: :ok
+
+  defp spool(%{spool: :m1} = s, file, line),
+    do: File.write!(Path.join(s.spool_dir, file), line, [:append])
 
   defp notify(s, event) do
     for pid <- Directory.subscribers(s.table), do: send(pid, {:telelem_admission, s.tag, event})

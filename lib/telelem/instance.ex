@@ -36,6 +36,26 @@ defmodule Telelem.Instance do
   the new life starts empty, and `snapshot/1`'s `coverage` reports the prior
   exposure as `:unknown`, never zero. Limits are local and soft: there is no
   durable billing or global hard limit.
+
+  ## Sandbox rehearsal (no spool)
+
+  By default `:spool_dir` is required and the authority appends to
+  `authority.log` (one line per incarnation) and `receipts.log` (one line per
+  settlement) there without bound. A sandbox rehearsal that must not write
+  under its mounts can instead pass exactly
+
+      authority_spool: :none_sandbox_rehearsal     # and no :spool_dir
+
+  The two options are exclusive; any other `:authority_spool` value raises.
+  The authority then creates, opens and writes no file. Reservation,
+  fencing, owner monitoring, TTLs, terminal grants and ledger accounting are
+  unchanged (the ledger was already in memory). What is lost is recorded in
+  `coverage`: no settlement line is written, and without the incarnation log
+  this life cannot tell whether an earlier one existed, so `prior_instances`
+  and `prior_exposure` are both `:unknown` (see
+  `Telelem.Admission.Authority`). The opt-in is a declaration by the caller
+  that this is a sandbox rehearsal; the instance does not verify a sandbox
+  principal or context.
   """
   use Supervisor
 
@@ -66,19 +86,20 @@ defmodule Telelem.Instance do
   def init(opts) do
     limits = Keyword.fetch!(opts, :limits)
 
-    meta = %{
-      id: Keyword.fetch!(opts, :id),
-      # Boot-unique: a parent restart of this supervisor mints a new one, so
-      # tokens from a previous life are foreign here (see Admission.Ledger).
-      instance_id: Telelem.Admission.Ledger.new_instance_id(),
-      tag: make_ref(),
-      scope: Keyword.get(opts, :scope, %{}),
-      limits: %{slots: Map.fetch!(limits, :slots), units: Map.fetch!(limits, :units)},
-      spool_dir: Keyword.fetch!(opts, :spool_dir),
-      transport: Keyword.fetch!(opts, :transport),
-      clock: Keyword.get(opts, :clock, {Telelem.Instance.SystemClock, nil}),
-      reserve_ttl: Keyword.get(opts, :reserve_ttl)
-    }
+    meta =
+      %{
+        id: Keyword.fetch!(opts, :id),
+        # Boot-unique: a parent restart of this supervisor mints a new one, so
+        # tokens from a previous life are foreign here (see Admission.Ledger).
+        instance_id: Telelem.Admission.Ledger.new_instance_id(),
+        tag: make_ref(),
+        scope: Keyword.get(opts, :scope, %{}),
+        limits: %{slots: Map.fetch!(limits, :slots), units: Map.fetch!(limits, :units)},
+        transport: Keyword.fetch!(opts, :transport),
+        clock: Keyword.get(opts, :clock, {Telelem.Instance.SystemClock, nil}),
+        reserve_ttl: Keyword.get(opts, :reserve_ttl)
+      }
+      |> Map.merge(spool_meta(opts))
 
     table = Directory.new(meta)
 
@@ -96,6 +117,30 @@ defmodule Telelem.Instance do
       max_restarts: Keyword.get(opts, :max_restarts, 3),
       max_seconds: Keyword.get(opts, :max_seconds, 5)
     )
+  end
+
+  # Default (M1): `spool_dir` is required and the meta is exactly as before.
+  # `authority_spool: :none_sandbox_rehearsal` is the only other accepted
+  # form, and it excludes `spool_dir` (see "Sandbox rehearsal (no spool)").
+  defp spool_meta(opts) do
+    case {Keyword.fetch(opts, :spool_dir), Keyword.fetch(opts, :authority_spool)} do
+      {{:ok, dir}, :error} ->
+        %{spool_dir: dir}
+
+      {:error, {:ok, :none_sandbox_rehearsal}} ->
+        %{spool_dir: nil, authority_spool: :none_sandbox_rehearsal}
+
+      {:error, :error} ->
+        %{spool_dir: Keyword.fetch!(opts, :spool_dir)}
+
+      {{:ok, _}, {:ok, _}} ->
+        raise ArgumentError, "Telelem.Instance: :spool_dir and :authority_spool are exclusive"
+
+      {:error, {:ok, other}} ->
+        raise ArgumentError,
+              "Telelem.Instance: :authority_spool must be :none_sandbox_rehearsal, got: " <>
+                inspect(other)
+    end
   end
 
   @doc "Handle for a started instance supervisor."
