@@ -127,7 +127,8 @@ defmodule RouteStore.BootCheckTest do
 
   ## boot inputs
 
-  test "positive: staged inputs verify; summary carries digests only", %{tmp_dir: d} do
+  test "positive: staged inputs verify; summary carries IDs and digests, no key material",
+       %{tmp_dir: d} do
     r = roots(d)
     c = chain()
     {sha, man} = stage(r, chain: c)
@@ -149,6 +150,96 @@ defmodule RouteStore.BootCheckTest do
                :manifest_sha256,
                :tenant_id
              ]
+  end
+
+  defp check_material(r, sha) do
+    BootCheck.inputs_with_material(
+      sandbox_root: r.sb,
+      boot_dir: r.boot,
+      store_dir: r.store,
+      tenant: "local",
+      manifest_sha256: sha
+    )
+  end
+
+  # The staged key file's single PEM entry, decoded here independently of BootCheck.
+  defp staged_key_entry(r) do
+    [{tag, der, :not_encrypted}] =
+      :public_key.pem_decode(File.read!(Path.join(r.boot, "downstream-key.pem")))
+
+    {tag, der}
+  end
+
+  # A PKCS#8 (PrivateKeyInfo) PEM of the chain's key, and its PKCS#8 DER.
+  defp pkcs8({kt, kd}) do
+    {:PrivateKeyInfo, der, :not_encrypted} =
+      e = :public_key.pem_entry_encode(:PrivateKeyInfo, :public_key.der_decode(kt, kd))
+
+    {:public_key.pem_encode([e]), der}
+  end
+
+  test "material: inputs/1 stays summary-only; the opt-in adds the exact cert DER and key entry",
+       %{tmp_dir: d} do
+    r = roots(d)
+    c = chain()
+    {sha, _} = stage(r, chain: c)
+
+    assert {:ok, s} = check(r, sha)
+    assert {:ok, ^s, m} = check_material(r, sha)
+    assert m |> Map.keys() |> Enum.sort() == [:cert, :key]
+    assert m.cert == c.leaf
+    assert m.key == c.key
+    assert m.key == staged_key_entry(r)
+    assert {:ECPrivateKey, _} = m.key
+  end
+
+  test "material: a PKCS#8 key keeps tag PrivateKeyInfo and its exact DER, without later reads",
+       %{tmp_dir: d} do
+    for {key, i} <- Enum.with_index([{:namedCurve, :secp256r1}, {:rsa, 2048, 65537}]) do
+      r = roots(Path.join(d, "p#{i}"))
+      c = chain(key)
+      {pem8, der8} = pkcs8(c.key)
+      {_kt, kd} = c.key
+      # Distinct encodings: a re-encoded inner key would not equal der8.
+      assert der8 != kd
+      {sha, _} = stage(r, chain: c, files: %{"downstream_key" => pem8})
+      assert staged_key_entry(r) == {:PrivateKeyInfo, der8}
+
+      assert {:ok, s, m} = check_material(r, sha)
+      assert {:ok, ^s} = check(r, sha)
+
+      # After validation the boot files are replaced by another valid set and then
+      # removed; the returned material is the bytes that were validated.
+      stage(r, chain: chain(key))
+      File.rm_rf!(r.boot)
+
+      assert m == %{cert: c.leaf, key: {:PrivateKeyInfo, der8}}
+      assert s.downstream_cert_sha256 == hex(c.leaf)
+    end
+  end
+
+  test "material: refusals are the same fixed codes from both entry points", %{tmp_dir: d} do
+    c1 = chain()
+    c2 = chain()
+
+    cases = [
+      {[files: %{"downstream_key" => pem([c2.key])}], :downstream_key_mismatch},
+      {[files: %{"downstream_cert" => pem([{:Certificate, c1.ca}])}], :downstream_cert_is_ca},
+      {[files: %{"downstream_key" => pem([c1.key]) <> "junk"}], :downstream_key_invalid}
+    ]
+
+    for {{opts, code}, i} <- Enum.with_index(cases) do
+      r = roots(Path.join(d, "r#{i}"))
+      {sha, _} = stage(r, [chain: c1] ++ opts)
+      assert check(r, sha) == {:error, code}, "case #{i}"
+      assert check_material(r, sha) == {:error, code}, "case #{i}"
+    end
+
+    r = roots(Path.join(d, "digest"))
+    stage(r, chain: c1)
+    bad = String.duplicate("0", 64)
+    assert check_material(r, bad) == {:error, :manifest_digest_mismatch}
+    assert check(r, bad) == {:error, :manifest_digest_mismatch}
   end
 
   test "positive: an RSA-2048 downstream key also matches in memory", %{tmp_dir: d} do

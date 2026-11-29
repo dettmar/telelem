@@ -17,6 +17,10 @@ defmodule RouteStore.ForegroundTest do
   @opts %{tenant: "local", route: "chat", boot_sha256: @b, artifact_sha256: @a, commit: @c}
   @lock %{fd: 9, dev: 2049, ino: 42}
   @summary %{manifest_sha256: @b, tenant_id: "local"}
+  # Synthetic stand-in for BootCheck.inputs_with_material/1's material: not a key, only
+  # a marker that must reach the bind step and nothing else.
+  @marker "SYNTHETIC-KEY-MARKER-7f3a"
+  @material %{cert: "synthetic-cert-der", key: {:PrivateKeyInfo, "pkcs8:" <> @marker}}
 
   defp revision do
     Revision.new!(%{
@@ -32,7 +36,7 @@ defmodule RouteStore.ForegroundTest do
 
   # Each callback records its name, then returns the fixed or next scripted value, or
   # calls a function given as the value (for example the real mailbox helpers).
-  @arity %{pending_down: 2, alive: 1}
+  @arity %{pending_down: 2, alive: 1, bind: 1}
 
   defp io(over \\ %{}) do
     me = self()
@@ -45,7 +49,7 @@ defmodule RouteStore.ForegroundTest do
       artifact_ok: :ok,
       trusted_dir: :ok,
       lock: {:ok, @lock},
-      boot: {:ok, @summary},
+      boot: {:ok, @summary, @material},
       pending_stop: nil,
       store_start: {:ok, me},
       store_fetch: {:ok, %{revision: revision(), last_plan_digest: nil}},
@@ -516,14 +520,14 @@ defmodule RouteStore.ForegroundTest do
     for {over, want} <- [
           {%{gate: gate_at(3, stop)}, :stopped},
           {%{
-             bind: fn ->
+             bind: fn _material ->
                stop.()
                :ok
              end
            }, :stopped},
           {%{gate: gate_at(3, &exact_down/0)}, :down},
           {%{
-             bind: fn ->
+             bind: fn _material ->
                exact_down()
                :ok
              end
@@ -553,6 +557,100 @@ defmodule RouteStore.ForegroundTest do
 
       refute_received {:stop, _}
       refute_received {:DOWN, _, _, _, _}
+    end
+  end
+
+  ## material handoff (step 7 -> bind step 13c only) ------------------------------------
+
+  # A bind step that reports the term it was given, then returns result.
+  defp bind_reporting(result) do
+    me = self()
+
+    fn m ->
+      send(me, {:bind_material, m})
+      result
+    end
+  end
+
+  defp leaks?(term), do: inspect(term, limit: :infinity, printable_limit: :infinity) =~ @marker
+
+  @internal [
+    {:stdout, %{event: "error", op: "foreground", reason: "internal"}},
+    {:stderr, "internal error"}
+  ]
+
+  test "material: given once to the bind step after G3 :ok; not in ctx, ready or output" do
+    io = io(%{bind: bind_reporting(:ok)})
+    assert {:opened, ctx} = F.sequence(io)
+    assert calls() == @full
+    assert_received {:bind_material, m}
+    assert m === @material
+    refute_received {:bind_material, _}
+
+    assert ctx |> Map.keys() |> Enum.sort() == [:pid, :ready, :ref]
+    refute leaks?(ctx)
+    assert {:publish, ready} = F.ready_decision(ctx, io)
+    refute leaks?(ready)
+    refute JSON.encode!(ready) =~ @marker
+    # The ready shape is unchanged: the same keys, boot is the summary.
+    assert ready.boot == @summary
+
+    assert ready |> Map.keys() |> Enum.sort() ==
+             ~w(artifact_sha256 boot commit event listener mode os_pid record runtime serving tenant_id)a
+  end
+
+  test "material: a summary-only or malformed boot result is internal, before the store" do
+    for boot <- [{:ok, @summary}, {:ok, @material}, {:ok, @summary, @material, :x}] do
+      {got, seen} = refused(%{boot: boot, bind: bind_reporting(:ok)})
+      assert got == {:exit, 1, @internal}, inspect(boot)
+      assert seen == upto(7)
+      refute_received {:bind_material, _}
+    end
+  end
+
+  test "material: never passed on a refusal or skip before the bind step" do
+    cases = [
+      %{boot: {:error, :downstream_key_mismatch}},
+      %{pending_stop: {:seq, [:sigterm]}},
+      %{lock: {:seq, [{:ok, @lock}, :error]}},
+      %{gate: {:seq, [:ok, {:refuse, [:diagnostics_refused]}]}},
+      %{pending_stop: {:seq, [nil, :sigterm]}},
+      %{store_start: {:error, :not_provisioned}},
+      %{store_fetch: :not_found},
+      %{pending_down: {:seq, [true]}},
+      %{alive: {:seq, [false]}},
+      %{pending_stop: {:seq, [nil, nil, :sigterm]}},
+      %{gate: {:seq, [:ok, :ok, {:refuse, [:diagnostics_refused]}]}},
+      %{gate: {:seq, [:ok, :ok, {:refuse, []}]}},
+      %{gate: {:seq, [:ok, :ok, {:ok, :x}]}}
+    ]
+
+    for over <- cases, close <- [:ok, :error] do
+      {got, seen} = refused(Map.merge(over, %{bind: bind_reporting(:ok), store_stop: close}))
+      assert {:exit, _, out} = got, inspect(over)
+      refute :bind in seen, inspect(over)
+      refute_received {:bind_material, _}
+      refute leaks?(out), inspect(over)
+    end
+  end
+
+  test "material: a secret-bearing bind result closes, then fixed internal output only" do
+    results = [
+      @material,
+      {:error, @material},
+      {:ok, @material},
+      {:error, {:tls_alert, elem(@material.key, 1)}},
+      [@material.key],
+      elem(@material.key, 1)
+    ]
+
+    for r <- results, close <- [:ok, :error] do
+      {got, seen} = refused(%{bind: bind_reporting(r), store_stop: close})
+      assert got == {:exit, 1, @internal}
+      assert seen == @fetched ++ @publish ++ [:gate, :bind, :store_stop]
+      assert_received {:bind_material, m}
+      assert m === @material
+      refute leaks?(got)
     end
   end
 
