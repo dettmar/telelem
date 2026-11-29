@@ -10,10 +10,12 @@
 # init calls main/1 after the boot script; main/1 spawns the runner and returns, so init
 # can finish booting. The runner waits (bounded) for init's {started, started}, swaps
 # OTP's SIGTERM handler, and then runs sequence/1 (below) on the real VM. It opens no
-# listener and dials nothing; it changes no Logger, telemetry or application state.
+# listener and dials nothing; it changes no Logger, telemetry or application state. It
+# starts one listener-disabled serving composition (step 13.0) and owns its pids.
 #
-# Order (sequence/1). No FileStore call and no route-record access before step 11; the
-# lock wrapper has already opened the store directory itself, before the VM:
+# Order (sequence/1). No FileStore call and no route-record access before step 11, and
+# no composition before the fetch (step 12) succeeded; the lock wrapper has already
+# opened the store directory itself, before the VM:
 #   1. closed args (tenant, route, boot-manifest digest, artifact digest, commit)  -> 2
 #   2. exact beam.smp argv (/proc/self/cmdline) and PID 1                          -> 6
 #   3. G1: Telelem.Serve.RuntimeGate against the artifact's .rel                   -> 6
@@ -24,7 +26,8 @@
 #   5. trusted store directory                                                     -> 2
 #   6. L1: this OS process holds the store lock (RouteStore.StoreLock)             -> 4
 #   7. env, resolver, mounts (BootCheck profile :artifact), boot inputs
-#      (BootCheck.inputs_with_material/1: summary and material, below)             -> 5
+#      (BootCheck.inputs_with_material/1: summary, material and the validated
+#      Sandbox Bindings, below)                                                    -> 5
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -32,34 +35,50 @@
 #  12. monitor the returned pid; FileStore.fetch/3; on failure the opened store is
 #      closed (below)                                                              -> 3
 #  13. pre-bind, only after a successful fetch:
-#        a. the store's lifecycle (the same check as 14 a-c): a pending DOWN of the
-#           exact monitor or a dead pid -> "store_down", exit 1, no close; a stop
-#           pending -> "stopped"/"closed" only after the close returned :ok (else
-#           exit 1). Either skips b and c;
+#        0. the listener-disabled composition, once (io.compose, production
+#           RouteStore.Foreground.Composition.start/1, above): the exact store pid,
+#           tenant, route and the step-7 Bindings (retained, not re-read) -> a
+#           spool-free Instance with its exact authority pin, a bounded receipts
+#           store, a Serve.Tree, the Ops.Context over that exact store, the Primary
+#           config and inert deny-all HTTP plug options. No socket, listener, dial or
+#           request. A composition that does not start has stopped what it started
+#           itself; then the store close and internal (exit 1), never "ready";
+#        a. the lifecycle (the same check as 14 a-d): a pending DOWN of the store's
+#           exact monitor or a dead store pid -> the composition stop, then
+#           "store_down", exit 1, no store close; a lost component -> the teardown,
+#           then internal (exit 1); a stop pending -> "stopped"/"closed" only after
+#           the teardown returned :ok (else exit 1). Each skips b and c;
 #        b. G3: a fresh RuntimeGate pass (its last read is a fresh Diagnostics.check/0);
 #        c. on exactly :ok, at once (no I/O, mailbox read or log in between), the bind
 #           step io.bind.(material): in production a constant that ignores the
 #           material, returns :ok and binds nothing. It must return exactly :ok.
 #      A G3 refusal with known codes (a proper, non-empty list) is the runtime refusal
 #      (exit 6); any other G3 result, or a bind result other than :ok, is internal
-#      (exit 1). Each is reported only after the close returned :ok, else
+#      (exit 1). Each is reported only after the teardown returned :ok, else
 #      internal (exit 1), never "ready". Step 14 runs only when G3 and the bind step
 #      both returned exactly :ok.
 #  14. the final readiness decision (ready_decision/2), made immediately before the
 #      "ready" write with nothing in between, keyed to the exact monitored store
-#      (monitor ref and pid):
-#        a. a pending DOWN of that monitor -> "store_down", exit 1, no "ready";
-#        b. that pid not alive (its DOWN not delivered yet) -> the same;
-#        c. a stop pending -> no "ready"; the close, and only if it returned :ok
+#      (monitor ref and pid) and the composition's exact monitors:
+#        a. a pending DOWN of the store's monitor -> the composition stop, then
+#           "store_down", exit 1, no "ready";
+#        b. the store pid not alive (its DOWN not delivered yet) -> the same;
+#        c. a component lost (a pending DOWN of one of its exact monitors, consumed,
+#           or a pinned pid not alive) -> the teardown, then internal, exit 1;
+#        d. a stop pending -> no "ready"; the teardown, and only if it returned :ok
 #           "stopped" with store "closed", exit 0 (else exit 1, no "stopped");
-#        d. otherwise "ready" is written next.
+#        e. otherwise "ready" is written next.
 #      Other messages, including DOWNs of other monitors, are left in the mailbox and
-#      do not affect the decision. A stop or store exit that arrives during a G3 and
-#      bind step that both returned :ok is caught here.
-#  15. "ready": the store is open under the lock, listener "none", serving
-#      "not_authorized". Then the foreground loop: a stop -> the close ->
-#      "stopped"/"closed" -> exit 0 (exit 1 without "stopped" if the close fails); that
-#      store's own DOWN -> "store_down" -> exit 1.
+#      do not affect the decision. A stop, store exit or component exit that arrives
+#      during a G3 and bind step that both returned :ok is caught here.
+#  15. "ready": the store is open under the lock and composed, listener "none",
+#      serving "not_authorized" (the event is unchanged by the composition). Then the
+#      foreground loop (await/2): a stop -> the teardown -> "stopped"/"closed" -> exit
+#      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
+#      composition stop -> "store_down" -> exit 1; the DOWN of one of the
+#      composition's exact monitors -> the teardown -> internal, exit 1. Nothing is
+#      restarted, re-resolved or reselected on any path: there is one composition
+#      and one store per VM life.
 #
 # Readiness is not atomic. Steps 13a and 14 read the mailbox and the store's liveness
 # at one moment each, and G3 is a snapshot of separate reads; a SIGTERM (whose stop
@@ -67,23 +86,28 @@
 # such a read, before or after "ready" is written. Such a later event is handled by
 # the loop, so "ready" can be followed at once by "stopped" or "store_down". "ready"
 # reports the state at the decision, not a guarantee about any later moment, and
-# nothing here can make it one. G3 and the bind step run while the store is open and
-# the route record has been read; neither touches the store. A G3 pass binds nothing
-# and authorizes nothing.
+# nothing here can make it one. G3 and the bind step run while the store is open,
+# the route record has been read and the composition runs; neither touches the store
+# or the composition. A G3 pass binds nothing and authorizes nothing. The composition
+# is not an authorization either: its HTTP options are held by no listener, and its
+# only authentication callback refuses every credential.
 #
 # Material. Step 7 also returns the validated downstream cert DER and key PEM entry
 # {tag, der} (BootCheck.inputs_with_material/1; never re-read by path). The runner
 # keeps it as a separate argument from step 7 to the bind step 13c and passes it only
-# there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the ready
-# event, the foreground loop, any output or the store; a refusal or skip before 13c
-# never passes it on, and a bind result other than :ok is discarded for the fixed
-# internal output. This is scoping only: the bytes stay in this VM's memory until
-# garbage collected; nothing here zeroizes them or defeats VM introspection.
+# there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the
+# composition, the ready event, the foreground loop, any output or the store; a
+# refusal or skip before 13c never passes it on, and a bind result other than :ok is
+# discarded for the fixed internal output. This is scoping only: the bytes stay in
+# this VM's memory until garbage collected; nothing here zeroizes them or defeats VM
+# introspection. The step-7 Sandbox Bindings (deployment targets with the pinned
+# fixture CA certificates; no key material) are a separate value that goes only to
+# the composition (13.0), which keeps it in its Ingress config.
 #
 # Close and deadline. Every decided exit after step 11 except store_down closes the
 # store first (a raise in the runner is internal, exit 1, without a close; the VM
-# halts). Every such close (steps 12, 13a, 13 after G3 or the bind step, 14c and the
-# loop) is the same call, store_stop/1: FileStore.stop/2 on exactly the pid
+# halts). Every such close (steps 12, 13.0, 13a, 13 after G3 or the bind step, 14c-d
+# and the loop) ends with the same call, store_stop/1: FileStore.stop/2 on exactly the pid
 # FileStore.start/1 returned (the one step 12 monitors, not the registered name),
 # with the fixed timeout @store_stop_timeout_ms (5000 ms). A close that returned :ok
 # within it keeps the decision it closes for. A timeout, or any other result (a dead
@@ -93,7 +117,17 @@
 # stop request may still be queued in the store when the VM halts, and the timeout
 # proves neither that the store's file I/O is quiescent nor that anything was rolled
 # back (this entry requests no compare-and-write, but a timeout cannot show what the
-# store was doing). Nothing in this VM bounds G3 or the bind step. Under
+# store was doing).
+#
+# Once the composition started (13.0), every such close is the teardown instead: the
+# composition's own bounded stop (io.comp_stop, Composition.stop/1: the tree root, the
+# receipts store, then the instance, at most 1000 ms each) and then store_stop/1,
+# each called exactly once whatever the other returned. The decision survives only if
+# both returned :ok; otherwise the fixed internal output, exit 1. On store_down the
+# composition is stopped the same way (its result does not change store_down) and the
+# store is not closed. At most 3 x 1000 + 5000 ms, within supervise's 10 s stop grace.
+#
+# Nothing in this VM bounds the composition's starts, G3 or the bind step. Under
 # scripts/route-store/supervise (--startup-deadline-ms) the startup deadline covers
 # them and any close before "ready": if it passes before "ready" or a terminal event,
 # the supervisor's cleanup SIGKILLs the client and, only with a complete container ID
@@ -137,13 +171,314 @@ defmodule RouteStore.Foreground.Signals do
   def handle_info(_msg, runner), do: {:ok, runner}
 end
 
+defmodule RouteStore.Foreground.Composition do
+  @moduledoc false
+  # Listener-disabled serving composition, owned by the foreground runner (step 13,
+  # RouteStore.Foreground header). Nothing here opens a socket, starts a listener, dials,
+  # runs a request or touches a file; nothing is registered by name.
+  #
+  # start/1 (in the runner, after the locked FileStore fetch, before the fresh G3), in
+  # this order; the first failure stops what was started (stop order, below) and returns
+  # :error:
+  #   0. the spec: the exact FileStore pid, the tenant and route, and the Sandbox
+  #      Bindings that BootCheck already validated (retained, never re-read: only the
+  #      pure Bindings.check/1 runs on them), with bindings.tenant_id == tenant;
+  #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
+  #      spool_dir, max_restarts: 0, no worker is ever started);
+  #   2. the exact authority pin: one which_children snapshot of that instance (5000
+  #      ms), its :authority child;
+  #   3. a bounded Telelem.Receipts.Store (mode :sandbox, the contract defaults);
+  #   4. a Telelem.Serve.Tree root;
+  #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
+  #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings and the
+  #      deny-all authentication deny_all/1; Primary.config/1 over the exact authority,
+  #      receipts store and tree root (it resolves the tree pins once and the canonical
+  #      producer); the result must name exactly those pids;
+  #   6. Telelem.Serve.HTTP.init/1 over that config: plug options that no listener
+  #      holds and no request is run through (every request it could see would get
+  #      :unauthenticated before any route read).
+  #
+  # PID ownership: each component is started linked with trap_exit set only for the
+  # duration of start/1, then unlinked at once and monitored; any EXIT message of a
+  # started pid is flushed and the earlier trap_exit flag restored before start/1
+  # returns. The runner therefore keeps no link to any component, and a component exit
+  # reaches it only as the DOWN of an exact monitor: of the instance, the pinned
+  # authority, the receipts store, the tree root or either pinned branch. Nothing is
+  # ever restarted, re-resolved or reselected here: the instance allows zero restarts
+  # (an authority or worker-branch exit takes the whole instance down, with no successor
+  # authority), the tree allows zero restarts, the store has no supervisor.
+  #
+  # stop/1: GenServer.stop/3 (:normal) on exactly the tree root, then the receipts
+  # store, then the instance (reverse start order), each bounded by @stop_timeout_ms
+  # (1000 ms; a timeout kills nothing). :ok only if every stop returned :ok and every
+  # pinned pid is dead afterwards; a component that is already dead is not stopped and
+  # makes the result :error. Every monitor is then removed with its DOWN flushed. At most
+  # 3 x 1000 ms, so with the store close (5000 ms) a stop fits the supervisor's 10 s
+  # stop grace.
+  #
+  # lost?/1: consumes a pending DOWN of any exact monitor, else checks liveness; true
+  # if any pinned pid is gone. Never waits.
+  #
+  # Not bounded here: the component starts themselves (local, in-memory inits) and
+  # Primary.config/1's own bounded calls (5 s each); under supervise the startup
+  # deadline covers them.
+
+  alias Telelem.Instance
+  alias Telelem.Ops.{Context, FileStore}
+  alias Telelem.Receipts.Store
+  alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bindings
+  alias Telelem.Serve.{HTTP, Ingress, Primary, Tree}
+  alias Telelem.Serve.Tree.Pins
+  alias Telelem.Wire.Limits
+
+  # No Inspect override: the only non-pid field, http, is a Telelem.Serve.HTTP.Opts,
+  # whose own Inspect shows only the path. It holds no TLS material.
+  @enforce_keys [:instance, :authority, :receipts, :tree, :http, :monitors]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          instance: pid(),
+          authority: pid(),
+          receipts: pid(),
+          tree: Pins.t(),
+          http: HTTP.Opts.t(),
+          monitors: %{reference() => pid()}
+        }
+
+  @path "/v1/chat/completions"
+  @stop_timeout_ms 1_000
+  @call_timeout_ms 5_000
+  @units 1
+
+  @doc false
+  def stop_timeout_ms, do: @stop_timeout_ms
+
+  @doc false
+  # The one authentication callback: every credential is refused, unread.
+  def deny_all(_auth_input), do: :denied
+
+  @doc false
+  # The production starters (each start_link/1); tests may substitute any of them.
+  def starters do
+    %{
+      instance: &Instance.start_link/1,
+      receipts: &Store.start_link/1,
+      tree: &Tree.start_link/1
+    }
+  end
+
+  defp instance_opts(tenant, route) do
+    [
+      id: :telelem_listener_disabled,
+      scope: %{tenant: tenant, route: route},
+      limits: %{slots: 1, units: @units},
+      authority_spool: :none_sandbox_rehearsal,
+      # No worker is ever started, so this transport is never called.
+      transport: {:telelem_no_transport, nil},
+      reserve_ttl: nil,
+      max_restarts: 0
+    ]
+  end
+
+  @doc false
+  # {:ok, %Composition{}} or :error (after the bounded stop of whatever was started).
+  def start(spec, starters \\ starters())
+
+  def start(%{store: store, tenant: tenant, route: route, bindings: b}, %{} = starters)
+      when is_pid(store) and is_binary(tenant) and is_binary(route) do
+    if Bindings.check(b) == :ok and b.tenant_id == tenant and Revision.id?(route),
+      do: started(store, tenant, route, b, starters),
+      else: :error
+  end
+
+  def start(_spec, _starters), do: :error
+
+  defp started(store, tenant, route, b, starters) do
+    old = Process.flag(:trap_exit, true)
+    result = steps(store, tenant, route, b, starters, %{pids: [], monitors: %{}})
+    acc = elem(result, tuple_size(result) - 1)
+    flush_exits(acc.pids)
+    Process.flag(:trap_exit, old)
+
+    case result do
+      {:ok, comp, _acc} ->
+        {:ok, comp}
+
+      {:error, acc} ->
+        _ = stop_pids(acc.pids, acc.monitors)
+        :error
+    end
+  end
+
+  # {:ok, comp, acc} or {:error, acc}. Every step is contained, so acc always holds every
+  # pid started so far (most recent first: the stop order) and every monitor.
+  defp steps(store, tenant, route, b, starters, acc) do
+    with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
+         {:ok, auth, acc} <- authority(inst, acc),
+         {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox], acc),
+         {:ok, root, acc} <- launch(starters.tree, [], acc) do
+      configured(store, route, b, {inst, auth, rcpt, root}, acc)
+    end
+  end
+
+  defp configured(store, route, b, {inst, auth, rcpt, root}, acc) do
+    with {:ok, cfg} <- primary(store, route, b, auth, rcpt, root),
+         {:ok, http} <- http(cfg) do
+      acc = acc |> watch(cfg.tree.coordinators) |> watch(cfg.tree.guards)
+
+      {:ok,
+       %__MODULE__{
+         instance: inst,
+         authority: auth,
+         receipts: rcpt,
+         tree: cfg.tree,
+         http: http,
+         monitors: acc.monitors
+       }, acc}
+    else
+      _ -> {:error, acc}
+    end
+  end
+
+  # A local pid is unlinked and monitored at once. Any other result, or a raise, throw or
+  # exit of the starter, is a failure.
+  defp launch(start, opts, acc) do
+    case contained(fn -> start.(opts) end) do
+      {:returned, {:ok, pid}} when is_pid(pid) and node(pid) == node() ->
+        Process.unlink(pid)
+        {:ok, pid, %{watch(acc, pid) | pids: [pid | acc.pids]}}
+
+      _ ->
+        {:error, acc}
+    end
+  end
+
+  # One bounded snapshot of the instance's own children: exactly one :authority worker.
+  defp authority(inst, acc) do
+    case contained(fn -> GenServer.call(inst, :which_children, @call_timeout_ms) end) do
+      {:returned, children} when is_list(children) ->
+        case for({:authority, a, :worker, _} <- children, is_pid(a), do: a) do
+          [a] when a != inst and node(a) == node() -> {:ok, a, watch(acc, a)}
+          _ -> {:error, acc}
+        end
+
+      _ ->
+        {:error, acc}
+    end
+  end
+
+  defp primary(store, route, b, auth, rcpt, root) do
+    ingress = [
+      authenticate: &__MODULE__.deny_all/1,
+      context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
+      bindings: b,
+      route_id: route,
+      max_attempts: 1,
+      deadline_ceiling_ms: 60_000,
+      max_body_bytes: Limits.new().max_request_body,
+      clock: {Telelem.Instance.SystemClock, nil}
+    ]
+
+    primary = [
+      authority: auth,
+      store: rcpt,
+      tree: root,
+      units: @units,
+      limits: Limits.new(),
+      coordinator_ms: 5_000,
+      grace_ms: 5_000,
+      activation_ms: 5_000
+    ]
+
+    with {:returned, {:ok, ing}} <- contained(fn -> Ingress.config(ingress) end),
+         {:returned, {:ok, %Primary.Config{} = cfg}} <-
+           contained(fn -> Primary.config([{:ingress, ing} | primary]) end),
+         true <- cfg.authority == auth and cfg.store == rcpt and cfg.tree.root == root do
+      {:ok, cfg}
+    else
+      _ -> :error
+    end
+  end
+
+  defp http(cfg) do
+    case contained(fn -> HTTP.init(primary: cfg, path: @path, requester: []) end) do
+      {:returned, %HTTP.Opts{} = opts} -> {:ok, opts}
+      _ -> :error
+    end
+  end
+
+  defp watch(acc, pid), do: %{acc | monitors: Map.put(acc.monitors, Process.monitor(pid), pid)}
+
+  # Only the EXIT messages of exactly the pids this call started.
+  defp flush_exits(pids) do
+    for pid <- pids do
+      receive do
+        {:EXIT, ^pid, _} -> :ok
+      after
+        0 -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
+  # The bounded stop of a started composition (see above): :ok or :error.
+  def stop(%__MODULE__{tree: %Pins{root: root}} = c),
+    do: stop_pids([root, c.receipts, c.instance], c.monitors)
+
+  def stop(_), do: :error
+
+  # pids in stop order. Every monitor in mons is removed (DOWN flushed) at the end.
+  defp stop_pids(pids, mons) do
+    stops = Enum.map(pids, &stop_one/1)
+    gone = Enum.all?(Map.values(mons) ++ pids, &(not Process.alive?(&1)))
+    for ref <- Map.keys(mons), do: Process.demonitor(ref, [:flush])
+    if gone and Enum.all?(stops, &(&1 == :ok)), do: :ok, else: :error
+  end
+
+  defp stop_one(pid) do
+    if Process.alive?(pid) do
+      case contained(fn -> GenServer.stop(pid, :normal, @stop_timeout_ms) end) do
+        {:returned, :ok} -> :ok
+        _ -> :error
+      end
+    else
+      :error
+    end
+  end
+
+  @doc false
+  # True if any exact monitored pid is gone: a pending DOWN of its monitor (consumed),
+  # or not alive. Never waits; touches no other message.
+  def lost?(%__MODULE__{monitors: mons}) do
+    Enum.any?(mons, fn {ref, pid} ->
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _} -> true
+      after
+        0 -> false
+      end
+    end) or Enum.any?(Map.values(mons), &(not Process.alive?(&1)))
+  end
+
+  def lost?(_), do: true
+
+  defp contained(fun) do
+    {:returned, fun.()}
+  catch
+    _, _ -> :failed
+  end
+end
+
 defmodule RouteStore.Foreground do
   @moduledoc false
 
   alias RouteStore.{BootCheck, StoreLock}
+  alias RouteStore.Foreground.Composition
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
-  alias Telelem.Sandbox.PathPolicy
+  alias Telelem.Sandbox.{Bindings, PathPolicy}
   alias Telelem.Serve.RuntimeGate
 
   @name :telelem_route_store
@@ -176,6 +511,7 @@ defmodule RouteStore.Foreground do
     {Telelem.Serve.RuntimeGate, "telelem-0.1.0"},
     {RouteStore.Foreground, "telelem-0.1.0"},
     {RouteStore.Foreground.Signals, "telelem-0.1.0"},
+    {RouteStore.Foreground.Composition, "telelem-0.1.0"},
     {RouteStore.BootCheck, "telelem-0.1.0"},
     {RouteStore.StoreLock, "telelem-0.1.0"},
     {Telelem.Ops.FileStore, "telelem-0.1.0"}
@@ -265,24 +601,34 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # Selective receive: only a stop request or this store's own DOWN; any other message
-  # (for example a DOWN of another monitor) stays queued and is never acted on.
-  defp loop(%{pid: pid, ref: ref}, io) do
+  defp loop(ctx, io), do: finish(await(ctx, io), io)
+
+  @doc false
+  # The foreground loop's one decision after "ready" (step 15): waits for, and acts on,
+  # only a stop request, this store's own DOWN, or the DOWN of one of the composition's
+  # exact monitors (ref and pid); any other message (for example a DOWN of another
+  # monitor) stays queued and is never acted on. Returns {:exit, status, outputs}.
+  def await(%{pid: pid, ref: ref, comp: %Composition{monitors: mons}} = ctx, io) do
     receive do
       {:stop, why} ->
-        finish(close(io, pid, why), io)
+        close(io, ctx, why)
 
       {:DOWN, ^ref, :process, ^pid, _reason} ->
         # The store stopped by itself: the disk is the only truth now. Never reopen.
-        finish({:exit, 1, store_down()}, io)
+        store_lost(io, ctx)
+
+      {:DOWN, r, :process, p, _reason}
+      when is_map_key(mons, r) and :erlang.map_get(r, mons) == p ->
+        # A component is gone: nothing is restarted, re-resolved or reselected.
+        torn_then(io, ctx, {:exit, 1, internal()})
     end
   end
 
   @doc false
-  # The final readiness decision for the opened store ctx (pid and its monitor ref),
-  # immediately before "ready" would be written. Returns {:publish, ready_event} or
-  # {:exit, status, outputs}. See the header (step 14) for the order and the limit:
-  # this is a check at one moment, not an atomic guarantee.
+  # The final readiness decision for the opened ctx (the store pid and its monitor ref,
+  # and the composition), immediately before "ready" would be written. Returns
+  # {:publish, ready_event} or {:exit, status, outputs}. See the header (step 14) for
+  # the order and the limit: this is a check at one moment, not an atomic guarantee.
   def ready_decision(%{ready: event} = ctx, io) do
     case lifecycle(ctx, io) do
       :live -> {:publish, event}
@@ -290,26 +636,43 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # The exact monitored store at one moment: :live, or the decided {:exit, ...}. Used
-  # after the fetch (step 13) and at the final decision (step 14).
-  defp lifecycle(%{pid: pid, ref: ref}, io) do
+  # The exact monitored store and composition at one moment: :live, or the decided
+  # {:exit, ...}. Used after the composition (step 13) and at the final decision (14).
+  defp lifecycle(%{pid: pid, ref: ref, comp: comp} = ctx, io) do
     cond do
-      io.pending_down.(ref, pid) -> {:exit, 1, store_down()}
-      not io.alive.(pid) -> {:exit, 1, store_down()}
-      true -> live_or_close(io.pending_stop.(), pid, io)
+      io.pending_down.(ref, pid) -> store_lost(io, ctx)
+      not io.alive.(pid) -> store_lost(io, ctx)
+      io.comp_lost.(comp) -> torn_then(io, ctx, {:exit, 1, internal()})
+      true -> live_or_close(io.pending_stop.(), ctx, io)
     end
   end
 
-  defp live_or_close(nil, _pid, _io), do: :live
-  defp live_or_close(why, pid, io), do: close(io, pid, why)
+  defp live_or_close(nil, _ctx, _io), do: :live
+  defp live_or_close(why, ctx, io), do: close(io, ctx, why)
 
-  # "stopped"/"closed" only after the bounded close of exactly pid (store_stop/1)
-  # returned :ok.
-  defp close(io, pid, why) do
-    case io.store_stop.(pid) do
+  # "stopped"/"closed" only after the bounded stop of the composition and the bounded
+  # close of exactly the store pid (teardown/2) both returned :ok.
+  defp close(io, ctx, why) do
+    case teardown(io, ctx) do
       :ok -> {:exit, 0, [{:stdout, stopped(why, "closed")}]}
       _ -> {:exit, 1, internal()}
     end
+  end
+
+  # The store is gone (it cannot be closed): the composition is stopped (bounded, its
+  # result does not change the outcome), then "store_down".
+  defp store_lost(io, %{comp: comp}) do
+    _ = io.comp_stop.(comp)
+    {:exit, 1, store_down()}
+  end
+
+  # The composition first (io.comp_stop, bounded), then the store (io.store_stop,
+  # bounded), each called exactly once whatever the other returned; :ok only if both
+  # returned exactly :ok.
+  defp teardown(io, %{pid: pid, comp: comp}) do
+    c = io.comp_stop.(comp)
+    s = io.store_stop.(pid)
+    if c == :ok and s == :ok, do: :ok, else: :error
   end
 
   @doc false
@@ -337,8 +700,8 @@ defmodule RouteStore.Foreground do
 
   @doc false
   # io is a map of functions (see real_io/1); tests pass fakes. Returns
-  # {:exit, status, outputs} or {:opened, %{ready: event, pid: store, ref: monitor}};
-  # an opened store is published only through ready_decision/2.
+  # {:exit, status, outputs} or {:opened, %{ready: event, pid: store, ref: monitor,
+  # comp: composition}}; an opened store is published only through ready_decision/2.
   def sequence(io) do
     with {:ok, opts} <- usage(io.args.()),
          :ok <- runtime(if(io.argv_ok.(), do: :ok, else: {:refuse, [:argv_unexpected]})),
@@ -346,35 +709,46 @@ defmodule RouteStore.Foreground do
          :ok <- runtime(io.artifact_ok.()),
          :ok <- contract(io.trusted_dir.()),
          {:ok, l1} <- lock(io.lock.()),
-         {:ok, summary, material} <- boot(io.boot.()),
+         {:ok, summary, material, bindings} <- boot(io.boot.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, l2} <- lock(io.lock.()),
          :ok <- if(StoreLock.same?(l1, l2), do: :ok, else: lock(:error)),
          :ok <- runtime(io.gate.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, pid} <- store(io.store_start.()) do
-      opened(io, opts, summary, pid, material)
+      opened(io, opts, summary, pid, material, bindings)
     end
   end
 
   # material (see the header) is a separate argument from here to the bind step only;
-  # it is never put in ctx, the ready event or any output.
-  defp opened(io, opts, summary, pid, material) do
+  # it is never put in ctx, the composition, the ready event or any output. bindings
+  # (the step-7 Sandbox Bindings, not re-read) go only to the composition.
+  defp opened(io, opts, summary, pid, material, bindings) do
     ref = io.monitor.(pid)
 
     case io.store_fetch.() do
       {:ok, %{revision: %Revision{} = rev, last_plan_digest: last}} ->
-        ctx = %{ready: ready(opts, summary, rev, last, io.os_pid.()), pid: pid, ref: ref}
-        pre_bind(ctx, io, material)
+        ready = ready(opts, summary, rev, last, io.os_pid.())
+        spec = %{store: pid, tenant: opts.tenant, route: opts.route, bindings: bindings}
+        composed(io.compose.(spec), %{ready: ready, pid: pid, ref: ref}, io, material)
 
       _ ->
         closed_then(io, pid, {:exit, 3, store_refusal("fetch_failed")})
     end
   end
 
-  # Step 13 (header): the store's lifecycle at one moment, then, only if it is live, G3
-  # and the bind step. A known DOWN or a dead pid is store_down (no close); a known
-  # stop closes as at the final decision. Neither runs G3 or the bind step.
+  # Step 13 (header): a composition that did not start (it stopped whatever it had
+  # started itself) closes the store, then internal.
+  defp composed({:ok, %Composition{} = comp}, ctx, io, material),
+    do: pre_bind(Map.put(ctx, :comp, comp), io, material)
+
+  defp composed(_failed, ctx, io, _material),
+    do: closed_then(io, ctx.pid, {:exit, 1, internal()})
+
+  # Step 13 (header): the store's and the composition's lifecycle at one moment, then,
+  # only if both are live, G3 and the bind step. A known store DOWN or a dead store pid
+  # is store_down (no close); a lost component, or a known stop, tears down as at the
+  # final decision. None of these runs G3 or the bind step.
   defp pre_bind(ctx, io, material) do
     case lifecycle(ctx, io) do
       :live -> after_bind(gate_then_bind(io, material), ctx, io)
@@ -393,15 +767,25 @@ defmodule RouteStore.Foreground do
 
   defp after_bind({:bound, :ok}, ctx, _io), do: {:opened, ctx}
   # Any other bind result is discarded unread (it may hold the material): fixed internal.
-  defp after_bind({:bound, _}, ctx, io), do: closed_then(io, ctx.pid, {:exit, 1, internal()})
+  defp after_bind({:bound, _}, ctx, io), do: torn_then(io, ctx, {:exit, 1, internal()})
   # runtime/1 maps a known refusal to exit 6 and anything else to internal; either is
-  # reported only after the store closed.
-  defp after_bind({:gate, result}, ctx, io), do: closed_then(io, ctx.pid, runtime(result))
+  # reported only after the teardown.
+  defp after_bind({:gate, result}, ctx, io), do: torn_then(io, ctx, runtime(result))
 
-  # A refusal once the store is open: the store (exactly pid) is stopped first; the
-  # refusal is reported only if that bounded stop returned :ok, else internal.
+  # A refusal once the store is open, before any composition: the store (exactly pid)
+  # is stopped first; the refusal is reported only if that bounded stop returned :ok,
+  # else internal.
   defp closed_then(io, pid, {:exit, _, _} = refusal) do
     case io.store_stop.(pid) do
+      :ok -> refusal
+      _ -> {:exit, 1, internal()}
+    end
+  end
+
+  # The same once the composition started: teardown/2 (composition, then store); the
+  # refusal is reported only if both returned :ok, else internal.
+  defp torn_then(io, ctx, {:exit, _, _} = refusal) do
+    case teardown(io, ctx) do
       :ok -> refusal
       _ -> {:exit, 1, internal()}
     end
@@ -448,8 +832,10 @@ defmodule RouteStore.Foreground do
           "this process does not hold the store lock on #{@store_dir}; run it through scripts/route-store"}
        ]}
 
-  # BootCheck.inputs_with_material/1's result. A summary-only {:ok, summary} is internal.
-  defp boot({:ok, %{} = summary, material}), do: {:ok, summary, material}
+  # BootCheck.inputs_with_material/1's result: summary, material and the validated
+  # Bindings. Any other success shape (summary only, no bindings) is internal.
+  defp boot({:ok, %{} = summary, material, %Bindings{} = bindings}),
+    do: {:ok, summary, material, bindings}
 
   defp boot({:error, code}) when is_atom(code) do
     if code in BootCheck.codes() do
@@ -684,6 +1070,9 @@ defmodule RouteStore.Foreground do
       end,
       store_fetch: fn -> FileStore.fetch(@name, opts.tenant, opts.route) end,
       store_stop: &store_stop/1,
+      compose: &Composition.start/1,
+      comp_stop: &Composition.stop/1,
+      comp_lost: &Composition.lost?/1,
       monitor: &Process.monitor/1,
       os_pid: &System.pid/0
     }

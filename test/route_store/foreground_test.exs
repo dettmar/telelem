@@ -9,7 +9,9 @@ defmodule RouteStore.ForegroundTest do
   use ExUnit.Case, async: true
 
   alias RouteStore.Foreground, as: F
+  alias RouteStore.Foreground.Composition
   alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bindings
 
   @b String.duplicate("b", 64)
   @a String.duplicate("a", 64)
@@ -21,6 +23,32 @@ defmodule RouteStore.ForegroundTest do
   # a marker that must reach the bind step and nothing else.
   @marker "SYNTHETIC-KEY-MARKER-7f3a"
   @material %{cert: "synthetic-cert-der", key: {:PrivateKeyInfo, "pkcs8:" <> @marker}}
+  @internal [
+    {:stdout, %{event: "error", op: "foreground", reason: "internal"}},
+    {:stderr, "internal error"}
+  ]
+
+  # Stand-in for the step-7 Bindings: only its identity matters here (the composition
+  # that consumes it is faked; test/route_store/composition_test.exs runs the real one).
+  @bindings %Bindings{
+    tenant_id: "local",
+    mode: :sandbox,
+    fixture_targets: %{},
+    sandbox_store_root: "/sbx/store",
+    sandbox_signer_ref: "sandbox:synthetic"
+  }
+
+  # A fake composition: no process behind it; monitors as given.
+  defp comp(mons \\ %{}) do
+    %Composition{
+      instance: self(),
+      authority: self(),
+      receipts: self(),
+      tree: :fake_pins,
+      http: :fake_http,
+      monitors: mons
+    }
+  end
 
   defp revision do
     Revision.new!(%{
@@ -36,7 +64,15 @@ defmodule RouteStore.ForegroundTest do
 
   # Each callback records its name, then returns the fixed or next scripted value, or
   # calls a function given as the value (for example the real mailbox helpers).
-  @arity %{pending_down: 2, alive: 1, bind: 1, store_stop: 1}
+  @arity %{
+    pending_down: 2,
+    alive: 1,
+    bind: 1,
+    store_stop: 1,
+    compose: 1,
+    comp_stop: 1,
+    comp_lost: 1
+  }
 
   defp io(over \\ %{}) do
     me = self()
@@ -49,11 +85,14 @@ defmodule RouteStore.ForegroundTest do
       artifact_ok: :ok,
       trusted_dir: :ok,
       lock: {:ok, @lock},
-      boot: {:ok, @summary, @material},
+      boot: {:ok, @summary, @material, @bindings},
       pending_stop: nil,
       store_start: {:ok, me},
       store_fetch: {:ok, %{revision: revision(), last_plan_digest: nil}},
       store_stop: :ok,
+      compose: {:ok, comp()},
+      comp_stop: :ok,
+      comp_lost: false,
       os_pid: "1",
       pending_down: &F.pending_down?/2,
       alive: true
@@ -128,18 +167,23 @@ defmodule RouteStore.ForegroundTest do
     :monitor,
     :store_fetch,
     :os_pid,
+    :compose,
     :pending_down,
     :alive,
+    :comp_lost,
     :pending_stop,
     :gate,
     :bind
   ]
 
   # The final readiness decision, in order (also the pre-bind lifecycle check).
-  @publish [:pending_down, :alive, :pending_stop]
+  @publish [:pending_down, :alive, :comp_lost, :pending_stop]
 
-  # @full up to the fetch, before the pre-bind step.
-  @fetched Enum.take(@full, 15)
+  # Every close once the composition started: the composition first, then the store.
+  @teardown [:comp_stop, :store_stop]
+
+  # @full up to the fetch and the composition, before the pre-bind step.
+  @fetched Enum.take(@full, 16)
 
   test "positive: the full order, then the readiness decision publishes a non-serving ready" do
     io = io()
@@ -261,15 +305,17 @@ defmodule RouteStore.ForegroundTest do
     assert F.ready_decision(ctx, io) ==
              {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
 
-    assert calls() == @publish ++ [:store_stop]
+    assert calls() == @publish ++ @teardown
     refute_received {:stop, _}
 
-    # The close fails: no "stopped" and no "ready", internal exit.
-    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, store_stop: :error})
-    send(self(), {:stop, :sigterm})
-    assert {:exit, 1, out} = F.ready_decision(ctx, io)
-    refute Enum.any?(out, &match?({:stdout, %{event: e}} when e in ["stopped", "ready"], &1))
-    assert calls() == @publish ++ [:store_stop]
+    # Either close fails: no "stopped" and no "ready", internal exit; both still run once.
+    for over <- [%{store_stop: :error}, %{comp_stop: :error}, %{comp_stop: :timeout}] do
+      {ctx, io} = opened(Map.put(over, :pending_stop, &F.pending_stop/0))
+      send(self(), {:stop, :sigterm})
+      assert {:exit, 1, out} = F.ready_decision(ctx, io)
+      refute Enum.any?(out, &match?({:stdout, %{event: e}} when e in ["stopped", "ready"], &1))
+      assert calls() == @publish ++ @teardown, inspect(over)
+    end
   end
 
   test "pending exact DOWN at publication: store_down, no ready, no close attempt" do
@@ -279,8 +325,15 @@ defmodule RouteStore.ForegroundTest do
     assert F.ready_decision(ctx, io) ==
              {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
 
-    assert calls() == [:pending_down]
+    # The composition is stopped; the store is gone, so it is not closed.
+    assert calls() == [:pending_down, :comp_stop]
     refute_received {:DOWN, _, _, _, _}
+
+    # A failed composition stop does not change store_down.
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, comp_stop: :error})
+    send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
+    assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
+    assert calls() == [:pending_down, :comp_stop]
 
     # A DOWN and a stop both pending: the store is gone, so it cannot be closed and
     # "stopped" is never claimed; the stop stays queued (the VM halts).
@@ -288,7 +341,7 @@ defmodule RouteStore.ForegroundTest do
     send(self(), {:stop, :sigterm})
     send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :normal})
     assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
-    assert calls() == [:pending_down]
+    assert calls() == [:pending_down, :comp_stop]
     assert_received {:stop, :sigterm}
   end
 
@@ -296,7 +349,7 @@ defmodule RouteStore.ForegroundTest do
     {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, alive: {:seq, [true, false]}})
     send(self(), {:stop, :sigterm})
     assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
-    assert calls() == [:pending_down, :alive]
+    assert calls() == [:pending_down, :alive, :comp_stop]
   end
 
   test "unrelated monitor events neither block nor change the decision and stay queued" do
@@ -401,7 +454,10 @@ defmodule RouteStore.ForegroundTest do
       assert got == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
 
       assert seen -- @fetched ==
-               if(over[:alive], do: [:pending_down, :alive], else: [:pending_down])
+               if(over[:alive],
+                 do: [:pending_down, :alive, :comp_stop],
+                 else: [:pending_down, :comp_stop]
+               )
 
       refute :store_stop in seen
       refute :bind in seen
@@ -418,18 +474,20 @@ defmodule RouteStore.ForegroundTest do
       })
 
     assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.sequence(io)
-    assert calls() -- @fetched == [:pending_down]
+    assert calls() -- @fetched == [:pending_down, :comp_stop]
     refute_received {:DOWN, _, _, _, _}
   end
 
   test "pre-bind: a known stop closes; stopped/closed only after the close; no G3, no bind" do
     {got, seen} = refused(%{pending_stop: {:seq, [nil, nil, :sigterm]}})
     assert got == {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
-    assert seen == @fetched ++ @publish ++ [:store_stop]
+    assert seen == @fetched ++ @publish ++ @teardown
 
-    {got, seen} = refused(%{pending_stop: {:seq, [nil, nil, :sigterm]}, store_stop: :error})
-    assert {:exit, 1, [{:stdout, %{event: "error", reason: "internal"}}, _]} = got
-    assert seen == @fetched ++ @publish ++ [:store_stop]
+    for over <- [%{store_stop: :error}, %{comp_stop: :error}] do
+      {got, seen} = refused(Map.put(over, :pending_stop, {:seq, [nil, nil, :sigterm]}))
+      assert {:exit, 1, [{:stdout, %{event: "error", reason: "internal"}}, _]} = got
+      assert seen == @fetched ++ @publish ++ @teardown
+    end
 
     # A real queued stop, sent during the fetch.
     fetch = fn ->
@@ -439,7 +497,7 @@ defmodule RouteStore.ForegroundTest do
 
     {got, seen} = refused(%{pending_stop: &F.pending_stop/0, store_fetch: fetch})
     assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = got
-    assert seen == @fetched ++ @publish ++ [:store_stop]
+    assert seen == @fetched ++ @publish ++ @teardown
     refute_received {:stop, _}
   end
 
@@ -460,15 +518,17 @@ defmodule RouteStore.ForegroundTest do
                 {:stderr, "runtime refused: logger_handlers_present diagnostics_refused"}
               ]}
 
-    assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+    assert seen == @fetched ++ @publish ++ [:gate | @teardown]
 
-    # The close fails: internal only, the refusal is not reported.
-    {got, seen} = refused(%{gate: gate, store_stop: :error})
+    # Either close fails: internal only, the refusal is not reported.
+    for over <- [%{store_stop: :error}, %{comp_stop: :error}] do
+      {got, seen} = refused(Map.put(over, :gate, gate))
 
-    assert {:exit, 1, [{:stdout, %{event: "error", op: "foreground", reason: "internal"}}, _]} =
-             got
+      assert {:exit, 1, [{:stdout, %{event: "error", op: "foreground", reason: "internal"}}, _]} =
+               got
 
-    assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+      assert seen == @fetched ++ @publish ++ [:gate | @teardown]
+    end
   end
 
   test "pre-bind: a malformed G3 or bind result closes, then internal; never ready" do
@@ -493,7 +553,9 @@ defmodule RouteStore.ForegroundTest do
              inspect(over)
 
       tail =
-        if Map.has_key?(over, :bind), do: [:gate, :bind, :store_stop], else: [:gate, :store_stop]
+        if Map.has_key?(over, :bind),
+          do: [:gate, :bind | @teardown],
+          else: [:gate | @teardown]
 
       assert seen == @fetched ++ @publish ++ tail, inspect(over)
     end
@@ -510,7 +572,7 @@ defmodule RouteStore.ForegroundTest do
     for close <- [:ok, :error] do
       {got, seen} = refused(%{gate: gate, store_stop: close})
       assert got == {:exit, 1, internal}
-      assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+      assert seen == @fetched ++ @publish ++ [:gate | @teardown]
     end
   end
 
@@ -544,20 +606,196 @@ defmodule RouteStore.ForegroundTest do
                    {:exit, 0,
                     [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
 
-          assert calls() == @publish ++ [:store_stop]
+          assert calls() == @publish ++ @teardown
 
         :down ->
           assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
-          assert calls() == [:pending_down]
+          assert calls() == [:pending_down, :comp_stop]
 
         :dead ->
           assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
-          assert calls() == [:pending_down, :alive]
+          assert calls() == [:pending_down, :alive, :comp_stop]
       end
 
       refute_received {:stop, _}
       refute_received {:DOWN, _, _, _, _}
     end
+  end
+
+  ## composition (step 13): after the fetch, before the lifecycle check and G3 ------------
+
+  # A compose step that reports its spec, then returns result.
+  defp compose_reporting(result) do
+    me = self()
+
+    fn spec ->
+      send(me, {:compose_spec, spec})
+      result
+    end
+  end
+
+  # A comp_stop that reports the composition it was given, then returns result.
+  defp comp_stop_reporting(result) do
+    me = self()
+
+    fn c ->
+      send(me, {:comp_stop_arg, c})
+      result
+    end
+  end
+
+  test "composition: once, after the fetch, with the exact store pid and the step-7 bindings" do
+    store = store_pid()
+    c = comp()
+    io = io(%{store_start: {:ok, store}, compose: compose_reporting({:ok, c})})
+    assert {:opened, ctx} = F.sequence(io)
+    assert calls() == @full
+    assert_received {:compose_spec, spec}
+    refute_received {:compose_spec, _}
+
+    # Exactly these keys; the bindings are the very term step 7 returned; no material.
+    assert spec == %{store: store, tenant: "local", route: "chat", bindings: @bindings}
+    assert spec.bindings === @bindings
+    refute leaks?(spec)
+
+    # The ctx keeps the composition as returned; the ready event is unchanged by it.
+    assert ctx.comp === c
+    assert {:publish, ready} = F.ready_decision(ctx, io)
+    assert %{listener: "none", serving: "not_authorized"} = ready
+    refute Map.has_key?(ready, :comp)
+  end
+
+  test "composition: a failed start closes the store, then internal; no G3, no bind" do
+    for result <- [:error, {:ok, :not_a_composition}, {:error, @material}, nil],
+        close <- [:ok, :error] do
+      {got, seen} = refused(%{compose: result, store_stop: close})
+      assert got == {:exit, 1, @internal}, inspect({result, close})
+      # The composition stopped whatever it started itself: no comp_stop here.
+      assert seen == @fetched ++ [:store_stop], inspect(result)
+      assert Enum.count(seen, &(&1 == :gate)) == 2
+      refute :bind in seen
+      refute leaks?(got)
+    end
+  end
+
+  test "composition: a fetch failure never composes" do
+    {_got, seen} = refused(%{store_fetch: :not_found})
+    refute :compose in seen
+  end
+
+  test "pre-bind: a lost component tears down (composition, then store), internal, no G3" do
+    for comp_close <- [:ok, :error], close <- [:ok, :error] do
+      {got, seen} =
+        refused(%{comp_lost: {:seq, [true]}, comp_stop: comp_close, store_stop: close})
+
+      assert got == {:exit, 1, @internal}
+      assert seen == @fetched ++ [:pending_down, :alive, :comp_lost] ++ @teardown
+      refute :bind in seen
+      assert Enum.count(seen, &(&1 == :gate)) == 2
+      # Nothing is started again: no second composition, no second store.
+      assert Enum.count(seen, &(&1 == :compose)) == 1
+      assert Enum.count(seen, &(&1 == :store_start)) == 1
+    end
+  end
+
+  test "final decision: a component lost during G3 or bind is caught; no ready" do
+    {ctx, io} = opened(%{comp_lost: {:seq, [false, true]}})
+    assert F.ready_decision(ctx, io) == {:exit, 1, @internal}
+    assert calls() == [:pending_down, :alive, :comp_lost] ++ @teardown
+  end
+
+  test "every composition stop is given exactly the started composition, once" do
+    c = comp()
+
+    for over <- [
+          %{pending_stop: {:seq, [nil, nil, :sigterm]}},
+          %{comp_lost: {:seq, [true]}},
+          %{gate: {:seq, [:ok, :ok, {:refuse, [:diagnostics_refused]}]}},
+          %{bind: :error},
+          %{pending_down: {:seq, [true]}}
+        ],
+        r <- [:ok, :error] do
+      {_got, seen} =
+        refused(Map.merge(over, %{compose: {:ok, c}, comp_stop: comp_stop_reporting(r)}))
+
+      assert_received {:comp_stop_arg, got_c}
+      assert got_c === c
+      refute_received {:comp_stop_arg, _}
+      assert Enum.count(seen, &(&1 == :comp_stop)) == 1, inspect(over)
+    end
+  end
+
+  ## after "ready": await/2, the foreground loop's one decision ---------------------------
+
+  # An opened ctx whose composition monitors a real, spawned pid.
+  defp opened_with_component(over) do
+    pid = store_pid()
+    mref = Process.monitor(pid)
+    {ctx, io} = opened(Map.put(over, :compose, {:ok, comp(%{mref => pid})}))
+    {:publish, _} = F.ready_decision(ctx, io)
+    _ = calls()
+    {ctx, io, pid, mref}
+  end
+
+  test "await: a stop tears down (composition, then store), stopped only if both :ok" do
+    for {comp_close, close, want} <- [
+          {:ok, :ok, :stopped},
+          {:error, :ok, :internal},
+          {:ok, :error, :internal},
+          {:timeout, :timeout, :internal}
+        ] do
+      {ctx, io, _pid, _mref} = opened_with_component(%{comp_stop: comp_close, store_stop: close})
+      send(self(), {:stop, :sigterm})
+      got = F.await(ctx, io)
+      assert calls() == @teardown
+
+      case want do
+        :stopped ->
+          assert got ==
+                   {:exit, 0,
+                    [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
+
+        :internal ->
+          assert got == {:exit, 1, @internal}
+      end
+    end
+  end
+
+  test "await: the store's own DOWN stops the composition, then store_down (no close)" do
+    for comp_close <- [:ok, :error] do
+      {ctx, io, _pid, _mref} = opened_with_component(%{comp_stop: comp_close})
+      send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
+      assert F.await(ctx, io) == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
+      assert calls() == [:comp_stop]
+    end
+  end
+
+  test "await: an exact component DOWN tears down, internal; nothing is restarted" do
+    for comp_close <- [:ok, :error], close <- [:ok, :error] do
+      {ctx, io, pid, mref} = opened_with_component(%{comp_stop: comp_close, store_stop: close})
+      Process.exit(pid, :kill)
+      assert F.await(ctx, io) == {:exit, 1, @internal}
+      assert calls() == @teardown
+      refute_received {:DOWN, ^mref, _, _, _}
+    end
+  end
+
+  test "await: foreign DOWNs (other ref, or this ref with another pid) are never acted on" do
+    {ctx, io, pid, mref} = opened_with_component(%{})
+    stranger = spawn(fn -> :ok end)
+    other = make_ref()
+    send(self(), {:DOWN, other, :process, pid, :normal})
+    send(self(), {:DOWN, mref, :process, stranger, :normal})
+    send(self(), {:DOWN, other, :process, ctx.pid, :normal})
+    send(self(), :unrelated)
+    send(self(), {:stop, :sigterm})
+
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.await(ctx, io)
+    assert calls() == @teardown
+    assert_received {:DOWN, ^other, :process, ^pid, :normal}
+    assert_received {:DOWN, ^mref, :process, ^stranger, :normal}
+    assert_received {:DOWN, ^other, :process, _, :normal}
+    assert_received :unrelated
   end
 
   ## material handoff (step 7 -> bind step 13c only) ------------------------------------
@@ -574,11 +812,6 @@ defmodule RouteStore.ForegroundTest do
 
   defp leaks?(term), do: inspect(term, limit: :infinity, printable_limit: :infinity) =~ @marker
 
-  @internal [
-    {:stdout, %{event: "error", op: "foreground", reason: "internal"}},
-    {:stderr, "internal error"}
-  ]
-
   test "material: given once to the bind step after G3 :ok; not in ctx, ready or output" do
     io = io(%{bind: bind_reporting(:ok)})
     assert {:opened, ctx} = F.sequence(io)
@@ -587,7 +820,7 @@ defmodule RouteStore.ForegroundTest do
     assert m === @material
     refute_received {:bind_material, _}
 
-    assert ctx |> Map.keys() |> Enum.sort() == [:pid, :ready, :ref]
+    assert ctx |> Map.keys() |> Enum.sort() == [:comp, :pid, :ready, :ref]
     refute leaks?(ctx)
     assert {:publish, ready} = F.ready_decision(ctx, io)
     refute leaks?(ready)
@@ -600,7 +833,14 @@ defmodule RouteStore.ForegroundTest do
   end
 
   test "material: a summary-only or malformed boot result is internal, before the store" do
-    for boot <- [{:ok, @summary}, {:ok, @material}, {:ok, @summary, @material, :x}] do
+    for boot <- [
+          {:ok, @summary},
+          {:ok, @material},
+          {:ok, @summary, @material},
+          {:ok, @summary, @material, :x},
+          {:ok, @summary, @material, Map.from_struct(@bindings)},
+          {:ok, @summary, @material, @bindings, :x}
+        ] do
       {got, seen} = refused(%{boot: boot, bind: bind_reporting(:ok)})
       assert got == {:exit, 1, @internal}, inspect(boot)
       assert seen == upto(7)
@@ -622,7 +862,9 @@ defmodule RouteStore.ForegroundTest do
       %{pending_stop: {:seq, [nil, nil, :sigterm]}},
       %{gate: {:seq, [:ok, :ok, {:refuse, [:diagnostics_refused]}]}},
       %{gate: {:seq, [:ok, :ok, {:refuse, []}]}},
-      %{gate: {:seq, [:ok, :ok, {:ok, :x}]}}
+      %{gate: {:seq, [:ok, :ok, {:ok, :x}]}},
+      %{compose: :error},
+      %{comp_lost: {:seq, [true]}}
     ]
 
     for over <- cases, close <- [:ok, :error] do
@@ -647,7 +889,7 @@ defmodule RouteStore.ForegroundTest do
     for r <- results, close <- [:ok, :error] do
       {got, seen} = refused(%{bind: bind_reporting(r), store_stop: close})
       assert got == {:exit, 1, @internal}
-      assert seen == @fetched ++ @publish ++ [:gate, :bind, :store_stop]
+      assert seen == @fetched ++ @publish ++ [:gate, :bind | @teardown]
       assert_received {:bind_material, m}
       assert m === @material
       refute leaks?(got)
@@ -681,7 +923,9 @@ defmodule RouteStore.ForegroundTest do
       {%{pending_stop: {:seq, [nil, nil, :sigterm]}}, 0},
       {%{gate: {:seq, [:ok, :ok, {:refuse, refusal}]}}, 6},
       {%{gate: {:seq, [:ok, :ok, :maybe]}}, 1},
-      {%{bind: :error}, 1}
+      {%{bind: :error}, 1},
+      {%{compose: :error}, 1},
+      {%{comp_lost: {:seq, [true]}}, 1}
     ]
 
     for {over, status} <- closes, close <- [:ok, :error, :timeout] do
