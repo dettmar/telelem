@@ -27,7 +27,8 @@
 # .gitleaks.toml, .gitleaksignore, gitleaks:allow, .gitattributes, zizmor
 # config and ignore comments, .gitignore), so a pull request cannot silence
 # its own findings. An accepted exception has to be made here, in this
-# reviewed file.
+# reviewed file. Current exceptions: EXC-1 in the secrets job (one synthetic
+# test canary, pinned by rule, path, line, span, content digest and lineage).
 #
 # Tools are fetched as release binaries and checked against SHA-256 digests
 # pinned below (taken from each upstream release's checksum file / GitHub
@@ -490,27 +491,162 @@ jobs:
           echo "gitleaks commits with scanned content: ${scanned:-unknown} of $total"
           echo "gitleaks error log lines: $errors (raw log kept on the runner only)"
 
-          if ! jq -e 'type == "array"' "$report" > /dev/null 2>&1; then
+          if ! jq -e 'type == "array" and all(.[]; type == "object")' "$report" > /dev/null 2>&1; then
             echo "::error::gitleaks produced no valid report (exit $rc); not treating as a pass"
             exit 1
           fi
           n=$(jq 'length' "$report")
-          if [[ "$n" -gt 0 ]]; then
-            # Fixed, validated fields only: never Secret, Match, Line, Message,
-            # Author or Email, and nothing that could form a workflow command.
-            jq -r '.[] | [(.RuleID|tostring), (.File|tostring), (.StartLine|tostring), (.Commit|tostring)] | @tsv' "$report" \
-              | while IFS=$'\t' read -r rule file line commit; do
-                  rule=${rule//[^A-Za-z0-9_.-]/_}; rule=${rule:0:64}
-                  safe=${file//[^A-Za-z0-9_.\/@+-]/_}; safe=${safe:0:200}
-                  [[ "$safe" == "$file" ]] || safe="$safe (path sanitized)"
-                  [[ "$line" =~ ^[0-9]{1,9}$ ]] || line=0
-                  if [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then commit=${commit:0:12}; else commit=unknown; fi
-                  echo "::error file=${safe%% *},line=$line::gitleaks rule $rule in commit $commit, path $safe (value redacted)"
-                done
-            echo "::error::$n potential secret(s) in history. Rotate first if real; history rewrite needs an explicit decision."
+          if [[ ! "$n" =~ ^[0-9]{1,9}$ ]]; then
+            echo "::error::gitleaks report length is not a count; failing conservatively"
             exit 1
           fi
-          if [[ $rc -ne 0 ]]; then
+
+          # Reviewed exception EXC-1 (the only one). A synthetic redaction
+          # canary in a test: it is injected as forbidden options and the test
+          # asserts it never appears in the raised error. It is not a
+          # credential. A finding is adjudicated only if every field matches
+          # exactly: rule, path, single line 70, columns 6-32 (typed JSON
+          # equality, checked in jq before anything reaches the shell), the
+          # sha256 of that source line and of the matched span read from the
+          # finding's own commit in the isolated history, and a commit that is
+          # either the commit that introduced the line or a two-parent merge
+          # whose second parent contains that commit and whose first parent
+          # does not (a PR merge ref or a true merge into main; a squash or
+          # rebase is not covered and still fails). Anything else, any other
+          # line or value, any invalid field, missing object or tool error, is
+          # reported and fails as before. The literal itself is never printed.
+          exc_rule=generic-api-key
+          exc_path=test/telelem/serve/coordinator_start_test.exs
+          exc_line=70
+          exc_col_start=6
+          exc_col_end=32
+          exc_line_sha256=932db5a479d2027ca3a6d59267f06200962c53b7037f440eec2d531f696aa4ab
+          exc_span_sha256=077ebce78dbb82979871fd2e2d9f0930995ed47db30377297a2511f271266882
+          exc_intro=eb36c3941ae009001db416aead944ccadb1c8a55
+
+          # Commit-side checks for a finding whose report fields already
+          # matched exactly. 0 = adjudicated by EXC-1; anything else = not.
+          # Every git/text step's own status is checked before its output is
+          # compared; any error refuses.
+          exc1_applies() {
+            local commit=$1 out parents p1 p2 extra mb src line span
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 1
+            out=$("${genv[@]}" git -C "$gitdir" rev-parse --verify --quiet --end-of-options "$commit^{commit}" 2> /dev/null) || return 1
+            [[ "$out" == "$commit" ]] || return 1
+            grep -Fxq -- "$commit" "$scan/commits.txt" || return 1
+            if [[ "$commit" != "$exc_intro" ]]; then
+              parents=$("${genv[@]}" git -C "$gitdir" rev-list --no-walk --parents "$commit" 2> /dev/null) || return 1
+              read -r out p1 p2 extra <<< "$parents"
+              [[ "$out" == "$commit" && "$p1" =~ ^[0-9a-f]{40}$ && "$p2" =~ ^[0-9a-f]{40}$ && -z "$extra" ]] || return 1
+              # Second parent must contain the introduction: exactly 0.
+              "${genv[@]}" git -C "$gitdir" merge-base --is-ancestor "$exc_intro" "$p2" 2> /dev/null
+              mb=$?
+              [[ $mb -eq 0 ]] || return 1
+              # First parent must not: exactly 1 (an error is not "not").
+              "${genv[@]}" git -C "$gitdir" merge-base --is-ancestor "$exc_intro" "$p1" 2> /dev/null
+              mb=$?
+              [[ $mb -eq 1 ]] || return 1
+            fi
+            src="$scan/exc1.blob"; line="$scan/exc1.line"; span="$scan/exc1.span"
+            "${genv[@]}" git -C "$gitdir" cat-file blob "$commit:$exc_path" > "$src" 2> /dev/null || return 1
+            sed -n "${exc_line}p" "$src" > "$line" || return 1
+            cut -c "$((exc_col_start - 1))-$((exc_col_end - 1))" "$line" > "$span.raw" || return 1
+            tr -d '\n' < "$span.raw" > "$span" || return 1
+            out=$(sha256sum < "$line") || return 1
+            [[ "$out" == "$exc_line_sha256  -" ]] || return 1
+            out=$(sha256sum < "$span") || return 1
+            [[ "$out" == "$exc_span_sha256  -" ]] || return 1
+            return 0
+          }
+
+          adjudicated=0
+          if [[ "$n" -gt 0 ]]; then
+            if ! "${genv[@]}" git -C "$gitdir" rev-list --all > "$scan/commits.txt" 2> /dev/null; then
+              echo "::error::could not list the isolated history's commits; failing conservatively"
+              exit 1
+            fi
+            # One line per finding, built entirely in jq so the shell never
+            # reads raw report fields. An EXC-1 candidate needs exact typed
+            # equality on rule, path, lines and columns (JSON numbers equal to
+            # the pinned integer whose jq re-serialization is that integer, so
+            # 70.0 or "70" is refused; jq itself normalizes forms such as 7e1,
+            # which gitleaks never emits) and a 40-hex commit
+            # string; only "A<TAB><commit>" leaves jq for it. Every other
+            # finding leaves only fixed, sanitized fields (never Secret, Match,
+            # Line, Message, Author or Email, and nothing that could form a
+            # workflow command): rule, path, path-changed flag, line, short
+            # commit. Output is printable ASCII plus tab/newline by
+            # construction, and is re-validated below.
+            jq_prog='
+              def int_is($v): type == "number" and . == $v and tojson == ($v | tojson);
+              def hex40: type == "string" and test("\\A[0-9a-f]{40}\\z");
+              .[]
+              | if (.RuleID == $rule and (.RuleID | type) == "string")
+                   and (.File == $path and (.File | type) == "string")
+                   and (.StartLine | int_is($line)) and (.EndLine | int_is($line))
+                   and (.StartColumn | int_is($cs)) and (.EndColumn | int_is($ce))
+                   and (.Commit | hex40)
+                then ["A", .Commit]
+                else
+                  (.File | tostring) as $f
+                  | ($f | gsub("[^A-Za-z0-9_./@+-]"; "_") | .[0:200]) as $safe
+                  | ["N",
+                     (.RuleID | tostring | gsub("[^A-Za-z0-9_.-]"; "_") | .[0:64]),
+                     $safe,
+                     (if $safe == $f then "0" else "1" end),
+                     (.StartLine | if type == "number" then tojson else "" end
+                                 | if test("\\A[0-9]{1,9}\\z") then . else "0" end),
+                     (.Commit | if hex40 then .[0:12] else "unknown" end)]
+                end
+              | join("\t")'
+            if ! jq -r --arg rule "$exc_rule" --arg path "$exc_path" \
+                --argjson line "$exc_line" --argjson cs "$exc_col_start" --argjson ce "$exc_col_end" \
+                "$jq_prog" "$report" > "$scan/findings.tsv" 2> /dev/null; then
+              echo "::error::could not extract fields from the gitleaks report; failing conservatively"
+              exit 1
+            fi
+            # Fail closed on anything but printable ASCII, tab and newline
+            # (bash read would silently drop a NUL), or a row count mismatch.
+            if ! bad=$(tr -d '\t\n\040-\176' < "$scan/findings.tsv" | wc -c) || [[ "$bad" -ne 0 ]]; then
+              echo "::error::gitleaks report fields did not sanitize to printable ASCII; failing conservatively"
+              exit 1
+            fi
+            if ! rows=$(wc -l < "$scan/findings.tsv") || [[ "$rows" -ne "$n" ]]; then
+              echo "::error::gitleaks report rows do not match its length; failing conservatively"
+              exit 1
+            fi
+            a_re=$'^A\t([0-9a-f]{40})$'
+            n_re=$'^N\t([A-Za-z0-9_.-]{0,64})\t([A-Za-z0-9_./@+-]{0,200})\t([01])\t([0-9]{1,9})\t([0-9a-f]{12}|unknown)$'
+            while IFS= read -r row; do
+              if [[ "$row" =~ $a_re ]]; then
+                commit=${BASH_REMATCH[1]}
+                if exc1_applies "$commit"; then
+                  adjudicated=$((adjudicated + 1))
+                  echo "reviewed exception EXC-1 applied: rule $exc_rule in commit ${commit:0:12}, path $exc_path, line $exc_line (synthetic test canary; value not printed)"
+                  continue
+                fi
+                rule=$exc_rule; safe=$exc_path; line=$exc_line; commit=${commit:0:12}
+              elif [[ "$row" =~ $n_re ]]; then
+                rule=${BASH_REMATCH[1]}; safe=${BASH_REMATCH[2]}; line=${BASH_REMATCH[4]}; commit=${BASH_REMATCH[5]}
+                [[ "${BASH_REMATCH[3]}" == 0 ]] || safe="$safe (path sanitized)"
+              else
+                echo "::error::unexpected extracted finding shape; failing conservatively"
+                exit 1
+              fi
+              echo "::error file=${safe%% *},line=$line::gitleaks rule $rule in commit $commit, path $safe (value redacted)"
+            done < "$scan/findings.tsv"
+            echo "gitleaks findings: $n, adjudicated by reviewed exception: $adjudicated"
+            if [[ "$adjudicated" -ne "$n" ]]; then
+              echo "::error::$((n - adjudicated)) potential secret(s) in history. Rotate first if real; history rewrite needs an explicit decision."
+              exit 1
+            fi
+            # Every finding was adjudicated: gitleaks must still have exited
+            # with its findings code, nothing else.
+            if [[ $rc -ne 1 ]]; then
+              echo "::error::gitleaks exit $rc with only adjudicated findings; failing conservatively"
+              exit 1
+            fi
+          elif [[ $rc -ne 0 ]]; then
             echo "::error::gitleaks exit $rc with an empty report; failing conservatively"
             exit 1
           fi
