@@ -776,11 +776,11 @@ defmodule Telelem.WireOwnerGuardTest do
   # ── witness (fake launcher, supervisor, guard and owner) ───────────────
 
   test "witness: a closure known at start spawns no helper; launcher loss ends any helper it spawned" do
-    # A reached: nothing is spawned or relayed.
+    # A reached: nothing is spawned or relayed. The witness may end at once,
+    # so it is monitored atomically at spawn (a later monitor sees :noproc).
     ref = make_ref()
     l = idle()
-    w = spawn_witness(ref, l, recorder(), now())
-    wm = Process.monitor(w)
+    {w, wm} = spawn_monitor_witness(ref, l, recorder(), now())
     assert_receive {:telelem_owner_witness, ^ref, :activation_never_released}, @t
     assert_receive {:DOWN, ^wm, :process, ^w, :normal}, @t
     refute_received {:telelem_owner_guard, ^ref, :helper, _}
@@ -792,8 +792,7 @@ defmodule Telelem.WireOwnerGuardTest do
     lm = Process.monitor(l)
     assert_receive {:DOWN, ^lm, :process, ^l, _}, @t
     sup = recorder()
-    w = spawn_witness(ref, l, sup, now() + 60_000)
-    wm = Process.monitor(w)
+    {w, wm} = spawn_monitor_witness(ref, l, sup, now() + 60_000)
     assert_receive {:telelem_owner_witness, ^ref, :activation_never_released}, @t
     assert_receive {:DOWN, ^wm, :process, ^w, :normal}, @t
 
@@ -1165,7 +1164,14 @@ defmodule Telelem.WireOwnerGuardTest do
     assert %{attempts: %{primary: %{pid: nil}}} = Handoff.status(r.h)
   end
 
-  defp spawn_witness(ref, l, sup, until) do
+  defp spawn_witness(ref, l, sup, until),
+    do: spawn(OwnerGuard, :witness, witness_args(ref, l, sup, until))
+
+  # Monitored atomically at spawn, for a witness that may end at once.
+  defp spawn_monitor_witness(ref, l, sup, until),
+    do: spawn_monitor(OwnerGuard, :witness, witness_args(ref, l, sup, until))
+
+  defp witness_args(ref, l, sup, until) do
     me = self()
 
     meta = %{
@@ -1179,9 +1185,7 @@ defmodule Telelem.WireOwnerGuardTest do
       grace_ms: 50
     }
 
-    spawn(OwnerGuard, :witness, [
-      %{launcher: l, sup: sup, alias: me, ref: ref, until: until, observer: me, meta: meta}
-    ])
+    [%{launcher: l, sup: sup, alias: me, ref: ref, until: until, observer: me, meta: meta}]
   end
 
   # A real witness and its real helper over a fake supervisor (a recorder);
