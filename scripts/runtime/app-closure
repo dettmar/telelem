@@ -1,0 +1,40 @@
+# Reviewed actual application closure of the prod build (scripts/runtime/build,
+# telelem_rt_build:assemble/1). The build resolves it from the .app files
+# (applications ++ included_applications, transitively, starting at the boot hook
+# telelem_runtime, which depends on telelem) and refuses unless it is exactly this, in
+# this order (kernel, stdlib, then by name). Each app must come from exactly one root:
+# runtime = the hook app built from scripts/runtime/telelem_runtime.app and
+# telelem_runtime_app.erl, project/hex = the fresh _build/prod/lib, elixir = the
+# image's /usr/local/lib/elixir/lib, otp = the image's OTP lib dir. ERTS is the build
+# VM's; the boot uses the same image.
+#
+# Notes for review:
+#   compiler  required by elixir's own .app (applications [kernel,stdlib,compiler]).
+#   eex       required by plug 1.20.4's .app.
+#   asn1      required by public_key.
+#   castore   listed only in mint's optional_applications; no root provides it and it
+#             is not in mix.lock, so it is recorded as absent, not added.
+#   Not in the closure: mix, iex, ex_unit, stream_data, sasl, inets, runtime_tools.
+erts 16.4.0.7
+kernel 10.6.3.4 otp
+stdlib 7.3.0.3 otp
+asn1 5.4.3.1 otp
+bandit 1.14.1 hex
+compiler 9.0.6.4 otp
+crypto 5.8.3.3 otp
+eex 1.20.5 elixir
+elixir 1.20.5 elixir
+hpax 1.1.0 hex
+logger 1.20.5 elixir
+mime 2.0.7 hex
+mint 1.11.0 hex
+plug 1.20.4 hex
+plug_crypto 2.2.1 hex
+public_key 1.20.3.6 otp
+ssl 11.6.0.7 otp
+telelem 0.1.0 project
+telelem_runtime 0.1.0 runtime
+telemetry 1.4.3 hex
+thousand_island 1.6.0 hex
+websock 0.5.3 hex
+absent castore
