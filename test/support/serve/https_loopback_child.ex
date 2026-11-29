@@ -53,15 +53,19 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   after `ThousandIsland.stop/2` returned, so it outlives the listener.
 
   Every output line is fixed text starting with `telelem-loopback `, except
-  the port number and the public root DER on the `ready` line, and the port
-  and OS PID on the `:unpublished` mode's `listen held` line. A refusal or
+  the port number and the public root DER on the `ready` line, the port
+  and OS PID on the `:unpublished` mode's `listen held` line, and the port,
+  OS PID and descriptor number on the `:owner_exit` mode's `owner held`
+  line. A refusal or
   failure prints one fixed line and halts with a fixed nonzero status.
 
   ## Stdin control and bounds
 
   Before step 1, `main/1` starts a watchdog and one stdin reader. The reader
   forwards exactly the lines `release`, `reinit` (acted on only by
-  `:permit`, see below) and `stop` to `main/1` and keeps reading; any other
+  `:permit`, see below), `cancel` (forwarded only in `:owner_exit`; in every
+  other mode it is an other line) and `stop` to `main/1` and keeps reading;
+  any other
   line (the test sends `abort`), EOF or a read error
   halts the VM at once with status 5 and `flush: false`, whatever step is
   running, before or after `ready`. `stop` is acted on only after `ready`;
@@ -132,6 +136,59 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   the child prints `unpublished unexpected` and halts with status 3. The test
   uses the port and PID only to locate this VM and its socket under `/proc`.
 
+  ## Exact owner exit mode (owner exit test only)
+
+  `main(:owner_exit)` runs the same prelude, Diagnostics and
+  `unpublished_options/0` as `:unpublished`, with these differences only:
+
+    * Before Diagnostics the main process records itself as this VM's
+      coordinator (`:persistent_term`, read only by `held_listen_check/0`
+      and `unpublished_bound/1`). It does not start Bandit itself: one
+      spawned, monitored starter process (trapping exits) calls
+      `Bandit.start_link/1` once and sends its result to the coordinator.
+    * In the listener process, `HeldListenSSL` first runs the final
+      unchanged `Diagnostics.check/0` immediately before `OneShotSSL.listen/2`:
+      on `:ok` nothing (no output) lies between them; anything else prints
+      `listener diagnostics refused` and the listen returns `{:error,
+      :diagnostics_refused}` before any permit claim. Only after the
+      permitted listen has returned does it print `listener diagnostics ok`,
+      then, on success, the counters, and hands the socket to the
+      coordinator, then holds as in `:unpublished`.
+    * The coordinator verifies, from this VM only: the socket is the pinned
+      listen `sslsocket` record (8 fields, the second an inet port, the
+      connection fields `:undefined`); `:ssl.sockname/1` and
+      `:inet.sockname/1` of that port agree on 127.0.0.1 and a nonzero port;
+      the port is a `tcp_inet` port whose connected process and only link is
+      the sending process, which owns no other port; that process started as
+      `ThousandIsland.Listener` under a `ThousandIsland.Server` supervisor
+      started by the starter. It then reads the port's OS descriptor
+      (`:inet.getfd/1`, positive), installs one process monitor on that
+      listener and one port monitor on that port, re-reads the connected
+      process, address and descriptor, and only then prints `owner held
+      <port> <os pid> <fd>` (decimal).
+    * The next control line must be `cancel` (anything else first, a monitor
+      firing, the start returning or the holder exiting prints `owner_exit
+      unexpected` and halts with status 3). On `cancel` it re-checks the
+      port's connected process, sends that exact listener process an exit
+      signal `:kill` (a BEAM process exit, no OS signal), and then waits
+      under one absolute deadline (`@cancel_ms`; a message dequeued at or
+      after it is not accepted, since `after 0` still takes a queued
+      message) for exactly four events:
+      the listener's `DOWN` (`:killed`), the port's `DOWN` (`:killed`), the
+      starter's result `{:error, {:shutdown, {:failed_to_start_child,
+      :listener, :killed}}}` and the starter's `DOWN` (`:normal`). Any other
+      message, result or reason prints `owner_exit unexpected`; the deadline
+      prints `cancel incomplete`; both halt with status 3. A start that
+      succeeds, before or after `cancel`, is never published: no `ready`.
+      Then, with the port and listener checked gone in this VM, it prints
+      `owner down killed`, `port down killed`, `start failed listener
+      killed` and the counters again (a retry or restart would show).
+    * The VM stays up. The next control line must be `stop`, which stops
+      the holder (`stopped`, status 0) as in the other modes.
+
+  Not done here: no ownership transfer, no close call on the socket, no
+  peer connection, no retry or second start.
+
   ## The inert primary configuration
 
   `HTTP.init/1` requires a `Primary.Config` with an ingress `max_body_bytes`.
@@ -152,7 +209,9 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @lifetime_ms 60_000
   @stop_wait_ms 2_000
   @handshake_ms 1_000
-  @modes [:run, :held, :permit, :revoked, :busy, :unpublished]
+  @cancel_ms 2_000
+  @coordinator {__MODULE__, :owner_exit_coordinator}
+  @modes [:run, :held, :permit, :revoked, :busy, :unpublished, :owner_exit]
   @observed [
     {OneShotSSL, :listen, 2},
     {ThousandIsland.Transports.SSL, :listen, 2},
@@ -177,7 +236,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @doc "Child VM entry; `:held` adds the boot barrier; see the moduledoc for the permit and unpublished modes. Never returns."
   def main(mode) when mode in @modes do
     watchdog()
-    control(self())
+    control(self(), mode)
     Process.flag(:trap_exit, true)
 
     if mode == :held do
@@ -258,6 +317,168 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       line("unpublished unexpected")
       @refused
     end
+  end
+
+  # As `:unpublished`, but Bandit starts in a monitored starter process and
+  # this process coordinates; see the moduledoc.
+  defp run(:owner_exit) do
+    with {:ok, holder, _ca} <- permit_prelude(),
+         options = unpublished_options(),
+         :ok <- :persistent_term.put(@coordinator, self()),
+         :ok <- step(Diagnostics.check(), "diagnostics") do
+      main = self()
+
+      {starter, sref} =
+        spawn_monitor(fn ->
+          Process.flag(:trap_exit, true)
+          send(main, {:start_result, self(), Bandit.start_link(options)})
+        end)
+
+      with {:ok, held} <- owner_held(starter),
+           :ok <- await_cancel(),
+           :ok <- cancel(held, starter, sref) do
+        listen_calls()
+        await_stop(holder)
+      else
+        :incomplete ->
+          line("cancel incomplete")
+          @refused
+
+        status when is_integer(status) ->
+          status
+
+        _ ->
+          owner_exit_unexpected()
+      end
+    end
+  end
+
+  # The listener's hand-off, verified and monitored; see the moduledoc.
+  # Anything else first is unexpected. Bounded by the watchdog.
+  defp owner_held(starter) do
+    receive do
+      {:owner_held, listener, socket} when is_pid(listener) ->
+        case owner_evidence(listener, socket, starter) do
+          {:ok, held} ->
+            line("owner held #{held.port} #{List.to_string(:os.getpid())} #{held.fd}")
+            {:ok, held}
+
+          :error ->
+            line("owner held refused")
+            @refused
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp owner_evidence(listener, socket, starter) do
+    with {:sslsocket, inet, :undefined, :undefined, :undefined, :undefined, :undefined, _}
+         when is_port(inet) <- socket,
+         {:ok, {{127, 0, 0, 1}, port}} when is_integer(port) and port > 0 <-
+           :ssl.sockname(socket),
+         {:ok, {{127, 0, 0, 1}, ^port}} <- :inet.sockname(inet),
+         {:name, ~c"tcp_inet"} <- :erlang.port_info(inet, :name),
+         {:connected, ^listener} <- :erlang.port_info(inet, :connected),
+         {:links, [^listener]} <- :erlang.port_info(inet, :links),
+         [^inet] <-
+           Enum.filter(
+             Port.list(),
+             &(:erlang.port_info(&1, :connected) == {:connected, listener})
+           ),
+         {{ThousandIsland.Listener, :init, 1}, [server, ^starter]} <- started_as(listener),
+         {{:supervisor, ThousandIsland.Server, 1}, [^starter]} <- started_as(server),
+         {:ok, fd} when is_integer(fd) and fd > 0 <- :inet.getfd(inet),
+         pref = Process.monitor(listener),
+         iref = :erlang.monitor(:port, inet),
+         # Re-read after both monitors are in place: the same owner, address
+         # and descriptor (a port or process already gone gives a DOWN).
+         {:connected, ^listener} <- :erlang.port_info(inet, :connected),
+         {:ok, {{127, 0, 0, 1}, ^port}} <- :inet.sockname(inet),
+         {:ok, ^fd} <- :inet.getfd(inet) do
+      {:ok, %{listener: listener, inet: inet, pref: pref, iref: iref, port: port, fd: fd}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp started_as(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dict} ->
+        {Keyword.get(dict, :"$initial_call"), Keyword.get(dict, :"$ancestors")}
+
+      _ ->
+        :error
+    end
+  end
+
+  # Any message before `cancel` (another control line, a DOWN, the start
+  # result, a holder exit) is unexpected. Bounded by the watchdog.
+  defp await_cancel do
+    receive do
+      :cancel -> :ok
+      _ -> :error
+    end
+  end
+
+  # Kills exactly the verified listener process, then waits for exactly the
+  # four events of the moduledoc under one absolute deadline.
+  defp cancel(%{listener: listener, inet: inet} = held, starter, sref) do
+    failed = {:error, {:shutdown, {:failed_to_start_child, :listener, :killed}}}
+
+    want =
+      MapSet.new([
+        {:DOWN, held.pref, :process, listener, :killed},
+        {:DOWN, held.iref, :port, inet, :killed},
+        {:start_result, starter, failed},
+        {:DOWN, sref, :process, starter, :normal}
+      ])
+
+    with {:connected, ^listener} <- :erlang.port_info(inet, :connected),
+         deadline = System.monotonic_time(:millisecond) + @cancel_ms,
+         true <- Process.exit(listener, :kill),
+         :ok <- await_all(want, deadline),
+         :undefined <- :erlang.port_info(inet),
+         false <- Process.alive?(listener) do
+      for text <- ["owner down killed", "port down killed", "start failed listener killed"],
+          do: line(text)
+
+      :ok
+    end
+  end
+
+  # Every message in `want`, each once, and nothing else, each dequeued
+  # before `deadline`.
+  defp await_all(want, deadline) do
+    if MapSet.size(want) == 0 do
+      :ok
+    else
+      left = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      receive do
+        message ->
+          cond do
+            System.monotonic_time(:millisecond) >= deadline -> :incomplete
+            MapSet.member?(want, message) -> await_all(MapSet.delete(want, message), deadline)
+            true -> :error
+          end
+      after
+        left -> :incomplete
+      end
+    end
+  end
+
+  defp await_stop(holder) do
+    receive do
+      :stop -> stop_holder(holder)
+      _ -> owner_exit_unexpected()
+    end
+  end
+
+  defp owner_exit_unexpected do
+    line("owner_exit unexpected")
+    @refused
   end
 
   # Steps 1-5 of `run/0` up to the inert check, plus the observer and the
@@ -498,14 +719,60 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   end
 
   @doc false
+  # Called by `HeldListenSSL.listen/2` in the listener process before
+  # `OneShotSSL.listen/2`. `:ok` with no output unless this VM runs the
+  # `:owner_exit` mode; there, the final unchanged `Diagnostics.check/0`,
+  # immediately before the permit claim; see the moduledoc.
+  # On success it returns at once, with no output, so nothing but the return
+  # lies between the check and the claim; the success line is printed by
+  # `held_listen_returned/0`.
+  def held_listen_check do
+    case :persistent_term.get(@coordinator, nil) do
+      nil ->
+        :ok
+
+      _coordinator ->
+        case Diagnostics.check() do
+          :ok ->
+            :ok
+
+          _ ->
+            line("listener diagnostics refused")
+            {:error, :diagnostics_refused}
+        end
+    end
+  end
+
+  @doc false
+  # Called by `HeldListenSSL.listen/2` in the listener process once
+  # `OneShotSSL.listen/2` has returned (only after `held_listen_check/0`
+  # returned `:ok`): in the `:owner_exit` mode the deferred `listener
+  # diagnostics ok` line, otherwise nothing.
+  def held_listen_returned do
+    case :persistent_term.get(@coordinator, nil) do
+      nil -> :ok
+      _coordinator -> line("listener diagnostics ok")
+    end
+  end
+
+  @doc false
   # Called by `HeldListenSSL.listen/2` in the listener process right after a
   # successful `OneShotSSL.listen/2`, before it holds: the fixed `listen
-  # calls` counter line, then one line with the bound loopback port and this
-  # VM's OS PID (`:os.getpid/0`). Halts with status 3 if the socket is not
-  # bound on 127.0.0.1 with a nonzero port.
+  # calls` counter line, then, in the `:owner_exit` mode, the socket to the
+  # coordinator (which verifies and reports it; see the moduledoc), or else
+  # one line with the bound loopback port and this VM's OS PID
+  # (`:os.getpid/0`). Halts with status 3 if the socket is not bound on
+  # 127.0.0.1 with a nonzero port.
   def unpublished_bound(socket) do
     listen_calls()
 
+    case :persistent_term.get(@coordinator, nil) do
+      nil -> unpublished_line(socket)
+      coordinator -> send(coordinator, {:owner_held, self(), socket})
+    end
+  end
+
+  defp unpublished_line(socket) do
     with {:ok, {{127, 0, 0, 1}, port}} when is_integer(port) and port > 0 <-
            :ssl.sockname(socket),
          os_pid = List.to_string(:os.getpid()),
@@ -575,17 +842,23 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     @refused
   end
 
-  defp control(main), do: spawn(fn -> control_loop(main) end)
+  defp control(main, mode), do: spawn(fn -> control_loop(main, mode) end)
 
-  defp control_loop(main) do
+  # `cancel` is a control line only in the `:owner_exit` mode; in every other
+  # mode it is any other line and halts, as before that mode existed.
+  defp control_loop(main, mode) do
     case IO.gets(:stdio, "") do
       "release\n" ->
         send(main, :release)
-        control_loop(main)
+        control_loop(main, mode)
 
       "reinit\n" ->
         send(main, :reinit)
-        control_loop(main)
+        control_loop(main, mode)
+
+      "cancel\n" when mode == :owner_exit ->
+        send(main, :cancel)
+        control_loop(main, mode)
 
       "stop\n" ->
         send(main, :stop)
