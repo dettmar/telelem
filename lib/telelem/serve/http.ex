@@ -35,10 +35,15 @@ defmodule Telelem.Serve.HTTP.Writer do
   read may have replaced the conn the request started with), and every conn
   it gets back is put there. See `Telelem.Serve.HTTP`.
 
-    * `header/1`: once, with a fresh header set owned by the adapter, no
-      `before_send` hooks and no response cookies, then
-      `Plug.Conn.send_chunked(conn, 200)`. `{:ok, key}` only for a returned
-      conn in state `:chunked` with status 200.
+    * `header/2`: once. The call is counted first; then the request id must
+      be a `Telelem.Sandbox.Id` (`[A-Za-z0-9_-]{1,64}`), else
+      `{:error, :request_id}` with nothing sent (the counted call makes the
+      adapter abort; no status, body or replacement response follows).
+      Then a fresh header set owned by the adapter (the stream headers plus
+      exactly one `x-telelem-rid: <request id>`), no `before_send` hooks and
+      no response cookies, and `Plug.Conn.send_chunked(conn, 200)`.
+      `{:ok, key}` only for a returned conn in state `:chunked` with status
+      200.
     * `chunk/2`: only after a successful header and no failed call, only a
       non-empty binary (never the empty terminator chunk), one
       `Plug.Conn.chunk/2`. `{:ok, key}` only for a returned conn still in
@@ -51,30 +56,38 @@ defmodule Telelem.Serve.HTTP.Writer do
   """
   @behaviour Telelem.Serve.Requester.Writer
 
+  alias Telelem.Sandbox.Id
   alias Telelem.Serve.HTTP
 
   @impl true
-  def header(key) do
+  def header(key, request_id) do
     case HTTP.slot_begin(key) do
+      # Already counted, so an invalid id is an invoked call that sent nothing.
       {:ok, %{header: :not_called, calls: 1} = slot} ->
-        HTTP.slot_put(key, %{slot | header: :called})
-        conn = Plug.Conn.send_chunked(HTTP.stream_conn(slot.conn), 200)
-
-        case conn do
-          %Plug.Conn{state: :chunked, status: 200} ->
-            HTTP.slot_put(key, %{slot | conn: conn, header: :ok, ok_calls: 1})
-            {:ok, key}
-
-          %Plug.Conn{} ->
-            HTTP.slot_put(key, %{slot | conn: conn, header: :called})
-            {:error, :not_chunked}
-
-          _ ->
-            {:error, :not_chunked}
-        end
+        if Id.valid?(request_id),
+          do: send_header(key, slot, request_id),
+          else: {:error, :request_id}
 
       _ ->
         {:error, :state}
+    end
+  end
+
+  defp send_header(key, slot, request_id) do
+    HTTP.slot_put(key, %{slot | header: :called})
+    conn = Plug.Conn.send_chunked(HTTP.stream_conn(slot.conn, request_id), 200)
+
+    case conn do
+      %Plug.Conn{state: :chunked, status: 200} ->
+        HTTP.slot_put(key, %{slot | conn: conn, header: :ok, ok_calls: 1})
+        {:ok, key}
+
+      %Plug.Conn{} ->
+        HTTP.slot_put(key, %{slot | conn: conn, header: :called})
+        {:error, :not_chunked}
+
+      _ ->
+        {:error, :not_chunked}
     end
   end
 
@@ -186,7 +199,8 @@ defmodule Telelem.Serve.HTTP do
 
   Every response this module starts has its own exact header list
   (replacing whatever earlier plugs set), no `before_send` hooks and no
-  response cookies, and `connection: close`. No request ID header is sent.
+  response cookies, and `connection: close`. Only the stream response
+  carries a request id (below); no fixed response does.
 
     * **Fixed responses** (`responses/0`): one of a closed table of statuses
       and fixed JSON bodies, with `content-type: application/json`,
@@ -200,8 +214,15 @@ defmodule Telelem.Serve.HTTP do
       `:not_found` as an unknown path.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
-      does not compress it) and `connection: close`, no `content-length`, so
-      Bandit uses chunked transfer coding.
+      does not compress it), `connection: close` and exactly one
+      `x-telelem-rid` whose value is the `request_id` Requester hands the
+      writer (the `Telelem.Serve.Primary.Handle`'s gateway-generated id, the
+      receipt lookup key), checked with `Telelem.Sandbox.Id.valid?/1` before
+      anything is sent (an invalid id: abort, no status). No
+      `content-length`, so Bandit uses chunked transfer coding. The header
+      only correlates this response with its receipt: it says nothing about
+      completion, and a reader must still pass `Telelem.Receipts.Store`'s
+      tenant check.
 
   From the disposition:
 
@@ -317,7 +338,10 @@ defmodule Telelem.Serve.HTTP do
   def fixed_headers(code) when is_map_key(@responses, code),
     do: @fixed_headers ++ Map.get(@extra_headers, code, [])
 
-  @doc "The exact header list of the stream response."
+  @doc """
+  The fixed header list of the stream response; the writer appends exactly
+  one `{"x-telelem-rid", request_id}` after it.
+  """
   def stream_headers, do: @stream_headers
 
   # ── Plug ────────────────────────────────────────────────────────────────
@@ -582,8 +606,10 @@ defmodule Telelem.Serve.HTTP do
   end
 
   @doc false
-  # The conn the stream header is sent from: adapter-owned headers only.
-  def stream_conn(conn), do: owned(conn, @stream_headers)
+  # The conn the stream header is sent from: adapter-owned headers only, the
+  # request id (already checked by the writer) exactly once.
+  def stream_conn(conn, request_id),
+    do: owned(conn, @stream_headers ++ [{"x-telelem-rid", request_id}])
 
   defp owned(%Plug.Conn{} = conn, headers) do
     %{

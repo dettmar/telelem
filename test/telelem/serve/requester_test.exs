@@ -1,13 +1,14 @@
 defmodule Telelem.Serve.RequesterTest.Writer do
   @moduledoc false
   # A checked-in barrier writer. Every call is announced to the test as
-  # `{:writer, pid, call, ref}`. With `gate: true` it then blocks until the
-  # test answers `{:writer_reply, ref, reply}`; `reply` picks the result:
-  # `:ok`, `{:error, r}`, `:raise`, `:exit`, `:throw` or `:bad_shape`.
+  # `{:writer, pid, call, ref}` (`{:header, request_id}` or
+  # `{:chunk, bytes}`). With `gate: true` it then blocks until the test
+  # answers `{:writer_reply, ref, reply}`; `reply` picks the result: `:ok`,
+  # `{:error, r}`, `:raise`, `:exit`, `:throw` or `:bad_shape`.
   @behaviour Telelem.Serve.Requester.Writer
 
   @impl true
-  def header(st), do: call(st, :header)
+  def header(st, request_id), do: call(st, {:header, request_id})
 
   @impl true
   def chunk(st, bytes), do: call(st, {:chunk, bytes})
@@ -32,6 +33,13 @@ defmodule Telelem.Serve.RequesterTest.Writer do
       :bad_shape -> :ok
     end
   end
+end
+
+defmodule Telelem.Serve.RequesterTest.HeaderOneWriter do
+  @moduledoc false
+  # The writer shape before `header/2`: refused, never called.
+  def header(_st), do: raise("never called")
+  def chunk(_st, _bytes), do: raise("never called")
 end
 
 defmodule Telelem.Serve.RequesterTest do
@@ -86,7 +94,7 @@ defmodule Telelem.Serve.RequesterTest do
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
   alias Telelem.Serve.{Ingress, Primary, Requester, Tree}
   alias Telelem.Serve.Primary.Handle
-  alias Telelem.Serve.RequesterTest.Writer
+  alias Telelem.Serve.RequesterTest.{HeaderOneWriter, Writer}
   alias Telelem.Wire.Limits
 
   @moduletag :tmp_dir
@@ -97,6 +105,8 @@ defmodule Telelem.Serve.RequesterTest do
   @body ~s({"marker":"BODY-MARKER-a07d"})
   @tenant "local"
   @marker "data: [DONE]\n\n"
+  # The request id of every `start!/3` handle; `header/2` must get exactly it.
+  @rid "rq-test"
   @empty %{active: 0, specs: 0, supervisors: 0, workers: 0}
 
   setup %{tmp_dir: dir} do
@@ -251,6 +261,7 @@ defmodule Telelem.Serve.RequesterTest do
           {{NoSuchWriter, %{}}, [], :writer},
           {:nope, [], :writer},
           {{Enum, %{}}, [], :writer},
+          {{HeaderOneWriter, %{}}, [], :writer},
           {writer(me), [observe_ms: -1], :opts},
           {writer(me), [stream_grace_ms: 60_001], :opts},
           {writer(me), [controller: :name], :opts},
@@ -281,7 +292,7 @@ defmodule Telelem.Serve.RequesterTest do
 
     h = c.h
     assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    ref = assert_writer!(:header)
+    ref = assert_writer!({:header, @rid})
     sync!(c)
     refute_received {:att, {:telelem_wire_credit, _, _}}
     reply(ref, :ok)
@@ -326,7 +337,7 @@ defmodule Telelem.Serve.RequesterTest do
     h = c.h
 
     assert att!(c, fn -> Handoff.transfer(h, "abc") end) == :ok
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, "abc"}), :ok)
     assert_receive {:att, {:telelem_wire_credit, ^h, 3}}, @t
     assert att!(c, fn -> Handoff.transfer(h, "de") end) == :ok
@@ -358,7 +369,7 @@ defmodule Telelem.Serve.RequesterTest do
       elect!(c)
       h = c.h
       assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-      reply(assert_writer!(:header), how)
+      reply(assert_writer!({:header, @rid}), how)
 
       assert_receive {:result, _, {:aborted, {:header, ^why}, ev, _} = res}, @t
       safe!(res)
@@ -379,7 +390,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    ref = assert_writer!(:header)
+    ref = assert_writer!({:header, @rid})
     wait_until!(c.d)
     reply(ref, :ok)
 
@@ -419,7 +430,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, "c1"}), :ok)
     assert_receive {:att, {:telelem_wire_credit, ^h, 2}}, @t
     finish(c, :term)
@@ -450,7 +461,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     finish(c, :term)
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     ref = assert_writer!({:chunk, @marker})
     assert_receive {:finish, :ok}, @t
 
@@ -485,7 +496,7 @@ defmodule Telelem.Serve.RequesterTest do
     h = c.h
     hm = Process.monitor(h)
     finish(c, :term)
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     ref = assert_writer!({:chunk, @marker})
     assert_receive {:finish, :ok}, @t
     :ok = :sys.suspend(h)
@@ -508,7 +519,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     finish(c, :term)
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, @marker}), {:error, :closed})
     assert_receive {:result, _, {:aborted, {:terminal, :failed}, ev, _} = res}, @t
     safe!(res)
@@ -575,7 +586,7 @@ defmodule Telelem.Serve.RequesterTest do
     serve!(c, writer(self(), true, %{secret: wm}))
     elect!(c)
     finish(c, {:usage, om})
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, @marker}), :ok)
     assert_receive {:result, _, {:complete, ev, pv} = res}, @t
     assert_receive {:finish, :ok}, @t
@@ -591,7 +602,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, "c1"}), :ok)
     assert_receive {:att, {:telelem_wire_credit, ^h, 2}}, @t
     Process.exit(c.att, {:shutdown, rm})
@@ -663,7 +674,7 @@ defmodule Telelem.Serve.RequesterTest do
     # A valid terminal for exactly D, keyed by the real coordinator, which has
     # no terminal: it answers {:error, :no_terminal} and sends no outcome.
     send(c.req, {:telelem_handoff, h, {:terminal, @marker, c.d}})
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     ref = assert_writer!({:chunk, @marker})
     t0 = now()
     reply(ref, :ok)
@@ -700,7 +711,7 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
     finish(c, :term)
-    reply(assert_writer!(:header), :ok)
+    reply(assert_writer!({:header, @rid}), :ok)
     reply(assert_writer!({:chunk, @marker}), :ok)
     assert_receive {:on_event_outcome, ^h}, @t
     assert Enum.any?(mailbox(c.req), &match?({:telelem_handoff, ^h, {:done, :term}}, &1))
@@ -783,7 +794,7 @@ defmodule Telelem.Serve.RequesterTest do
     on_exit(fn -> Process.exit(h, :kill) end)
 
     handle = %Handle{
-      request_id: "rq-test",
+      request_id: @rid,
       handoff: h,
       guard: idle(),
       owner: att,

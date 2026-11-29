@@ -153,6 +153,14 @@ defmodule Telelem.Serve.HTTPTest do
       through `Telelem.Serve.HTTP.serve/3` (the same code as `call/2` with
       the requester entry point injected), and scripted dispositions for
       the inconsistent cases.
+    * **Correlation (partial write).** Real `Ingress.prepare/3` through the
+      pipeline's body read, a real Handoff with the one-primary grant on
+      the setup's real authority and receipts in the real
+      `Telelem.Receipts.Store`, the handle carrying exactly the prepared
+      gateway id. The one `x-telelem-rid` taken from the transport bytes
+      reads that receipt after the winner's cancel notification (published
+      before it). This is not a listener, `Telelem.Serve.Primary`, the
+      guarded owner or a dial: the attempt is the cooperative test actor.
     * **Slot.** A no-I/O `Plug.Conn.Adapter` (`HTTPTest.Adapter`) whose
       payload generation shows which conn every call used.
 
@@ -168,12 +176,13 @@ defmodule Telelem.Serve.HTTPTest do
 
   alias Telelem.{Handoff, Instance}
   alias Telelem.Ops.{Context, MemoryStore}
-  alias Telelem.Receipts.Store
+  alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
   alias Telelem.Serve.{HTTP, Ingress, Primary, Requester, Tree}
   alias Telelem.Serve.HTTP.Aborted
   alias Telelem.Serve.HTTPTest.{Adapter, ReadTimeout, Transport}
+  alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Wire.Limits
 
@@ -188,6 +197,14 @@ defmodule Telelem.Serve.HTTPTest do
   @path "/v1/chat/completions"
   @marker "data: [DONE]\n\n"
   @sentinel {:plug_conn, :sent}
+  # The request id of `handoff_pipeline/2` and the scripted header calls.
+  @rid "rq-http"
+  @reader %{
+    tenant_id: @tenant,
+    subject_id: "operator",
+    mode: :sandbox,
+    permissions: [:receipt_read]
+  }
 
   setup %{tmp_dir: dir} do
     isup =
@@ -361,24 +378,35 @@ defmodule Telelem.Serve.HTTPTest do
     {status, headers, body} = split(out)
     assert status == "HTTP/1.1 200 OK"
     # Bandit adds only vary (compression negotiation; no-transform keeps the
-    # body identity) and the chunked coding; no content-length, no request id.
+    # body identity) and the chunked coding; no content-length. The handle's
+    # request id is the one x-telelem-rid.
     assert headers -- [{"vary", "accept-encoding"}] ==
-             Enum.sort(HTTP.stream_headers() ++ [{"transfer-encoding", "chunked"}])
+             Enum.sort(
+               HTTP.stream_headers() ++
+                 [{"x-telelem-rid", @rid}, {"transfer-encoding", "chunked"}]
+             )
+
+    assert count(out, "\r\nx-telelem-rid: ") == 1
 
     assert body == "2\r\nc1\r\n" <> chunk(@marker) <> "0\r\n\r\n"
     assert count(out, "0\r\n\r\n") == 1
     refute out =~ @auth
   end
 
-  test "partial: a failed data write aborts with the sentinel; no terminator, no status, no write after the failure",
+  test "partial: a failed data write aborts with the sentinel; no terminator, no status, no write after the failure; the sole x-telelem-rid reads its receipt",
        ctx do
     sock = Transport.new([@body], [:ok, :ok, {:error, :closed}])
-    c = handoff_pipeline(ctx, sock)
+    c = receipt_pipeline(ctx, sock)
     h = c.h
     elect!(c)
     assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
     assert_receive {:att, {:telelem_wire_credit, ^h, 2}}, @t
     assert att!(c, fn -> Handoff.transfer(h, "c2") end) == :ok
+
+    # The failed write's one cancel ends the request. Handoff publishes the
+    # terminal record before it tells the requester, and only then cancels
+    # the winner, so once this notification is here the receipt is too.
+    assert_receive {:att, {:telelem_handoff, ^h, {:cancel, :write_failed}}}, @t
     assert_receive {:pipeline, res, keys}, @t
     assert {:error, %Aborted{message: "telelem response aborted"} = e} = res
     assert Enum.sort(Map.keys(e)) == [:__exception__, :__struct__, :message]
@@ -386,8 +414,53 @@ defmodule Telelem.Serve.HTTPTest do
 
     log = Transport.log(sock)
     assert [{:ok, _}, {:ok, _}, {{:error, :closed}, _}] = log.sends
-    {"HTTP/1.1 200 OK", _, body} = split(log.out)
+    {"HTTP/1.1 200 OK", headers, body} = split(log.out)
     assert body == "2\r\nc1\r\n"
+    refute log.out =~ @marker
+    refute log.out =~ "0\r\n\r\n"
+    # No credit for the failed write (a round trip flushes the actor first).
+    assert att!(c, fn -> :ok end) == :ok
+    refute_received {:att, {:telelem_wire_credit, _, _}}
+
+    # The one x-telelem-rid on the wire is the prepared gateway id.
+    assert [rid] = for({"x-telelem-rid", v} <- headers, do: v)
+    assert count(log.out, "\r\nx-telelem-rid: ") == 1
+    assert rid == c.rid
+
+    # Read with it: one dispatch and one commit, complete evidence of an
+    # incomplete outcome (completeness is not success).
+    assert {:ok, %Receipt{} = r} = Store.lookup(ctx.store, @reader, rid)
+    assert %{tenant_id: @tenant, request_id: ^rid} = r
+    assert %{completeness: :complete, gaps: [], observed_outcome: :incomplete} = r
+    assert Enum.map(r.events, & &1.kind) == [:ingress, :dispatch, :commit, :terminal]
+
+    # A permitted reader of another tenant gets exactly what a missing id gets.
+    foreign = %{@reader | tenant_id: "other"}
+    assert Store.lookup(ctx.store, foreign, rid) == {:error, :not_found}
+    assert Store.lookup(ctx.store, @reader, "never-issued") == {:error, :not_found}
+  end
+
+  test "an invalid request id is a counted header call that sends nothing: abort, no status, no body, no replacement response",
+       ctx do
+    for bad <- [nil, "", "rq id", "rq\r\nx-injected: 1", String.duplicate("a", 65), :rq] do
+      # `:no_write` after a writer call: only the count makes this an abort
+      # (with no call counted it would be a fixed 502).
+      runner = fn _cfg, _auth, rd, {w, st}, _o ->
+        {:ok, _} = rd.(4096, 1_000)
+        {:error, :request_id} = w.header(st, bad)
+        # No header succeeded, so no chunk is written either.
+        {:error, :state} = w.chunk(st, "x")
+        {:no_write, :handoff_down, %{}, %{}}
+      end
+
+      sock = Transport.new([@body])
+      res = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
+      assert {:error, %Aborted{message: "telelem response aborted"}} = res, inspect(bad)
+      log = Transport.log(sock)
+      assert log.sends == [], inspect(bad)
+      assert log.out == ""
+      assert slot_keys() == []
+    end
   end
 
   test "ambiguous header: the header send fails; abort with no byte and no error status", ctx do
@@ -416,18 +489,18 @@ defmodule Telelem.Serve.HTTPTest do
 
     header_only = fn _cfg, _auth, rd, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
-      {:ok, _} = w.header(st)
+      {:ok, _} = w.header(st, @rid)
       complete
     end
 
     no_write_after = fn _cfg, _auth, rd, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
-      {:ok, _} = w.header(st)
+      {:ok, _} = w.header(st, @rid)
       {:no_write, :handoff_down, %{}, %{}}
     end
 
     unread = fn _cfg, _auth, _rd, {w, st}, _o ->
-      {:ok, st} = w.header(st)
+      {:ok, st} = w.header(st, @rid)
       {:ok, _} = w.chunk(st, @marker)
       complete
     end
@@ -461,13 +534,13 @@ defmodule Telelem.Serve.HTTPTest do
     # rejected by the call count alone.
     header_only = fn _cfg, _auth, rd, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
-      {:ok, _} = w.header(st)
+      {:ok, _} = w.header(st, @rid)
       {:complete, %{header: :ok, terminal: :written, chunks: -1}, %{}}
     end
 
     header_marker = fn _cfg, _auth, rd, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
-      {:ok, st} = w.header(st)
+      {:ok, st} = w.header(st, @rid)
       {:ok, _} = w.chunk(st, @marker)
       {:complete, %{header: :ok, terminal: :written, chunks: -1}, %{}}
     end
@@ -496,7 +569,7 @@ defmodule Telelem.Serve.HTTPTest do
         ] do
       runner = fn _cfg, _auth, rd, {w, st}, _o ->
         {:ok, _} = rd.(4096, 1_000)
-        {:ok, st} = w.header(st)
+        {:ok, st} = w.header(st, @rid)
         {:ok, _} = w.chunk(st, @marker)
         {:aborted, why, ev, %{}}
       end
@@ -541,7 +614,7 @@ defmodule Telelem.Serve.HTTPTest do
           {fn _, _, _, _, _ -> :unknown end, :internal},
           {fn _, _, rd, {w, st}, _ ->
              {:ok, _} = rd.(4096, 1_000)
-             {:ok, _} = w.header(st)
+             {:ok, _} = w.header(st, @rid)
              raise "after header"
            end, :abort}
         ] do
@@ -660,7 +733,7 @@ defmodule Telelem.Serve.HTTPTest do
 
     runner = fn _cfg, _auth, rd, {w, st}, _o ->
       {:ok, _} = rd.(4096, 500)
-      {:ok, st} = w.header(st)
+      {:ok, st} = w.header(st, @rid)
       {:ok, st} = w.chunk(st, "x")
       {:ok, _} = w.chunk(st, @marker)
       {:complete, %{header: :ok, terminal: :written, chunks: 1}, %{}}
@@ -670,7 +743,8 @@ defmodule Telelem.Serve.HTTPTest do
     done = HTTP.serve(conn, ctx.opts, runner)
     assert %Plug.Conn{state: :chunked, status: 200} = done
     assert_receive {:adapter, :send_chunked, 1, 200, headers}
-    assert headers == HTTP.stream_headers()
+    # The earlier plug's x-request-id is gone; the adapter's own id is added once.
+    assert headers == HTTP.stream_headers() ++ [{"x-telelem-rid", @rid}]
     assert_receive {:adapter, :chunk, 2, "x"}
     assert_receive {:adapter, :chunk, 3, @marker}
     refute_received {:adapter, :chunk, _, ""}
@@ -816,7 +890,7 @@ defmodule Telelem.Serve.HTTPTest do
     # send_resp; nothing else is added and no request id is sent.
     want = HTTP.fixed_headers(code) ++ [{"content-length", "#{byte_size(body)}"}]
     assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
-    refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" end)
+    refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" or k == "x-telelem-rid" end)
   end
 
   defp undate(out) do
@@ -831,26 +905,64 @@ defmodule Telelem.Serve.HTTPTest do
   # A pipeline process whose runner starts a real Handoff (requester: that
   # process), reads the body once and runs the real `Requester.serve/3`.
   defp handoff_pipeline(ctx, sock) do
-    test = self()
-    att = actor()
     d = now() + 5_000
-    a = ctx.auth
-    {guard, witness} = {idle(), idle()}
 
-    runner = fn _cfg, _auth, rd, writer, ropts ->
+    start_pipeline!(ctx, sock, fn _cfg, _auth, rd ->
       {:ok, @body} = rd.(4096, 1_000)
 
       {:ok, h} =
         Handoff.start(
           requester: self(),
           attempts: [:primary],
-          admission_authority: a,
+          admission_authority: ctx.auth,
           terminal_deadline: d,
           terminal_ack: true
         )
 
+      {h, @rid, d}
+    end)
+  end
+
+  # The same, with the serving evidence path: real `Ingress.prepare/3`
+  # (authentication, route, the body through this adapter's reader), a
+  # real Handoff with the one-primary grant on the setup's real authority
+  # (`@instance_units`, which it can admit; Primary's `@units` it denies)
+  # and receipts in the setup's real Store, and a handle whose `request_id`
+  # is exactly the prepared gateway id the receipts are keyed by.
+  defp receipt_pipeline(ctx, sock) do
+    start_pipeline!(ctx, sock, fn cfg, auth, rd ->
+      {:ok, %Prepared{} = p} = Ingress.prepare(cfg.ingress, auth, rd)
+      {:ok, meta} = Handoff.receipt_meta(p)
+
+      {:ok, h} =
+        Handoff.start(
+          requester: self(),
+          attempts: [:primary],
+          admission_authority: cfg.authority,
+          terminal_deadline: p.deadline_ms,
+          terminal_ack: true,
+          coordinator_grant: {:one_primary, @instance_units},
+          receipts: [store: cfg.store, producer: cfg.producer, store_mode: :sandbox, meta: meta]
+        )
+
+      {h, p.gateway_id, p.deadline_ms}
+    end)
+  end
+
+  # Runs the pinned pipeline in its own process. `start` runs there (after
+  # the HTTP checks, as the requester) and returns the coordinator, the
+  # request id and D; then the real `Requester.serve/3` runs with a handle
+  # of exactly those. The attempt actor is the credit owner.
+  defp start_pipeline!(ctx, sock, start) do
+    test = self()
+    att = actor()
+    {guard, witness} = {idle(), idle()}
+
+    runner = fn cfg, auth, rd, writer, ropts ->
+      {h, rid, d} = start.(cfg, auth, rd)
+
       handle = %Handle{
-        request_id: "rq-http",
+        request_id: rid,
         handoff: h,
         guard: guard,
         owner: att,
@@ -859,7 +971,7 @@ defmodule Telelem.Serve.HTTPTest do
         deadline_ms: d
       }
 
-      send(test, {:handle, h})
+      send(test, {:handle, h, rid, d})
       Requester.serve(handle, writer, ropts)
     end
 
@@ -874,9 +986,9 @@ defmodule Telelem.Serve.HTTPTest do
       end)
 
     on_exit(fn -> Process.exit(pid, :kill) end)
-    assert_receive {:handle, h}, @t
+    assert_receive {:handle, h, rid, d}, @t
     on_exit(fn -> Process.exit(h, :kill) end)
-    %{h: h, att: att, d: d, sock: sock}
+    %{h: h, att: att, d: d, rid: rid, sock: sock}
   end
 
   # A response-owner process: runs one function on request, reports its
@@ -901,10 +1013,13 @@ defmodule Telelem.Serve.HTTPTest do
     {res, keys}
   end
 
+  # `deadline:` is required with a coordinator grant (it reserves on attach
+  # and authorizes on begin_dispatch) and only bounds the waits without one.
   defp elect!(c) do
     h = c.h
-    assert {:ok, _} = att!(c, fn -> Handoff.attach(h, :primary) end)
-    assert att!(c, fn -> Handoff.begin_dispatch(h, :primary) end) == :ok
+    d = c.d
+    assert {:ok, _} = att!(c, fn -> Handoff.attach(h, :primary, deadline: d) end)
+    assert att!(c, fn -> Handoff.begin_dispatch(h, :primary, deadline: d) end) == :ok
     assert att!(c, fn -> Handoff.ready(h, :primary) end) == :release
   end
 
