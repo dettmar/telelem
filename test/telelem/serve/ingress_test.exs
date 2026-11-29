@@ -284,6 +284,42 @@ defmodule Telelem.Serve.IngressTest do
       assert_received {:authenticate, :cred}
       refute_side_effects([:store, :body, :id])
     end
+
+    test "authenticate/2 refuses the same (#{label}): one callback, no clock, store or ID", t do
+      {:ok, agent} = Agent.start_link(fn -> {0, %{}} end)
+
+      c =
+        cfg(t,
+          authenticate: auth_returning(t, unquote(result)),
+          clock: {ScriptedClock, {t.clock, agent, t.me}}
+        )
+
+      assert Ingress.authenticate(c, :cred) == {:error, :unauthenticated}
+      assert_received {:authenticate, :cred}
+      refute_received {:authenticate, _}
+      refute_received {:clock_read, _}
+      refute_side_effects([:store, :id])
+    end
+  end
+
+  test "authenticate/2 returns exactly the callback's checked principal; anything but an intact config is refused without a callback",
+       t do
+    {:ok, agent} = Agent.start_link(fn -> {0, %{}} end)
+    p = principal("other", :serving, [:receipt_read])
+    c = cfg(t, authenticate: auth_returning(t, fn -> {:ok, p} end))
+    c = %{c | clock: {ScriptedClock, {t.clock, agent, t.me}}}
+
+    # No mode, permission or tenant decision: that is the caller's.
+    assert Ingress.authenticate(c, %{opaque: :input}) == {:ok, p}
+    assert_received {:authenticate, %{opaque: :input}}
+    refute_received {:clock_read, _}
+    refute_side_effects([:store, :id])
+
+    for bad <- [%{c | max_attempts: 2}, %{c | authenticate: nil}, %{route_id: "chat"}, nil] do
+      assert Ingress.authenticate(bad, :cred) == {:error, :invalid_config}
+    end
+
+    refute_received {:authenticate, _}
   end
 
   test "principal without :dispatch is refused before the store and the body", t do

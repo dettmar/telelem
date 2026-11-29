@@ -73,7 +73,8 @@ defmodule Telelem.Serve.HTTPTest.Adapter do
     payload = %{test: test, gen: 0, reads: reads}
     path = Keyword.get(opts, :path, "/v1/chat/completions")
     uri = %URI{scheme: "http", host: "h", port: 80, path: path, query: nil}
-    Plug.Conn.Adapter.conn({__MODULE__, payload}, "POST", uri, {127, 0, 0, 1}, headers)
+    method = Keyword.get(opts, :method, "POST")
+    Plug.Conn.Adapter.conn({__MODULE__, payload}, method, uri, {127, 0, 0, 1}, headers)
   end
 
   defp next(p), do: %{p | gen: p.gen + 1}
@@ -163,6 +164,17 @@ defmodule Telelem.Serve.HTTPTest do
       guarded owner or a dial: the attempt is the cooperative test actor.
     * **Slot.** A no-I/O `Plug.Conn.Adapter` (`HTTPTest.Adapter`) whose
       payload generation shows which conn every call used.
+    * **Receipt read (opt-in GET).** The partial-stream case reads its own
+      `x-telelem-rid` back through `{HTTP, opts}` on the same options (the
+      same pinned store), in a traced response owner: no `Store.lookup/3`
+      before authentication and authorization, exactly one (pinned pid,
+      original principal) per authorized read, no `Requester.run/5`, no
+      `Plug.Conn.read_body/2`, no receive after the head. Foreign and
+      missing ids under the same authorized foreign principal are
+      byte-identical 404s. Separate cases cover the disabled default,
+      framing, raw-path matching, stale/dead and suspended pins, replies the
+      real store never gives (a fake reply process in hand-built options)
+      and the closed JSON shape.
 
   The recorded bytes are what Bandit handed to the transport module, not
   evidence of TCP/TLS behaviour, framing on a real socket or peer receipt.
@@ -176,7 +188,7 @@ defmodule Telelem.Serve.HTTPTest do
 
   alias Telelem.{Handoff, Instance}
   alias Telelem.Ops.{Context, MemoryStore}
-  alias Telelem.Receipts.{Receipt, Store}
+  alias Telelem.Receipts.{Receipt, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
   alias Telelem.Serve.{HTTP, Ingress, Primary, Requester, Tree}
@@ -205,6 +217,14 @@ defmodule Telelem.Serve.HTTPTest do
     mode: :sandbox,
     permissions: [:receipt_read]
   }
+  # The opt-in receipt route, and the auth inputs the setup's authentication
+  # callback maps to principals (anything else is refused).
+  @prefix "/v1/receipts"
+  @read_auth "Bearer READ-MARKER-5d2e"
+  @foreign_auth "Bearer FOREIGN-MARKER-0b7a"
+  @serving_auth "Bearer SERVING-MARKER-e4f1"
+  @seeded "rq-seeded"
+  @seeded_dep "depMARKER77"
 
   setup %{tmp_dir: dir} do
     isup =
@@ -226,7 +246,13 @@ defmodule Telelem.Serve.HTTPTest do
     {bindings, target} = bindings!(dir)
     ctx = %{auth: auth, root: root, store: store, routes: routes, bindings: bindings}
     {:ok, cfg} = Primary.config(cfg_opts(ctx))
-    Map.merge(ctx, %{target: target, cfg: cfg, opts: HTTP.init(primary: cfg, path: @path)})
+
+    Map.merge(ctx, %{
+      target: target,
+      cfg: cfg,
+      opts: HTTP.init(primary: cfg, path: @path),
+      ropts: HTTP.init(primary: cfg, path: @path, receipts: @prefix)
+    })
   end
 
   # ── Real Primary through the pinned pipeline ────────────────────────────
@@ -438,6 +464,64 @@ defmodule Telelem.Serve.HTTPTest do
     foreign = %{@reader | tenant_id: "other"}
     assert Store.lookup(ctx.store, foreign, rid) == {:error, :not_found}
     assert Store.lookup(ctx.store, @reader, "never-issued") == {:error, :not_found}
+
+    # The same id over the opt-in GET route of the very plug options the
+    # stream ran under (`ctx.ropts`: the same Primary.Config, so the same
+    # pinned store), in a traced response owner. Nothing reaches the store
+    # before authorization: no header, a refused credential, a principal
+    # without :receipt_read, a :serving principal.
+    o = owner!()
+    tr = trace!(o, [{Store, :lookup, 3}, {Requester, :run, 5}, {Plug.Conn, :read_body, 2}])
+
+    for {auth, code} <- [
+          {nil, :unauthenticated},
+          {"Bearer nope", :unauthenticated},
+          {@auth, :forbidden},
+          {@serving_auth, :forbidden}
+        ] do
+      assert_fixed!(get!(o, ctx.ropts, get_head(rpath(rid), auth: auth)), code, :receipt)
+    end
+
+    assert traced(tr, o) == []
+
+    # One lookup, on exactly the pinned store, with exactly the principal
+    # the callback returned; no Requester, body read, slot or writer.
+    out = get!(o, ctx.ropts, get_head(rpath(rid)))
+    assert [{Store, :lookup, [store, principal, ^rid]}] = traced(tr, o)
+    assert store === ctx.store and store === ctx.cfg.store
+    assert principal === principal!(@read_auth)
+    assert_received {:authenticate, @read_auth}
+
+    {"HTTP/1.1 200 OK", headers, body} = split(out)
+    want = HTTP.receipt_headers() ++ [{"content-length", "#{byte_size(body)}"}]
+    assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
+    refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" or k == "x-telelem-rid" end)
+
+    assert body ==
+             ~s({"request_id":"#{rid}","completeness":"complete","gaps":[],) <>
+               ~s("observed_outcome":"incomplete","exposure":"#{r.exposure}","usage":"unknown"})
+
+    assert body |> JSON.decode!() |> Map.keys() |> Enum.sort() ==
+             ~w(completeness exposure gaps observed_outcome request_id usage)
+
+    for x <- [~s("#{@tenant}"), "operator", "reader", "caller", "MARKER", @body, ctx.target.host],
+        do: refute(out =~ x, x)
+
+    # An authorized reader of another tenant: the stream's id and a missing
+    # id give byte-identical 404s (each one lookup with that principal), the
+    # same bytes as an unknown path on the disabled route.
+    foreign = get!(o, ctx.ropts, get_head(rpath(rid), auth: @foreign_auth))
+    missing = get!(o, ctx.ropts, get_head(rpath("never-issued"), auth: @foreign_auth))
+    fp = principal!(@foreign_auth)
+
+    assert [{Store, :lookup, [s1, ^fp, ^rid]}, {Store, :lookup, [s2, ^fp, "never-issued"]}] =
+             traced(tr, o)
+
+    assert s1 === ctx.store and s2 === ctx.store
+    assert_fixed!(foreign, :not_found, :receipt)
+    assert undate(foreign) == undate(missing)
+    assert undate(foreign) == undate(get!(o, ctx.opts, get_head(rpath(rid))))
+    assert traced(tr, o) == []
   end
 
   test "an invalid request id is a counted header call that sends nothing: abort, no status, no body, no replacement response",
@@ -779,9 +863,17 @@ defmodule Telelem.Serve.HTTPTest do
         end
 
       assert HTTP.fixed_headers(code) == base ++ extra, inspect(code)
+      assert HTTP.fixed_headers(code, :primary) == base ++ extra, inspect(code)
+
+      receipt_extra =
+        if code == :method_not_allowed, do: [{"allow", "GET"}], else: extra
+
+      assert HTTP.fixed_headers(code, :receipt) == base ++ receipt_extra, inspect(code)
     end
 
+    assert HTTP.receipt_headers() == base
     assert_raise FunctionClauseError, fn -> HTTP.fixed_headers(:nope) end
+    assert_raise FunctionClauseError, fn -> HTTP.fixed_headers(:nope, :receipt) end
 
     for p <- ["", "/", "v1", "/v1/", "//v1", "/v1//x", "/v1/./x", "/v1/../x", "/v1/%2e", "/v1 x"] do
       assert_raise ArgumentError, fn -> HTTP.init(primary: ctx.cfg, path: p) end
@@ -808,6 +900,408 @@ defmodule Telelem.Serve.HTTPTest do
     assert_raise Aborted, fn -> HTTP.serve(%{conn | state: :sent}, ctx.opts, nil) end
     assert_received @sentinel
     refute_received {:adapter, _, _, _, _, _}
+  end
+
+  # ── Receipt read: opt-in GET route ──────────────────────────────────────
+
+  test "receipt route disabled by default: an unknown path, no authentication, no store; control: the opted-in route reads it",
+       ctx do
+    seed!(ctx, @seeded)
+    assert ctx.opts.receipts == nil
+    o = owner!()
+    tr = trace!(o, [{Store, :lookup, 3}, {Ingress, :authenticate, 2}])
+
+    outs =
+      for h <- [get_head(rpath(@seeded)), head(cl: 0, path: rpath(@seeded))] do
+        out = get!(o, ctx.opts, h)
+        assert_fixed!(out, :not_found)
+        undate(out)
+      end
+
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+
+    # Control: the same request on the opted-in options. Query ignored.
+    for path <- [rpath(@seeded), rpath(@seeded) <> "?request_id=other&x=1"] do
+      out = get!(o, ctx.ropts, get_head(path))
+      assert {"HTTP/1.1 200 OK", _, body} = split(out)
+
+      assert body ==
+               ~s({"request_id":"#{@seeded}","completeness":"complete","gaps":[],) <>
+                 ~s("observed_outcome":"done","exposure":"none","usage":"unknown"})
+
+      refute out =~ @seeded_dep
+    end
+
+    assert [
+             {Ingress, :authenticate, [_, @read_auth]},
+             {Store, :lookup, [_, _, @seeded]},
+             {Ingress, :authenticate, [_, @read_auth]},
+             {Store, :lookup, [_, _, @seeded]}
+           ] = traced(tr, o)
+
+    # The disabled route's 404 is the fixed one every 404 shares.
+    foreign = get!(o, ctx.ropts, get_head(rpath(@seeded), auth: @foreign_auth))
+    assert Enum.uniq([undate(foreign) | outs]) == [undate(foreign)]
+  end
+
+  test "receipt route framing: method, expect, transfer-encoding, any announced body and the authorization header are refused before authentication; no read, no store",
+       ctx do
+    seed!(ctx, @seeded)
+    o = owner!()
+    tr = trace!(o, [{Store, :lookup, 3}, {Ingress, :authenticate, 2}, {Requester, :run, 5}])
+    p = rpath(@seeded)
+
+    cases = [
+      {get_head(p, version: "HTTP/1.0"), :version_not_supported},
+      {get_head(p, method: "POST", cl: 0), :method_not_allowed},
+      {get_head(p, method: "POST", cl: byte_size(@body)), :method_not_allowed},
+      {get_head(p, method: "PUT"), :method_not_allowed},
+      {get_head(p, method: "DELETE"), :method_not_allowed},
+      {get_head(p, extra: [{"expect", "100-continue"}]), :expectation_failed},
+      {get_head(p, extra: [{"transfer-encoding", "chunked"}]), :bad_request},
+      {get_head(p, cl: 5), :bad_request},
+      {get_head(p, cl: 1), :bad_request},
+      # Bandit accepts a list of equal values; the plug does not.
+      {get_head(p, cl: "0, 0"), :bad_request},
+      {get_head(p, cl: String.duplicate("0", 17)), :bad_request},
+      {get_head(p, auth: nil), :unauthenticated},
+      {get_head(p, extra: [{"authorization", @read_auth}]), :unauthenticated}
+    ]
+
+    for {req, code} <- cases do
+      out = get!(o, ctx.ropts, req)
+      assert_fixed!(out, code, :receipt)
+      # Literal wire lines, independent of `fixed_headers/2`.
+      assert out =~ "\r\nallow: GET\r\n" == (code == :method_not_allowed), inspect(code)
+      refute out =~ "\r\nallow: POST\r\n"
+      assert out =~ "\r\nwww-authenticate: Bearer\r\n" == (code == :unauthenticated)
+      refute out =~ "MARKER"
+    end
+
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+
+    # Controls: absent, "0" and a 16-digit zero content-length all reach
+    # authentication and exactly one lookup each.
+    for cl <- [nil, 0, String.duplicate("0", 16)] do
+      out = get!(o, ctx.ropts, get_head(p, cl: cl))
+      assert {"HTTP/1.1 200 OK", _, _} = split(out)
+    end
+
+    assert [
+             {Ingress, :authenticate, _},
+             {Store, :lookup, _},
+             {Ingress, :authenticate, _},
+             {Store, :lookup, _},
+             {Ingress, :authenticate, _},
+             {Store, :lookup, _}
+           ] = traced(tr, o)
+
+    for _ <- 1..3, do: assert_received({:authenticate, @read_auth})
+    refute_received {:authenticate, _}
+
+    # The primary route keeps its own 405 (allow: POST).
+    out = get!(o, ctx.ropts, get_head(@path))
+    assert_fixed!(out, :method_not_allowed)
+    assert out =~ "\r\nallow: POST\r\n"
+
+    # Two content-length headers never reach a plug under pinned Bandit (it
+    # refuses them itself); the plug refuses them too (no-I/O adapter).
+    test = self()
+    runner = fn _, _, _, _, _ -> send(test, :runner_called) end
+
+    for hs <- [[{"content-length", "0"}, {"content-length", "0"}], [{"content-length", ""}]] do
+      headers = [{"host", "h"} | hs] ++ [{"authorization", @read_auth}]
+      conn = Adapter.conn(test, [], headers, path: p, method: "GET")
+      assert %Plug.Conn{state: :sent} = HTTP.serve(conn, ctx.ropts, runner)
+      assert_receive {:adapter, :send_resp, 0, 400, sent_headers, body}
+
+      assert {sent_headers, {400, body}} ==
+               {HTTP.fixed_headers(:bad_request, :receipt), HTTP.responses().bad_request}
+    end
+
+    refute_received {:adapter, :read, _, _}
+    refute_received :runner_called
+    refute_received {:authenticate, _}
+  end
+
+  test "receipt route paths: raw request_path only; malformed paths are 404 before authentication, malformed ids 404 after authorization; never a lookup",
+       ctx do
+    seed!(ctx, @seeded)
+    o = owner!()
+    tr = trace!(o, [{Store, :lookup, 3}, {Ingress, :authenticate, 2}])
+
+    # Not the receipt route: no authentication.
+    unrouted = [
+      @prefix,
+      @prefix <> "/",
+      @prefix <> "//" <> @seeded,
+      rpath(@seeded) <> "/",
+      rpath(@seeded) <> "/x",
+      @prefix <> "x/" <> @seeded,
+      "/v1/receipt/" <> @seeded,
+      "/v1/%72eceipts/" <> @seeded,
+      "/V1/receipts/" <> @seeded
+    ]
+
+    outs1 =
+      for path <- unrouted do
+        out = get!(o, ctx.ropts, get_head(path))
+        assert_fixed!(out, :not_found)
+        undate(out)
+      end
+
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+
+    # The receipt route with a segment that is not an id: authenticated and
+    # authorized first, then 404, never decoded, never looked up. The query
+    # is not a fallback.
+    bad_ids = [
+      "%72q-seeded",
+      "rq%2Dseeded",
+      "rq-seeded%00",
+      "rq.seeded",
+      "rq~seeded",
+      String.duplicate("a", 65),
+      "bad%20?request_id=" <> @seeded
+    ]
+
+    outs2 =
+      for seg <- bad_ids do
+        out = get!(o, ctx.ropts, get_head(rpath(seg)))
+        assert_fixed!(out, :not_found, :receipt)
+        undate(out)
+      end
+
+    calls = traced(tr, o)
+    assert length(calls) == length(bad_ids)
+    assert Enum.all?(calls, &match?({Ingress, :authenticate, [_, @read_auth]}, &1))
+    assert length(Enum.uniq(outs1 ++ outs2)) == 1
+
+    # A malformed id is still refused by authentication and authorization
+    # first: the order holds for bad ids too.
+    assert_fixed!(
+      get!(o, ctx.ropts, get_head(rpath("rq.x"), auth: nil)),
+      :unauthenticated,
+      :receipt
+    )
+
+    assert_fixed!(get!(o, ctx.ropts, get_head(rpath("rq.x"), auth: @auth)), :forbidden, :receipt)
+    refute Enum.any?(traced(tr, o), &match?({Store, :lookup, _}, &1))
+  end
+
+  test "stale pin: a stopped store is 503 with one lookup on the old pid, never the replacement; init refuses it",
+       ctx do
+    ropts = ctx.ropts
+    old = ctx.store
+    assert ropts.receipts.store === old
+    :ok = stop_supervised(:receipts)
+    refute Process.alive?(old)
+    new = start_supervised!({Store, mode: :sandbox}, id: :receipts2)
+    o = owner!()
+    # `Store.lookup/3` makes one remote `GenServer.call/2`.
+    tr = trace!(o, [{Store, :lookup, 3}, {GenServer, :call, 2}, {GenServer, :call, 3}])
+
+    out = get!(o, ropts, get_head(rpath(@seeded)))
+    assert_fixed!(out, :unavailable, :receipt)
+
+    calls = traced(tr, o)
+    assert [{Store, :lookup, [^old, _, @seeded]}] = for({Store, _, _} = c <- calls, do: c)
+    # Every lookup call this process made: one, to the old pid.
+    assert [^old] = for({GenServer, :call, [pid, {:lookup, _, @seeded} | _]} <- calls, do: pid)
+
+    assert Store.stats(new).receipts == 0
+
+    assert_raise ArgumentError, fn ->
+      HTTP.init(primary: ctx.cfg, path: @path, receipts: @prefix)
+    end
+  end
+
+  test "timed-out pin: a store that does not answer is 503 after the lookup's own timeout; one lookup, no late reply left behind",
+       ctx do
+    seed!(ctx, @seeded)
+    o = owner!()
+    tr = trace!(o, [{Store, :lookup, 3}])
+    :ok = :sys.suspend(ctx.store)
+
+    try do
+      t0 = now()
+      out = get!(o, ctx.ropts, get_head(rpath(@seeded)), 10_000)
+      assert now() - t0 >= 5_000
+      assert_fixed!(out, :unavailable, :receipt)
+    after
+      :sys.resume(ctx.store)
+    end
+
+    assert [{Store, :lookup, [_, _, @seeded]}] = traced(tr, o)
+    # The store has now handled the abandoned call; its reply went nowhere.
+    assert {:ok, _} = Store.lookup(ctx.store, @reader, @seeded)
+    {:messages, msgs} = Process.info(o, :messages)
+    refute Enum.any?(msgs, &match?({ref, _} when is_reference(ref), &1))
+  end
+
+  test "replies the real store never gives are never sent: wrong tenant, wrong id, out-of-range values or a denial are 500; an exit is 503; a failed send aborts",
+       ctx do
+    good = %Receipt{
+      tenant_id: @tenant,
+      request_id: @seeded,
+      events: [],
+      completeness: :complete,
+      gaps: [],
+      observed_outcome: :done,
+      exposure: :none,
+      usage: :unknown
+    }
+
+    o = owner!()
+
+    for {reply, code} <- [
+          {{:ok, %{good | tenant_id: "other"}}, :internal},
+          {{:ok, %{good | request_id: "rq-other"}}, :internal},
+          {{:ok, %{good | usage: 3}}, :internal},
+          {{:ok, %{good | gaps: [:loss]}}, :internal},
+          {{:ok, Map.from_struct(good)}, :internal},
+          {{:error, {:denied, :missing_permission}}, :internal},
+          {:weird, :internal},
+          {{:error, :not_found}, :not_found},
+          {:exit, :unavailable}
+        ] do
+      opts = %{ctx.ropts | receipts: %{ctx.ropts.receipts | store: fake_store(reply)}}
+      out = get!(o, opts, get_head(rpath(@seeded)))
+      assert_fixed!(out, code, :receipt)
+      refute out =~ "other"
+    end
+
+    # Control: the good reply is sent.
+    opts = %{ctx.ropts | receipts: %{ctx.ropts.receipts | store: fake_store({:ok, good})}}
+    assert {"HTTP/1.1 200 OK", _, _} = split(get!(o, opts, get_head(rpath(@seeded))))
+
+    # A failed send of the 200 aborts: one attempt, no second write.
+    seed!(ctx, @seeded)
+    sock = Transport.new([], [{:error, :closed}])
+
+    {res, []} =
+      in_owner!(o, fn -> pipeline(sock, get_head(rpath(@seeded)), {HTTP, ctx.ropts}) end)
+
+    assert {:error, %Aborted{message: "telelem response aborted"}} = res
+    assert [{{:error, :closed}, _}] = Transport.log(sock).sends
+    assert Transport.log(sock).out == ""
+  end
+
+  test "receipt_json/1: exactly six fields in order, only closed values and the receipt invariants; no tenant, events or payload",
+       _ctx do
+    base = %Receipt{
+      tenant_id: "tenantMARKER",
+      request_id: "rq1",
+      events: [%{tenant_id: "tenantMARKER", deployment_id: @seeded_dep}],
+      completeness: :complete,
+      gaps: [],
+      observed_outcome: :done,
+      exposure: :none,
+      usage: :unknown
+    }
+
+    goods =
+      for(
+        o <- [:done, :incomplete, :failed, :not_observed],
+        e <- [:none, :possible, :unknown],
+        do: %{base | observed_outcome: o, exposure: e}
+      ) ++
+        for gaps <- [[:loss], [:no_terminal, :evicted], Receipt.gaps()] do
+          %{base | completeness: :incomplete, gaps: gaps, exposure: :unknown}
+        end
+
+    for r <- goods do
+      assert {:ok, json} = HTTP.receipt_json(r)
+      assert String.starts_with?(json, ~s({"request_id":"rq1","completeness":"))
+      refute json =~ " " or json =~ "\n"
+      refute json =~ "MARKER"
+
+      assert JSON.decode!(json) == %{
+               "request_id" => "rq1",
+               "completeness" => Atom.to_string(r.completeness),
+               "gaps" => Enum.map(r.gaps, &Atom.to_string/1),
+               "observed_outcome" => Atom.to_string(r.observed_outcome),
+               "exposure" => Atom.to_string(r.exposure),
+               "usage" => "unknown"
+             }
+    end
+
+    inc = %{base | completeness: :incomplete, gaps: [:loss], exposure: :unknown}
+
+    for bad <- [
+          %{base | usage: :known},
+          %{base | completeness: :partial},
+          %{base | observed_outcome: :success},
+          %{base | exposure: :high},
+          %{base | gaps: [:loss]},
+          %{base | completeness: :incomplete},
+          %{inc | exposure: :none},
+          %{inc | gaps: [:bogus]},
+          %{inc | gaps: [:loss, :loss]},
+          %{inc | gaps: [:evicted, :loss]},
+          %{inc | gaps: :loss},
+          %{base | request_id: "bad id"},
+          %{base | request_id: nil},
+          Map.from_struct(base),
+          nil
+        ] do
+      assert HTTP.receipt_json(bad) == :error, inspect(bad)
+    end
+  end
+
+  test "receipt init: opt-in prefix normalized and not overlapping the route; exactly the config's canonical sandbox store, checked once",
+       ctx do
+    for p <- ["", "/", "v1", "/v1/receipts/", "//v1", "/v1//r", "/v1/./r", "/v1/%2e", "/v1 r"] do
+      assert_raise ArgumentError, fn -> HTTP.init(primary: ctx.cfg, path: @path, receipts: p) end
+    end
+
+    for p <- [@path, "/v1/chat", "/v1", @path <> "/receipts"] do
+      assert_raise ArgumentError, fn -> HTTP.init(primary: ctx.cfg, path: @path, receipts: p) end
+    end
+
+    for v <- [nil, :yes, ~c"/v1/receipts", ["/v1/receipts"]] do
+      assert_raise ArgumentError, fn -> HTTP.init(primary: ctx.cfg, path: @path, receipts: v) end
+    end
+
+    assert_raise ArgumentError, fn ->
+      HTTP.init(primary: ctx.cfg, path: @path, receipts: @prefix, receipts: "/v1/r2")
+    end
+
+    # A sibling prefix is not an overlap.
+    assert %HTTP.Opts{receipts: %{prefix: "/v1/chat/receipts", store: s}} =
+             HTTP.init(primary: ctx.cfg, path: @path, receipts: "/v1/chat/receipts")
+
+    assert s === ctx.store
+
+    # The binding check: another store's handle, a handle of another store
+    # than the pinned pid, a serving store. Control: a consistent other
+    # sandbox store is retained exactly.
+    other = start_supervised!({Store, mode: :sandbox}, id: :other_store)
+    serving = start_supervised!({Store, mode: :serving}, id: :serving_store)
+
+    for cfg <- [
+          %{ctx.cfg | producer: Store.producer(other)},
+          %{ctx.cfg | store: other},
+          %{ctx.cfg | store: serving, producer: Store.producer(serving)},
+          %{ctx.cfg | store: self()}
+        ] do
+      assert_raise ArgumentError, fn ->
+        HTTP.init(primary: cfg, path: @path, receipts: @prefix)
+      end
+    end
+
+    cfg = %{ctx.cfg | store: other, producer: Store.producer(other)}
+
+    assert %HTTP.Opts{receipts: %{store: ^other}} =
+             HTTP.init(primary: cfg, path: @path, receipts: @prefix)
+
+    # Disabled options hold no store; neither shows a pid or the prefix.
+    assert ctx.opts.receipts == nil
+    refute inspect(ctx.ropts) =~ "PID"
+    refute inspect(ctx.ropts) =~ "receipts"
   end
 
   # ── helpers: pipeline ───────────────────────────────────────────────────
@@ -838,6 +1332,73 @@ defmodule Telelem.Serve.HTTPTest do
   end
 
   defp plug(ctx, runner), do: {fn conn, o -> HTTP.serve(conn, o, runner) end, ctx.opts}
+
+  # One request through the production entry (`{HTTP, opts}`, i.e. `call/2`)
+  # in the response owner `o`, on a fresh transport with nothing to receive.
+  # Asserts that it returned normally, left no slot and received no byte
+  # after the head; returns the bytes handed to the transport.
+  defp get!(o, opts, head, timeout \\ @t) do
+    sock = Transport.new()
+    {res, keys} = in_owner!(o, fn -> pipeline(sock, head, {HTTP, opts}) end, timeout)
+    assert {:ok, _} = res
+    assert keys == []
+    log = Transport.log(sock)
+    assert log.recvs == []
+    log.out
+  end
+
+  defp get_head(path, o \\ []),
+    do: head(Keyword.merge([method: "GET", path: path, cl: nil, auth: @read_auth], o))
+
+  defp rpath(id), do: @prefix <> "/" <> id
+
+  # A complete receipt (ingress, terminal :done) for `@tenant` in the
+  # setup's store, written through the canonical producer as its owner.
+  defp seed!(ctx, request_id) do
+    {:ok, w} = Writer.open(ctx.cfg.producer, @tenant, request_id)
+
+    for {kind, attempt, dep, outcome} <- [
+          {:ingress, 0, :none, :none},
+          {:terminal, 1, @seeded_dep, :done}
+        ],
+        reduce: w do
+      w ->
+        ev = %{
+          tenant_id: @tenant,
+          request_id: request_id,
+          route_rev: 1,
+          attempt: attempt,
+          deployment_id: dep,
+          at_ms: 0,
+          kind: kind,
+          outcome: outcome,
+          exposure: :none
+        }
+
+        assert {:ok, w} = Writer.record(w, ev)
+        w
+    end
+
+    :ok
+  end
+
+  # A process that answers exactly one `Store.lookup/3` call with `reply`
+  # (or exits instead, for `:exit`), then idles. Not a store: used only in
+  # hand-built options to classify replies the real store never gives.
+  defp fake_store(reply) do
+    pid =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, {:lookup, _, _}} ->
+            if reply == :exit, do: exit(:boom), else: GenServer.reply(from, reply)
+        end
+
+        receive do: (:never -> :ok)
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
 
   defp head(o) do
     method = Keyword.get(o, :method, "POST")
@@ -881,14 +1442,14 @@ defmodule Telelem.Serve.HTTPTest do
     {status, Enum.sort(headers), body}
   end
 
-  defp assert_fixed!(out, code) do
+  defp assert_fixed!(out, code, route \\ :primary) do
     {status, body} = Map.fetch!(HTTP.responses(), code)
     {line, headers, got} = split(out)
     assert line =~ ~r/\AHTTP\/1\.[01] #{status} /
     assert got == body
     # Bandit adds content-length and vary (compression negotiation) to a
     # send_resp; nothing else is added and no request id is sent.
-    want = HTTP.fixed_headers(code) ++ [{"content-length", "#{byte_size(body)}"}]
+    want = HTTP.fixed_headers(code, route) ++ [{"content-length", "#{byte_size(body)}"}]
     assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
     refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" or k == "x-telelem-rid" end)
   end
@@ -907,7 +1468,7 @@ defmodule Telelem.Serve.HTTPTest do
   defp handoff_pipeline(ctx, sock) do
     d = now() + 5_000
 
-    start_pipeline!(ctx, sock, fn _cfg, _auth, rd ->
+    start_pipeline!(ctx.opts, sock, fn _cfg, _auth, rd ->
       {:ok, @body} = rd.(4096, 1_000)
 
       {:ok, h} =
@@ -929,8 +1490,10 @@ defmodule Telelem.Serve.HTTPTest do
   # (`@instance_units`, which it can admit; Primary's `@units` it denies)
   # and receipts in the setup's real Store, and a handle whose `request_id`
   # is exactly the prepared gateway id the receipts are keyed by.
+  # It runs under the receipt-enabled plug options, the ones the GET reads
+  # back through (the same `Primary.Config`, so the same pinned store).
   defp receipt_pipeline(ctx, sock) do
-    start_pipeline!(ctx, sock, fn cfg, auth, rd ->
+    start_pipeline!(ctx.ropts, sock, fn cfg, auth, rd ->
       {:ok, %Prepared{} = p} = Ingress.prepare(cfg.ingress, auth, rd)
       {:ok, meta} = Handoff.receipt_meta(p)
 
@@ -953,7 +1516,7 @@ defmodule Telelem.Serve.HTTPTest do
   # the HTTP checks, as the requester) and returns the coordinator, the
   # request id and D; then the real `Requester.serve/3` runs with a handle
   # of exactly those. The attempt actor is the credit owner.
-  defp start_pipeline!(ctx, sock, start) do
+  defp start_pipeline!(opts, sock, start) do
     test = self()
     att = actor()
     {guard, witness} = {idle(), idle()}
@@ -975,7 +1538,7 @@ defmodule Telelem.Serve.HTTPTest do
       Requester.serve(handle, writer, ropts)
     end
 
-    plug = plug(ctx, runner)
+    plug = {fn conn, o -> HTTP.serve(conn, o, runner) end, opts}
     req = head(cl: byte_size(@body))
 
     pid =
@@ -991,25 +1554,26 @@ defmodule Telelem.Serve.HTTPTest do
     %{h: h, att: att, d: d, rid: rid, sock: sock}
   end
 
-  # A response-owner process: runs one function on request, reports its
-  # result and its leftover slot keys, then stays alive (the coordinator
-  # monitors its requester) without reading its mailbox.
+  # A response-owner process: runs each function it is handed, in order,
+  # reports its result and its leftover slot keys, and stays alive (the
+  # coordinator monitors its requester) without reading any other message.
   defp owner! do
     test = self()
 
-    pid =
-      spawn(fn ->
-        receive do: ({:go, f} -> send(test, {:owner_result, self(), f.(), slot_keys()}))
-        receive do: (:never -> :ok)
-      end)
+    loop = fn loop ->
+      receive do: ({:go, f} -> send(test, {:owner_result, self(), f.(), slot_keys()}))
+      loop.(loop)
+    end
+
+    pid = spawn(fn -> loop.(loop) end)
 
     on_exit(fn -> Process.exit(pid, :kill) end)
     pid
   end
 
-  defp in_owner!(pid, f) do
+  defp in_owner!(pid, f, timeout \\ @t) do
     send(pid, {:go, f})
-    assert_receive {:owner_result, ^pid, res, keys}, @t
+    assert_receive {:owner_result, ^pid, res, keys}, timeout
     {res, keys}
   end
 
@@ -1072,7 +1636,11 @@ defmodule Telelem.Serve.HTTPTest do
     session
   end
 
-  defp calls(session, pid) do
+  defp calls(session, pid),
+    do: for({m, f, args} <- traced(session, pid), do: {m, f, length(args)})
+
+  # The traced calls so far, with their arguments, oldest first.
+  defp traced(session, pid) do
     ref = :trace.delivered(session, pid)
     assert_receive {:trace_delivered, ^pid, ^ref}, @t
     drain_calls(pid, [])
@@ -1080,7 +1648,7 @@ defmodule Telelem.Serve.HTTPTest do
 
   defp drain_calls(pid, acc) do
     receive do
-      {:trace, ^pid, :call, {m, f, args}} -> drain_calls(pid, [{m, f, length(args)} | acc])
+      {:trace, ^pid, :call, mfa} -> drain_calls(pid, [mfa | acc])
     after
       0 -> Enum.reverse(acc)
     end
@@ -1118,7 +1686,7 @@ defmodule Telelem.Serve.HTTPTest do
       [
         authenticate: fn input ->
           send(me, {:authenticate, input})
-          Principal.new(@tenant, "caller", :sandbox, [:dispatch])
+          principal_for(input)
         end,
         context: %Context{mode: :sandbox, store: {MemoryStore, ctx.routes}, revisions: Revision},
         bindings: ctx.bindings,
@@ -1130,6 +1698,23 @@ defmodule Telelem.Serve.HTTPTest do
       ],
       extra
     )
+  end
+
+  # `@auth` is the dispatch-only caller (no `:receipt_read`).
+  defp principal_for(@auth), do: Principal.new(@tenant, "caller", :sandbox, [:dispatch])
+  defp principal_for(@read_auth), do: Principal.new(@tenant, "reader", :sandbox, [:receipt_read])
+
+  defp principal_for(@foreign_auth),
+    do: Principal.new("other", "reader", :sandbox, [:receipt_read])
+
+  defp principal_for(@serving_auth),
+    do: Principal.new(@tenant, "reader", :serving, [:receipt_read])
+
+  defp principal_for(_), do: :denied
+
+  defp principal!(auth) do
+    {:ok, p} = principal_for(auth)
+    p
   end
 
   defp rev1 do
