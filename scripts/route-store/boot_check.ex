@@ -5,7 +5,8 @@
 # of this file into the artifact's telelem app; test/route_store/boot_check_test.exs
 # loads this file directly.
 #
-# Every check returns :ok / {:ok, _} (inputs_with_material/1: {:ok, summary, material})
+# Every check returns :ok / {:ok, _} (inputs_with_material/1: {:ok, summary, material,
+# bindings})
 # or {:error, code}, where code is an atom from the closed set in @codes. No error ever
 # carries file contents, paths, key material or a raw exception: main.exs prints only
 # the code.
@@ -39,6 +40,9 @@
 #               {tag, der}, with the DER exactly as decoded from the hashed bytes (for
 #               PKCS#8, tag :PrivateKeyInfo and the PKCS#8 DER; never re-encoded). Nothing
 #               is re-read by path for it. Only the caller's bind step may receive it.
+#               Separately, it returns the Sandbox Bindings this check accepted (the
+#               struct Bootstrap built, with the pinned CA certificates; no key
+#               material), for the caller's listener-disabled composition.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -350,14 +354,17 @@ defmodule RouteStore.BootCheck do
   downstream certificate's DER, not of its PEM file), never key material.
   """
   def inputs(opts) do
-    with {:ok, summary, _material} <- verify(opts), do: {:ok, summary}
+    with {:ok, summary, _material, _bindings} <- verify(opts), do: {:ok, summary}
   end
 
   @doc """
   `inputs/1`'s checks (the same path, nothing repeated), returning
-  `{:ok, summary, %{cert: der, key: {tag, der}}}`: the validated certificate DER and the
-  key file's single decoded PEM entry, tag `:ECPrivateKey`, `:RSAPrivateKey` or
-  `:PrivateKeyInfo` (PKCS#8 kept as PKCS#8). Errors are the same `{:error, code}`.
+  `{:ok, summary, %{cert: der, key: {tag, der}}, bindings}`: the validated certificate
+  DER and the key file's single decoded PEM entry, tag `:ECPrivateKey`, `:RSAPrivateKey`
+  or `:PrivateKeyInfo` (PKCS#8 kept as PKCS#8), and, as a separate value, the
+  `Telelem.Sandbox.Bindings` that `Sandbox.Bootstrap.from_map/2` built and this check
+  accepted (the very struct, not rebuilt or re-read). Errors are the same
+  `{:error, code}`.
   """
   def inputs_with_material(opts), do: verify(opts)
 
@@ -387,7 +394,7 @@ defmodule RouteStore.BootCheck do
          deployments: bindings.fixture_targets |> Map.keys() |> Enum.sort(),
          fixture_ca_sha256: sha256(files["fixture_ca"]),
          downstream_cert_sha256: sha256(material.cert)
-       }, material}
+       }, material, bindings}
     end
   end
 

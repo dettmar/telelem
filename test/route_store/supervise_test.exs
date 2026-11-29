@@ -10,7 +10,9 @@ defmodule RouteStore.SuperviseTest do
   use ExUnit.Case, async: true
 
   alias RouteStore.Foreground, as: F
+  alias RouteStore.Foreground.Composition
   alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bindings
 
   @fixture Path.expand("../../integration/m2a/route-store-supervise/ready.json", __DIR__)
 
@@ -51,6 +53,25 @@ defmodule RouteStore.SuperviseTest do
 
     lock = {:ok, %{fd: 9, dev: 1, ino: 2}}
 
+    # Stand-ins: the composition is faked here (it does not change the ready event;
+    # test/route_store/composition_test.exs runs the real one).
+    bindings = %Bindings{
+      tenant_id: want["tenant_id"],
+      mode: :sandbox,
+      fixture_targets: %{},
+      sandbox_store_root: "/sbx/store",
+      sandbox_signer_ref: "sandbox:synthetic"
+    }
+
+    comp = %Composition{
+      instance: self(),
+      authority: self(),
+      receipts: self(),
+      tree: :fake_pins,
+      http: :fake_http,
+      monitors: %{}
+    }
+
     io = %{
       args: fn -> {:ok, opts} end,
       argv_ok: fn -> true end,
@@ -59,7 +80,9 @@ defmodule RouteStore.SuperviseTest do
       artifact_ok: fn -> :ok end,
       trusted_dir: fn -> :ok end,
       lock: fn -> lock end,
-      boot: fn -> {:ok, summary, %{cert: "synthetic", key: {:ECPrivateKey, "synthetic"}}} end,
+      boot: fn ->
+        {:ok, summary, %{cert: "synthetic", key: {:ECPrivateKey, "synthetic"}}, bindings}
+      end,
       pending_stop: &F.pending_stop/0,
       pending_down: &F.pending_down?/2,
       alive: &Process.alive?/1,
@@ -67,6 +90,9 @@ defmodule RouteStore.SuperviseTest do
       monitor: fn pid -> Process.monitor(pid) end,
       store_fetch: fn -> {:ok, %{revision: rev, last_plan_digest: r["last_plan_digest"]}} end,
       store_stop: fn _pid -> :ok end,
+      compose: fn _spec -> {:ok, comp} end,
+      comp_stop: fn _comp -> :ok end,
+      comp_lost: fn _comp -> false end,
       os_pid: fn -> "1" end
     }
 

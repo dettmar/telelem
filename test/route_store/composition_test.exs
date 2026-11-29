@@ -1,0 +1,399 @@
+for f <- ~w(store_lock boot_check foreground),
+    do: Code.require_file("../../scripts/route-store/#{f}.ex", __DIR__)
+
+defmodule RouteStore.CompositionTest do
+  @moduledoc """
+  `RouteStore.Foreground.Composition` against real processes: a real
+  `Telelem.Ops.FileStore` (provisioned under the test's tmp dir), a spool-free
+  `Telelem.Instance`, a `Telelem.Receipts.Store`, a `Telelem.Serve.Tree` and the
+  real `Primary`/`Ingress`/`HTTP` configuration. Listener-free: no socket, no
+  listener, no dial, no request through `Telelem.Serve.HTTP`.
+
+    * C1 positive: the exact pins, the retained bindings (the same term), the
+      exact store in the ops context, deny-all authentication, no link to the
+      caller, trap_exit restored, an empty mailbox, no new inet port or socket,
+      no file written.
+    * C2 stop: bounded, every pinned pid dead, mailbox empty, the FileStore left
+      open (the foreground closes it separately).
+    * C3 loss, no restart: killing the authority, a tree branch, the receipts
+      store or the instance is seen by `lost?/1`; no successor authority, tree
+      branch or store appears; `stop/1` is `:error` and still stops the rest.
+    * C4 partial start: a failure at every step stops exactly what was started,
+      restores trap_exit and leaves no message or link.
+    * C5 invalid spec: nothing is started.
+
+  Runs `async: false` so the before/after inet port and socket counts see no
+  other test's sockets.
+
+      scripts/mix test test/route_store/composition_test.exs
+  """
+  use ExUnit.Case, async: false
+
+  alias RouteStore.Foreground.Composition, as: C
+  alias Telelem.Admission.Authority
+  alias Telelem.Ops.{Context, FileStore}
+  alias Telelem.Receipts.{Producer, Store}
+  alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bootstrap
+  alias Telelem.Serve.{HTTP, Ingress, Primary, Tree}
+  alias Telelem.Serve.Tree.Pins
+
+  @moduletag :tmp_dir
+  # A killed tree root's branches report their own exit to the test VM's logger.
+  @moduletag :capture_log
+  @t 2_000
+  @tenant "local"
+  @route "chat"
+
+  setup %{tmp_dir: dir} do
+    sb = Path.join(dir, "sbx")
+    store_dir = Path.join(sb, "store")
+    File.mkdir_p!(store_dir)
+    File.chmod!(store_dir, 0o700)
+
+    rev1 =
+      Revision.new!(
+        route_id: @route,
+        rev: 1,
+        deployments: ["a", "b"],
+        preferred: "a",
+        fallback_on_refusal: true,
+        deadline_ms: 5000,
+        max_attempts: 2
+      )
+
+    :ok = FileStore.provision(store_dir, @tenant, rev1)
+
+    {:ok, fs} =
+      FileStore.start(
+        name: :telelem_composition_test_store,
+        dir: store_dir,
+        tenant_id: @tenant,
+        route_id: @route
+      )
+
+    on_exit(fn -> if Process.alive?(fs), do: FileStore.stop(fs) end)
+
+    %{
+      store: fs,
+      store_dir: store_dir,
+      bindings: bindings!(dir, sb, store_dir),
+      files: listing(dir)
+    }
+  end
+
+  defp spec(ctx, over \\ %{}),
+    do:
+      Map.merge(%{store: ctx.store, tenant: @tenant, route: @route, bindings: ctx.bindings}, over)
+
+  test "C1: exact pins, retained bindings, exact store, deny-all, no link, nothing left", ctx do
+    before = io_counts()
+    refute Process.info(self(), :trap_exit) == {:trap_exit, true}
+
+    assert {:ok, %C{} = c} = C.start(spec(ctx))
+
+    # Exact pins, each alive and local; the authority is the instance's own child.
+    pins = [c.instance, c.authority, c.receipts, c.tree.root, c.tree.coordinators, c.tree.guards]
+    assert Enum.all?(pins, &(is_pid(&1) and node(&1) == node() and Process.alive?(&1)))
+    assert length(Enum.uniq(pins)) == 6
+    assert :proc_lib.translate_initial_call(c.authority) == {Authority, :init, 1}
+
+    assert [{:authority, a, :worker, _}, {:workers, _, :supervisor, _}] =
+             c.instance |> Supervisor.which_children() |> List.keysort(0)
+
+    assert a == c.authority
+    assert {:ok, %Pins{} = p} = Tree.resolve(c.tree.root)
+    assert p == c.tree
+    assert Enum.sort(Map.values(c.monitors)) == Enum.sort(pins)
+
+    # Spool-free authority, zero restarts.
+    snap = Authority.snapshot(c.authority)
+    assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
+    assert snap.incarnation == 1
+
+    # Bounded sandbox receipts store at the contract ceilings, canonical producer.
+    cfg = c.http.primary
+    assert %Primary.Config{authority: auth, store: rcpt, tree: tree, units: 1} = cfg
+    assert auth == c.authority and rcpt == c.receipts and tree == c.tree
+
+    assert {:ok, %{mode: :sandbox, limits: %{max_pending: 256, max_retained: 1024}}} =
+             Producer.binding(cfg.producer, c.receipts)
+
+    # Ops context over exactly this FileStore pid; the bindings are the same term.
+    assert %Ingress.Config{context: ctx_ops, bindings: b, route_id: @route} = cfg.ingress
+    assert ctx_ops == %Context{mode: :sandbox, store: {FileStore, ctx.store}, revisions: Revision}
+    assert b === ctx.bindings
+    assert cfg.ingress.authenticate == (&C.deny_all/1)
+
+    # Inert plug options: the configured path, no requester options.
+    assert %HTTP.Opts{path: "/v1/chat/completions", requester: [], primary: ^cfg} = c.http
+
+    # PID ownership: no link to any component, trap_exit restored, nothing queued.
+    {:links, links} = Process.info(self(), :links)
+    assert Enum.all?(pins, &(&1 not in links))
+    assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+    assert mailbox() == []
+
+    # No socket, no inet port, no file.
+    assert io_counts() == before
+    assert listing(Path.dirname(Path.dirname(ctx.store_dir))) == ctx.files
+
+    assert C.lost?(c) == false
+    assert C.stop(c) == :ok
+  end
+
+  test "C1b: deny-all: every credential is unauthenticated before any route or body read",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    me = self()
+    reader = fn _, _ -> send(me, :body_read) end
+
+    for input <- ["Bearer sk-local-synthetic", "", nil, {:any, :term}] do
+      assert C.deny_all(input) == :denied
+      assert Ingress.prepare(c.http.primary.ingress, input, reader) == {:error, :unauthenticated}
+    end
+
+    refute_received :body_read
+    assert C.stop(c) == :ok
+  end
+
+  test "C2: stop is bounded, stops every pin, leaves the FileStore open and the mailbox empty",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    pins = Map.values(c.monitors)
+
+    {us, r} = :timer.tc(fn -> C.stop(c) end)
+    assert r == :ok
+    assert us < 3 * C.stop_timeout_ms() * 1000
+    refute Enum.any?(pins, &Process.alive?/1)
+    assert Process.alive?(ctx.store)
+    assert mailbox() == []
+    assert {:ok, %{revision: %Revision{rev: 1}}} = FileStore.fetch(ctx.store, @tenant, @route)
+  end
+
+  test "C3: loss of any pin is seen, nothing is restarted, stop is :error and stops the rest",
+       ctx do
+    # victim => the top-level component it belongs to.
+    for {victim, top} <- [
+          authority: :instance,
+          guards: :root,
+          coordinators: :root,
+          root: :root,
+          receipts: :receipts,
+          instance: :instance
+        ] do
+      {:ok, c} = C.start(spec(ctx))
+      kill!(victim_pid(c, victim))
+      assert C.lost?(c), inspect(victim)
+
+      # No successor: the instance and the tree allow zero restarts, so a lost child
+      # takes its whole top-level component down; nothing replaces it.
+      await_dead!(victim_pid(c, top))
+
+      assert C.stop(c) == :error, inspect(victim)
+
+      # The other top-level components were stopped by stop/1 itself (synchronously).
+      for other <- [:instance, :root, :receipts] -- [top],
+          do: refute(Process.alive?(victim_pid(c, other)), inspect({victim, other}))
+
+      # Every pinned pid ends (a killed parent's children exit asynchronously).
+      Enum.each(Map.values(c.monitors), &await_dead!/1)
+      assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+      assert mailbox() == [], inspect(victim)
+      assert Process.alive?(ctx.store)
+    end
+
+    # The instance that lost its authority announced no successor incarnation (a
+    # restarted authority would send {:authority_up, pid, 2} to subscribers).
+    {:ok, c} = C.start(spec(ctx))
+    table = GenServer.call(c.authority, :table)
+    true = Telelem.Instance.Directory.subscribe(table, self())
+    kill!(c.authority)
+    await_dead!(c.instance)
+    refute_received {:telelem_admission, _, {:authority_up, _, _}}
+    assert C.lost?(c)
+    assert C.stop(c) == :error
+    Enum.each(Map.values(c.monitors), &await_dead!/1)
+    assert mailbox() == []
+  end
+
+  test "C3b: lost?/1 never waits and touches no other message", ctx do
+    {:ok, c} = C.start(spec(ctx))
+    other = make_ref()
+    send(self(), {:DOWN, other, :process, c.authority, :normal})
+    send(self(), :noise)
+    refute C.lost?(c)
+    assert_received {:DOWN, ^other, :process, _, :normal}
+    assert_received :noise
+    assert C.stop(c) == :ok
+  end
+
+  # Starters that record what they started, so the test can check each is dead after.
+  defp recording(over) do
+    me = self()
+
+    base =
+      Map.new(C.starters(), fn {k, f} ->
+        {k,
+         fn opts ->
+           r = f.(opts)
+           with {:ok, pid} <- r, do: send(me, {:started, k, pid})
+           r
+         end}
+      end)
+
+    Map.merge(base, over)
+  end
+
+  defp started do
+    receive do
+      {:started, k, pid} -> [{k, pid} | started()]
+    after
+      0 -> []
+    end
+  end
+
+  test "C4: a failure at every step stops exactly what was started, leaves nothing", ctx do
+    me = self()
+
+    bare_sup = fn _opts ->
+      {:ok, pid} = Supervisor.start_link([], strategy: :one_for_one)
+      send(me, {:started, :bare, pid})
+      {:ok, pid}
+    end
+
+    serving_store = fn _opts ->
+      {:ok, pid} = Store.start_link(mode: :serving)
+      send(me, {:started, :serving_store, pid})
+      {:ok, pid}
+    end
+
+    linked_then_error = fn _opts ->
+      {:ok, pid} = Tree.start_link([])
+      send(me, {:started, :tree_dropped, pid})
+      {:error, :made_up}
+    end
+
+    cases = [
+      {%{instance: fn _ -> {:error, :nope} end}, []},
+      {%{instance: fn _ -> raise "boom" end}, []},
+      {%{instance: fn _ -> :ignore end}, []},
+      {%{instance: bare_sup}, [:bare]},
+      {%{receipts: fn _ -> {:error, :nope} end}, [:instance]},
+      {%{receipts: fn _ -> exit(:boom) end}, [:instance]},
+      {%{receipts: serving_store}, [:instance, :serving_store, :tree]},
+      {%{tree: fn _ -> throw(:boom) end}, [:instance, :receipts]},
+      {%{tree: fn _ -> {:ok, :not_a_pid} end}, [:instance, :receipts]}
+    ]
+
+    for {over, want} <- cases do
+      assert C.start(spec(ctx), recording(over)) == :error, inspect(over)
+      seen = started()
+      assert Enum.map(seen, &elem(&1, 0)) |> Enum.sort() == Enum.sort(want), inspect(over)
+      refute Enum.any?(seen, fn {_, p} -> Process.alive?(p) end), inspect(over)
+      assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+      {:links, links} = Process.info(self(), :links)
+      refute Enum.any?(seen, fn {_, p} -> p in links end)
+      assert mailbox() == [], inspect(over)
+    end
+
+    # A starter that starts a linked process but reports an error: that pid was never
+    # returned, so it is not stopped here; it stays linked to the caller (in the
+    # foreground the VM halts right after the internal exit). trap_exit is restored.
+    assert C.start(spec(ctx), recording(%{tree: linked_then_error})) == :error
+    seen = started()
+    assert {:tree_dropped, dropped} = List.keyfind(seen, :tree_dropped, 0)
+    assert Process.alive?(dropped)
+    assert Enum.all?(seen -- [{:tree_dropped, dropped}], fn {_, p} -> not Process.alive?(p) end)
+    assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+    Process.unlink(dropped)
+    :ok = Supervisor.stop(dropped)
+    assert mailbox() == []
+  end
+
+  test "C5: an invalid spec starts nothing", ctx do
+    me = self()
+    spy = Map.new(C.starters(), fn {k, _} -> {k, fn _ -> send(me, {:called, k}) end} end)
+    other = %{ctx.bindings | tenant_id: "other"}
+
+    for s <- [
+          spec(ctx, %{bindings: other}),
+          spec(ctx, %{bindings: :not_bindings}),
+          spec(ctx, %{bindings: %{ctx.bindings | mode: :serving}}),
+          spec(ctx, %{store: :telelem_route_store}),
+          spec(ctx, %{route: "bad route"}),
+          spec(ctx, %{tenant: :local}),
+          Map.delete(spec(ctx), :bindings),
+          :nope
+        ] do
+      assert C.start(s, spy) == :error
+    end
+
+    refute_received {:called, _}
+    assert C.stop(:nope) == :error
+    assert C.lost?(:nope) == true
+  end
+
+  ## helpers
+
+  defp victim_pid(c, :root), do: c.tree.root
+  defp victim_pid(c, :guards), do: c.tree.guards
+  defp victim_pid(c, :coordinators), do: c.tree.coordinators
+  defp victim_pid(c, k), do: Map.fetch!(c, k)
+
+  defp kill!(pid) do
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, @t
+  end
+
+  defp await_dead!(pid) do
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, @t
+  end
+
+  defp mailbox do
+    {:messages, ms} = Process.info(self(), :messages)
+    ms
+  end
+
+  defp io_counts do
+    inet =
+      for p <- Port.list(),
+          {:name, n} <- [Port.info(p, :name)],
+          n in [~c"tcp_inet", ~c"udp_inet", ~c"sctp_inet"],
+          do: p
+
+    {length(inet), length(:socket.which_sockets())}
+  end
+
+  defp listing(dir) do
+    dir
+    |> Path.join("**")
+    |> Path.wildcard(match_dot: true)
+    |> Enum.map(&{&1, File.lstat!(&1).size})
+    |> Enum.sort()
+  end
+
+  defp bindings!(dir, sb, store_dir) do
+    %{cert: der} = :public_key.pkix_test_root_cert(~c"telelem composition test CA", [])
+    pem = :public_key.pem_encode([{:Certificate, der, :not_encrypted}])
+    fx = Path.join(dir, "fx")
+    File.mkdir_p!(fx)
+
+    doc = %{
+      "version" => 2,
+      "tenant_id" => @tenant,
+      "mode" => "sandbox",
+      "fixture_targets" => %{
+        "a" => %{"host" => "127.0.0.1", "port" => 1, "ca_pem" => pem},
+        "b" => %{"host" => "127.0.0.1", "port" => 2, "ca_pem" => pem}
+      },
+      "sandbox_store_root" => store_dir,
+      "sandbox_signer_ref" => "sandbox:local-fixture"
+    }
+
+    {:ok, b} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
+    b
+  end
+end

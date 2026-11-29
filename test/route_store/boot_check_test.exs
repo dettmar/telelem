@@ -185,12 +185,33 @@ defmodule RouteStore.BootCheckTest do
     {sha, _} = stage(r, chain: c)
 
     assert {:ok, s} = check(r, sha)
-    assert {:ok, ^s, m} = check_material(r, sha)
+    assert {:ok, ^s, m, b} = check_material(r, sha)
     assert m |> Map.keys() |> Enum.sort() == [:cert, :key]
     assert m.cert == c.leaf
     assert m.key == c.key
     assert m.key == staged_key_entry(r)
     assert {:ECPrivateKey, _} = m.key
+
+    # The bindings Bootstrap built and the check accepted, kept apart from the material.
+    assert %Telelem.Sandbox.Bindings{tenant_id: "local", mode: :sandbox} = b
+    assert Telelem.Sandbox.Bindings.check(b) == :ok
+    assert b.sandbox_store_root == r.store
+    assert b.fixture_targets |> Map.keys() |> Enum.sort() == s.deployments
+    assert Enum.all?(b.fixture_targets, fn {_, t} -> t.cacerts == [c.ca] end)
+    {_kt, kd} = c.key
+    refute inspect(b, limit: :infinity) =~ inspect(kd, limit: :infinity)
+    refute :erlang.term_to_binary(b) =~ kd
+  end
+
+  test "bindings: retained as validated; later boot-dir changes do not reach them",
+       %{tmp_dir: d} do
+    r = roots(d)
+    {sha, _} = stage(r, chain: chain())
+    assert {:ok, _s, _m, b} = check_material(r, sha)
+    # After validation the boot directory is removed: the returned value stays valid and
+    # nothing re-reads the CA (Bindings.check/1 is pure).
+    File.rm_rf!(r.boot)
+    assert Telelem.Sandbox.Bindings.check(b) == :ok
   end
 
   test "material: a PKCS#8 key keeps tag PrivateKeyInfo and its exact DER, without later reads",
@@ -205,7 +226,7 @@ defmodule RouteStore.BootCheckTest do
       {sha, _} = stage(r, chain: c, files: %{"downstream_key" => pem8})
       assert staged_key_entry(r) == {:PrivateKeyInfo, der8}
 
-      assert {:ok, s, m} = check_material(r, sha)
+      assert {:ok, s, m, %Telelem.Sandbox.Bindings{}} = check_material(r, sha)
       assert {:ok, ^s} = check(r, sha)
 
       # After validation the boot files are replaced by another valid set and then
