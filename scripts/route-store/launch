@@ -72,7 +72,8 @@
 # store cleanly and exits 0. boot-artifact promises less. After RouteStore.Foreground
 # installed its handler (after init reported started), SIGTERM only requests an orderly
 # stop: startup can still refuse (its own exit status) before the request is consumed,
-# and if FileStore.stop/1 fails there is no "stopped" event (exit 1). While the VM runs
+# and if its close (FileStore.stop/2 with a fixed 5000 ms timeout, foreground.ex) fails
+# or times out there is no "stopped" event (exit 1). While the VM runs
 # but before that handler is installed, OTP's default handling applies (init:stop; it
 # may exit 0 with no event). Nothing is promised for a signal before the BEAM starts
 # (pre-BEAM shell, lock wrapper) or for SIGINT.

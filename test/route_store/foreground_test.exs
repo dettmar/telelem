@@ -36,7 +36,7 @@ defmodule RouteStore.ForegroundTest do
 
   # Each callback records its name, then returns the fixed or next scripted value, or
   # calls a function given as the value (for example the real mailbox helpers).
-  @arity %{pending_down: 2, alive: 1, bind: 1}
+  @arity %{pending_down: 2, alive: 1, bind: 1, store_stop: 1}
 
   defp io(over \\ %{}) do
     me = self()
@@ -652,6 +652,87 @@ defmodule RouteStore.ForegroundTest do
       assert m === @material
       refute leaks?(got)
     end
+  end
+
+  ## every close targets exactly the opened, monitored pid ------------------------------
+
+  # A store pid other than the test process (so the close's argument is not the caller
+  # by accident) and a close that reports the pid it was given, then returns result.
+  defp store_pid do
+    pid = spawn(fn -> receive do: (:never -> :ok) end)
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
+
+  defp stop_reporting(result) do
+    me = self()
+
+    fn pid ->
+      send(me, {:stop_pid, pid})
+      result
+    end
+  end
+
+  test "every close is given exactly the pid FileStore.start/1 returned, once" do
+    refusal = [:diagnostics_refused]
+
+    closes = [
+      {%{store_fetch: :not_found}, 3},
+      {%{pending_stop: {:seq, [nil, nil, :sigterm]}}, 0},
+      {%{gate: {:seq, [:ok, :ok, {:refuse, refusal}]}}, 6},
+      {%{gate: {:seq, [:ok, :ok, :maybe]}}, 1},
+      {%{bind: :error}, 1}
+    ]
+
+    for {over, status} <- closes, close <- [:ok, :error, :timeout] do
+      store = store_pid()
+
+      {got, seen} =
+        refused(Map.merge(over, %{store_start: {:ok, store}, store_stop: stop_reporting(close)}))
+
+      # The decision the close was made for survives only an :ok close.
+      want = if close == :ok, do: status, else: 1
+      assert {:exit, ^want, out} = got, inspect({over, close})
+      assert_received {:stop_pid, ^store}
+      refute_received {:stop_pid, _}
+      assert Enum.count(seen, &(&1 == :store_stop)) == 1
+      refute Enum.any?(out, &match?({:stdout, %{event: "ready"}}, &1))
+      if close != :ok, do: assert(out == @internal, inspect({over, close}))
+    end
+
+    # The final decision (step 14c), with a real queued stop.
+    for close <- [:ok, :error, :timeout] do
+      store = store_pid()
+
+      {ctx, io} =
+        opened(%{
+          store_start: {:ok, store},
+          pending_stop: &F.pending_stop/0,
+          store_stop: stop_reporting(close)
+        })
+
+      assert ctx.pid == store
+      send(self(), {:stop, :sigterm})
+      got = F.ready_decision(ctx, io)
+      assert_received {:stop_pid, ^store}
+      refute_received {:stop_pid, _}
+
+      if close == :ok,
+        do: assert({:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = got),
+        else: assert(got == {:exit, 1, @internal})
+    end
+  end
+
+  test "store_stop/1: a fixed 5000 ms bound; a non-pid or a dead pid is :error" do
+    assert F.store_stop_timeout_ms() == 5_000
+    assert F.store_stop(:telelem_route_store) == :error
+    assert F.store_stop(nil) == :error
+
+    {dead, ref} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^ref, :process, ^dead, :normal}
+    assert F.store_stop(dead) == :error
+    # The failed stop leaves nothing behind in the caller's mailbox.
+    refute_received _
   end
 
   test "parse_args: exactly five atoms with closed formats" do
