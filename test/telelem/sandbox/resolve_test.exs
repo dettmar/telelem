@@ -57,7 +57,8 @@ defmodule Telelem.Sandbox.ResolveTest do
     assert VerifiedTarget.tls_opts(t) == [
              cacerts: [der],
              verify: :verify_peer,
-             versions: [:"tlsv1.3", :"tlsv1.2"]
+             versions: [:"tlsv1.3", :"tlsv1.2"],
+             log_level: :none
            ]
   end
 

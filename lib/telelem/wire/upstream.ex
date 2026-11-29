@@ -136,7 +136,8 @@ defmodule Telelem.Wire.Upstream do
       `address` is IPv4 (`::1` is refused in this slice). The attempt dials
       `t.host` (proved equal to the canonical text of `t.address`, so no
       name resolution) on `t.port`, with `VerifiedTarget.tls_opts(t)` only
-      (fixture CA, `verify_peer`; no OS trust store fallback).
+      (fixture CA, `verify_peer`, `ssl` `log_level: :none`; no OS trust
+      store fallback).
     * `d` is the coordinator's absolute `:terminal_deadline`
       (`System.monotonic_time(:millisecond)`). The same integer is passed as
       `deadline:` to `Handoff.attach_grant/3`, `Handoff.begin_dispatch/3` and

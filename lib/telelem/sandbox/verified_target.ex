@@ -16,6 +16,14 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       lowercase-hex SHA-256 in the same order, for verifier enrollment. There
       is no fallback to the OS trust store: `tls_opts/1` passes `cacerts:`
       only.
+    * `tls_opts/1` also fixes the OTP `ssl` connection option
+      `log_level: :none`, so this client connection does not emit the
+      handshake/alert reports that OTP `ssl` gates on that option (by default
+      a rejected server certificate logs a `:notice` report). It does not
+      change verification: the same certificates are accepted or rejected
+      with the same error. It covers only reports that `ssl` gates on the
+      connection's level, not every `ssl` log, other processes' logging or
+      telemetry.
 
   `check/2` accepts only a `%VerifiedTarget{}` whose every field satisfies the
   above; anything else (wrong struct, extra or wrong-typed fields) is denied.
@@ -88,10 +96,18 @@ defmodule Telelem.Sandbox.VerifiedTarget do
 
   def check(_, _), do: {:error, :target_unverified}
 
-  @doc "TLS options for Mint/`:ssl`: fixture CA only, peer verification on."
+  @doc """
+  TLS options for Mint/`:ssl`: fixture CA only, peer verification on,
+  connection-level `ssl` logging off (`log_level: :none`).
+  """
   @spec tls_opts(t()) :: keyword()
   def tls_opts(%__MODULE__{cacerts: cacerts}) do
-    [cacerts: cacerts, verify: :verify_peer, versions: [:"tlsv1.3", :"tlsv1.2"]]
+    [
+      cacerts: cacerts,
+      verify: :verify_peer,
+      versions: [:"tlsv1.3", :"tlsv1.2"],
+      log_level: :none
+    ]
   end
 
   @doc false
