@@ -1,21 +1,31 @@
 defmodule Telelem.Test.Serve.HeldListenSSL do
   @moduledoc """
   Test-only Thousand Island transport for `Telelem.Test.Serve.HTTPSLoopbackChild`'s
-  `:unpublished` mode: `Telelem.Test.Serve.OneShotSSL` (the pinned SSL
-  transport behind the one-shot launch permit) with a barrier *after* a
-  successful `listen/2`. Not production wiring and not a listener owner;
-  nothing under `lib/` refers to it.
+  `:unpublished` and `:owner_exit` modes: `Telelem.Test.Serve.OneShotSSL` (the
+  pinned SSL transport behind the one-shot launch permit) with a barrier
+  *after* a successful `listen/2`. Not production wiring and not a listener
+  owner; nothing under `lib/` refers to it.
 
-  `listen/2` calls `OneShotSSL.listen/2` once, which claims the child's launch
-  permit and only then delegates to `ThousandIsland.Transports.SSL.listen/2`.
-  Any error is returned unchanged. On `{:ok, socket}` it calls
+  `listen/2` first calls `HTTPSLoopbackChild.held_listen_check/0` (`:ok` at
+  once except in the `:owner_exit` mode, where it is the final unchanged
+  `Diagnostics.check/0`, in this listener process, with no output on
+  success; see that function) and then `OneShotSSL.listen/2` once, which
+  claims the child's launch permit and only then delegates to
+  `ThousandIsland.Transports.SSL.listen/2`. After that call returns,
+  `HTTPSLoopbackChild.held_listen_returned/0` prints the `:owner_exit` mode's
+  deferred `listener diagnostics ok` line (nothing in other modes). Any error
+  is then returned unchanged. On `{:ok, socket}` it calls
   `HTTPSLoopbackChild.unpublished_bound/1` with that socket (fixed lines: the
-  listen call counters, then the bound port and the child's OS PID; see that
-  function) and then never returns: the Thousand Island listener stays in its
-  `init/1`, so `Bandit.start_link/1` does not return,
+  listen call counters, then, in the `:unpublished` mode, the bound port and
+  the child's OS PID, or, in the `:owner_exit` mode, a hand-off of the socket
+  to the child's coordinator; see that function) and then never returns: the
+  Thousand Island listener stays in its `init/1`, before the acceptor pool is
+  started, so `Bandit.start_link/1` does not return,
   `ThousandIsland.listener_info/1` is never asked and the child never prints
   `ready`. The bound socket stays open until the VM halts (the test's
-  `abort`, EOF, the watchdog or the `timeout` wrapper).
+  `abort`, EOF, the watchdog or the `timeout` wrapper) or, in the
+  `:owner_exit` mode only, until the child's coordinator kills this listener
+  process.
 
   Every other callback, including the optional `handshake/2`, is a plain
   `defdelegate` to `OneShotSSL`, which delegates each of them to
@@ -28,13 +38,18 @@ defmodule Telelem.Test.Serve.HeldListenSSL do
 
   @impl ThousandIsland.Transport
   def listen(port, options) do
-    case OneShotSSL.listen(port, options) do
-      {:ok, socket} ->
-        HTTPSLoopbackChild.unpublished_bound(socket)
-        hold()
+    with :ok <- HTTPSLoopbackChild.held_listen_check() do
+      result = OneShotSSL.listen(port, options)
+      HTTPSLoopbackChild.held_listen_returned()
 
-      other ->
-        other
+      case result do
+        {:ok, socket} ->
+          HTTPSLoopbackChild.unpublished_bound(socket)
+          hold()
+
+        other ->
+          other
+      end
     end
   end
 

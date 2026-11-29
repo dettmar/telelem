@@ -26,8 +26,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   is closed. If this test process dies, the port closes and the child
   halts on EOF. The child's watchdog (60 s) and the `timeout -s KILL`
   wrapper (90 s) bound it regardless. The test itself sends no OS signal.
-  Only the unpublished-bind test uses numeric OS PIDs, and only to read
-  `/proc` (below).
+  Only the unpublished-bind and owner-exit tests use numeric OS PIDs, and
+  only to read `/proc` (below).
 
   Observed per request: TLS 1.3, a peer verified against the child's
   disposable root (and `localhost`), ALPN `http/1.1` while the client also
@@ -86,16 +86,47 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   with partial output and status 5) and the row parser (synthetic rows,
   including a LISTEN row missing its inode).
 
+  Exact owner exit (test-only, Linux `/proc`): the same held bind
+  (`:owner_exit` mode; Bandit started by a monitored starter process in the
+  child, and a final unchanged `Diagnostics.check/0` in the listener process
+  immediately before the permit claim; see the child's moduledoc). The child
+  verifies in its own VM that the returned listen socket's inet port is
+  connected to, and linked only to, the `ThousandIsland.Listener` process
+  holding it under the starter's `ThousandIsland.Server`, monitors exactly
+  that process and that port, and reports the port's OS descriptor number.
+  The test pins the wrapper, BEAM and LISTEN inode as in the unpublished-bind
+  test and also requires the reported descriptor of that BEAM to link to that
+  inode. Only then does it send `cancel`: the child kills exactly that
+  listener process (a BEAM exit signal; no OS signal), and the test requires,
+  under one deadline, the child's report that the listener's and the port's
+  `DOWN` (both `:killed`), the start's failure with `:killed` and the
+  starter's normal exit all arrived under the child's own deadline, with the
+  counters unchanged (no retry or restart). Then, under the same deadline,
+  while the same pinned BEAM is still live, `/proc` shows the inode in none
+  of its descriptors and in neither shared tcp/tcp6 table. That snapshot is
+  retried (10 ms apart) only while every read is valid, the BEAM identity
+  still matches and the old inode is still present; anything else fails at
+  once. A line or snapshot is accepted only if taken before the deadline.
+  That BEAM then answers `stop` with `stopped` and exits 0, with no other
+  output (so no `ready`), each taken before the same deadline. In every other
+  mode `cancel` is not a control
+  line: the child halts with status 5 on it, as on any other line.
+
   Not claimed: anything about requests that reach `Requester.run/5` (the
   child's primary configuration is inert; see the child's moduledoc), a
   production listener owner or production wiring of the permit, startup
   authorization, binds that bypass the wrapper, socket or listener lifetime
-  after a failed start, after any abort other than the exercised one after
-  an unpublished bind, or beyond this one child VM (its own helper processes,
-  such as its `erl_child_setup`, are not tracked), graceful listener
-  teardown, an in-VM (same VM) abort, teardown by any external supervisor,
-  or Logger/telemetry silence beyond the point-in-time `Diagnostics.check/0`
-  before the bind.
+  after a failed start other than the exercised exit of the exact listener
+  process holding an unpublished bind, after any abort other than the
+  exercised one after an unpublished bind, or beyond this one child VM (its
+  own helper processes, such as its `erl_child_setup`, are not tracked),
+  graceful listener teardown, the exit of any other process (Bandit or
+  Thousand Island supervisor, acceptor, a process that received the socket),
+  any other exit reason, ownership transfer or explicit close, an exit after
+  acceptors started or connections were accepted, an in-VM (same VM) abort,
+  teardown by any external supervisor, what happens to OTP `ssl`'s listen
+  tracker processes, or Logger/telemetry silence beyond the point-in-time
+  `Diagnostics.check/0` checks before the bind.
   """
   use ExUnit.Case, async: true
 
@@ -223,6 +254,14 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     assert_aborted_silent(port)
   end
 
+  test "lifecycle: cancel outside the owner exit mode is any other line: status 5, no ready" do
+    port = open_child(:held, [:eof])
+    expect_line(%{owner: port}, System.monotonic_time(:millisecond) + @boot_ms, "held")
+
+    true = Port.command(port, "cancel\n")
+    assert_aborted_silent(port)
+  end
+
   test "lifecycle: abort after ready ends the child with status 5" do
     child = start_child()
     assert abort_child(child.owner) == {:exited, 5}
@@ -262,7 +301,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         # independently of the permit, before the barrier holds.
         expect_line(child, deadline, "listen calls wrapper 1 transport 1 ssl 1")
         {bound, reported} = held_line(child, deadline)
-        redacted(fn -> pin_unpublished(port, bound, reported) end)
+        redacted(fn -> pin_unpublished(port, bound, reported, :unpublished) end)
       rescue
         e ->
           _ = abort_child(port)
@@ -283,6 +322,64 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
       check(proc_after(pinned.wrapper) == :gone, "wrapper gone")
       check(inode_rows(pinned.inode) == 0, "socket inode gone")
     end)
+  end
+
+  test "owner exit: killing the verified listener process that owns a held one-shot TLS listen socket closes it in the still-live child BEAM; the start fails, no ready" do
+    port = open_child(:owner_exit, [:eof])
+    child = %{owner: port}
+    deadline = System.monotonic_time(:millisecond) + @boot_ms
+    calls = "listen calls wrapper 1 transport 1 ssl 1"
+    held = @permit_prelude ++ ["diagnostics ok", "listener diagnostics ok", calls]
+    cancelled = ["owner down killed", "port down killed", "start failed listener killed", calls]
+
+    # Everything before the final drain aborts the child on failure (bounded).
+    # The try returns the cancellation deadline, which also bounds the drain.
+    deadline =
+      try do
+        for want <- held, do: expect_line(child, deadline, want)
+        {bound, reported, fd} = owner_line(child, deadline)
+
+        # The pins of the unpublished-bind test, plus: the descriptor number the
+        # child read from the listener's inet port is the one BEAM descriptor
+        # that holds the LISTEN row's inode.
+        pinned =
+          redacted(fn ->
+            pinned = pin_unpublished(port, bound, reported, :owner_exit)
+            check(fd_link(reported, fd) == ~c"socket:[#{pinned.inode}]", "reported descriptor")
+            Map.put(pinned, :fd, fd)
+          end)
+
+        # Only now does the child kill that listener process (in its own VM),
+        # and report the owner and port DOWNs and the failed start under its
+        # own deadline. This test takes those lines and the release below
+        # under one absolute deadline, each only if taken before it.
+        deadline = System.monotonic_time(:millisecond) + @stop_ms
+        true = Port.command(port, "cancel\n")
+        for want <- cancelled, do: expect_line_before(child, deadline, want)
+
+        # Same pinned BEAM, still live; the inode is in none of its descriptors
+        # and in neither shared socket table (bounded retry; see released/2).
+        redacted(fn -> released(pinned, deadline) end)
+
+        # That BEAM still answers a control line after the cancel, before the
+        # same deadline.
+        true = Port.command(port, "stop\n")
+        expect_line_before(child, deadline, "stopped")
+        deadline
+      rescue
+        e ->
+          _ = abort_child(port)
+          close_port(port)
+          reraise e, __STACKTRACE__
+      end
+
+    # Exit status 0 and end of output, with nothing else, only if the drain
+    # (including its final flush) finished before the same deadline.
+    {result, counts} = drain_exit(port, deadline)
+    drained = System.monotonic_time(:millisecond)
+    assert {result, counts} == {{:exited, 0}, %{lines: 0, fragments: 0, ready: 0}}
+    if drained >= deadline, do: flunk("child exit taken at or after the deadline")
+    assert_port_closed(port)
   end
 
   # Regression for drain_exit/2 on an ordinary local subprocess (no network):
@@ -630,9 +727,81 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     end
   end
 
-  # Pins the wrapper and the BEAM by (PID, start time) and finds the one
-  # LISTEN socket on 127.0.0.1:`bound`, held by that BEAM.
-  defp pin_unpublished(port, bound, reported) do
+  # After `cancel`: one snapshot of the pinned BEAM and the old socket, by the
+  # same validated readers; repeated only while the snapshot is valid, the
+  # BEAM is the pinned one (stat, wrapper's only child, namespace, before and
+  # after the socket reads) and the old inode is still present (in at most
+  # the reported descriptor and at most one table row). Any reader failure,
+  # identity change or other count fails at once. Absence is accepted only
+  # from a snapshot started and completed before `deadline`; a snapshot is
+  # not started at or after it, and at the deadline it fails.
+  @release_poll_ms 10
+  defp released(pinned, deadline) do
+    if System.monotonic_time(:millisecond) >= deadline,
+      do: flunk("unpublished: socket not released before the deadline")
+
+    {wpid, _} = pinned.wrapper
+    {beam, _} = pinned.beam
+    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam live after cancel")
+    check(children(wpid) == [beam], "wrapper children after cancel")
+    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace after cancel")
+    fds = socket_fds(beam, pinned.inode)
+    rows = inode_rows(pinned.inode)
+    check(fds in [0, 1] and rows in [0, 1], "socket counts after cancel")
+
+    if fds == 1,
+      do:
+        check(fd_link(beam, pinned.fd) == ~c"socket:[#{pinned.inode}]", "descriptor after cancel")
+
+    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam re-read after cancel")
+    check(children(wpid) == [beam], "wrapper children re-read after cancel")
+    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace re-read after cancel")
+    left = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      left <= 0 ->
+        flunk("unpublished: socket not released before the deadline")
+
+      fds == 0 and rows == 0 ->
+        :ok
+
+      true ->
+        Process.sleep(min(@release_poll_ms, left))
+        released(pinned, deadline)
+    end
+  end
+
+  # expect_line/3, and the line must have been taken before `deadline`
+  # (`receive ... after 0` still takes a message queued after it).
+  defp expect_line_before(child, deadline, want) do
+    expect_line(child, deadline, want)
+
+    if System.monotonic_time(:millisecond) >= deadline,
+      do: flunk("child line #{inspect(want)} taken at or after the deadline")
+
+    :ok
+  end
+
+  # `owner held <port> <os pid> <fd>`; a malformed line is reported by size
+  # only.
+  defp owner_line(child, deadline) do
+    line = next_line(child, deadline)
+
+    with "owner held " <> rest <- line,
+         [port_s, pid_s, fd_s] <- String.split(rest, " "),
+         {:ok, port} when port > 0 and port < 65_536 <- decimal(port_s),
+         {:ok, pid} when pid > 1 <- decimal(pid_s),
+         {:ok, fd} when fd > 0 <- decimal(fd_s) do
+      {port, pid, fd}
+    else
+      _ -> flunk("malformed or unexpected owner held line (#{byte_size(line)} bytes)")
+    end
+  end
+
+  # Pins the wrapper and the BEAM of the child started in `mode` by (PID,
+  # start time) and finds the one LISTEN socket on 127.0.0.1:`bound`, held by
+  # that BEAM.
+  defp pin_unpublished(port, bound, reported, mode) do
     # /proc/net/tcp prints the IPv4 address in host byte order.
     check(:erlang.system_info(:endian) == :little, "little-endian host")
     own = own_os_pid()
@@ -643,7 +812,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         _ -> flunk("unpublished: no OS PID for the port")
       end
 
-    {timeout, args} = child_argv(:unpublished)
+    {timeout, args} = child_argv(mode)
 
     # The wrapper: this port's own OS process, `timeout` with exactly the
     # arguments this test gave it, leading its own process group, forked by
@@ -662,7 +831,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     check({b.comm, b.ppid, b.pgrp} == {"beam.smp", wpid, wpid}, "beam stat")
     check(b.start >= w.start, "beam start time")
     [exe | rest] = cmdline(reported)
-    tail = vm_args(:unpublished) ++ ["--"]
+    tail = vm_args(mode) ++ ["--"]
     check(Path.basename(exe) == "beam.smp", "beam executable")
     check(Enum.take(rest, -length(tail)) == tail, "beam cmdline")
     net = link("/proc/#{reported}/ns/net")
@@ -688,7 +857,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     check(children(wpid) == [reported], "wrapper children re-read")
     check(link("/proc/#{reported}/ns/net") == net, "network namespace re-read")
 
-    %{wrapper: {wpid, w.start}, beam: {reported, b.start}, inode: inode, net: net}
+    %{wrapper: {wpid, w.start}, beam: {reported, b.start}, inode: inode, net: net, stat: b}
   end
 
   defp check(true, _what), do: :ok
@@ -929,6 +1098,14 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         _ -> flunk("unpublished: unreadable descriptor")
       end
     end)
+  end
+
+  # The link target of one descriptor; any read error fails.
+  defp fd_link(pid, fd) do
+    case :file.read_link_all("/proc/#{pid}/fd/#{fd}") do
+      {:ok, target} -> target
+      _ -> flunk("unpublished: unreadable descriptor")
+    end
   end
 
   # ── Assertions ──────────────────────────────────────────────────────────
