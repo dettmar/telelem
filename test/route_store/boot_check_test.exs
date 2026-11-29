@@ -661,4 +661,164 @@ defmodule RouteStore.BootCheckTest do
 
     assert out == "1 mountinfo_unreadable"
   end
+
+  ## the :artifact profile (artifact_entry.sh and RouteStore.Foreground)
+
+  defp artifact_env do
+    good_env()
+    |> Map.delete("OLDPWD")
+    |> Map.put("HOME", "/nonexistent")
+  end
+
+  test "env :artifact: exactly its own fixed set (no OLDPWD, HOME /nonexistent)" do
+    root = "/usr/local/lib/erlang"
+    assert BootCheck.env(artifact_env(), :artifact, root) == :ok
+    assert BootCheck.env(good_env(), :validated, root) == :ok
+    assert BootCheck.env(good_env(), :artifact, root) == {:error, :env_unexpected}
+    assert BootCheck.env(artifact_env(), :validated, root) == {:error, :env_unexpected}
+
+    for bad <- [
+          Map.put(artifact_env(), "OLDPWD", "/opt/artifact"),
+          Map.put(artifact_env(), "HOME", "/tmp"),
+          Map.put(artifact_env(), "ERL_LIBS", "/x"),
+          Map.put(artifact_env(), "ERL_AFLAGS", "-x"),
+          Map.delete(artifact_env(), "TELELEM_ROUTE_STORE_LOCK_DIR"),
+          Map.put(artifact_env(), "TELELEM_ROUTE_STORE_LOCK_FD", "0"),
+          :not_a_map
+        ] do
+      assert BootCheck.env(bad, :artifact, root) == {:error, :env_unexpected}
+    end
+
+    assert BootCheck.env(artifact_env(), :other, root) == {:error, :env_unexpected}
+    assert BootCheck.env(artifact_env(), :artifact, :not_a_root) == {:error, :env_unexpected}
+  end
+
+  @artifact_app ~w(/opt/artifact/rt /opt/artifact/PROVENANCE /opt/artifact/MANIFEST.sha256
+                   /opt/route-store/artifact_entry.sh /opt/route-store/boot_mounts.sh
+                   /opt/route-store/inetrc /opt/lock/with-route-store-lock /sbx/boot)
+
+  # docker_mounts/0 with the :artifact application binds and without /tmp.
+  defp artifact_mounts do
+    keep =
+      Enum.reject(docker_mounts(), fn l ->
+        p = l |> String.split(" ") |> Enum.at(4)
+        p == "/tmp" or String.starts_with?(p, "/opt/") or String.starts_with?(p, "/sbx/")
+      end)
+
+    app =
+      @artifact_app
+      |> Enum.with_index(60)
+      |> Enum.map(fn {p, i} ->
+        "#{i} 10 0:29 /c#{p} #{p} ro,nodev,relatime - zfs rpool/ROOT rw,xattr"
+      end)
+
+    keep ++
+      app ++
+      ["70 10 0:64 /t/s1 /sbx/store rw,nosuid,nodev - tmpfs tmpfs rw,nr_inodes=1048576,inode64"]
+  end
+
+  defp sh_mounts_profile(text, dir, profile) do
+    file = Path.join(dir, "mountinfo-#{System.unique_integer([:positive])}")
+    File.write!(file, text)
+
+    {out, 0} =
+      System.cmd("/bin/sh", [
+        "-c",
+        ~S{. "$1"; rs_profile "$3" || exit 9; rs_mounts "$2"; s=$?; printf '%s %s' "$s" "$RS_MOUNTS_CODE"},
+        "sh",
+        @boot_mounts_sh,
+        file,
+        Atom.to_string(profile)
+      ])
+
+    case String.split(out, " ") do
+      ["0", ""] -> :ok
+      ["1", code] -> {:error, String.to_atom(code)}
+    end
+  end
+
+  test "boot_mounts.sh profiles have BootCheck's tables" do
+    for profile <- BootCheck.profiles() do
+      {out, 0} =
+        System.cmd("/bin/sh", [
+          "-c",
+          ~S|. "$1"; rs_profile "$2" && rs_mounts_table|,
+          "sh",
+          @boot_mounts_sh,
+          Atom.to_string(profile)
+        ])
+
+      rows = out |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, " "))
+      app = for [k, p] <- rows, k in ["app_ro", "app_rw"], into: %{}, do: {p, k == "app_rw"}
+      assert app == BootCheck.app_mounts(profile), inspect(profile)
+      assert length(for [k, _] <- rows, k in ["app_ro", "app_rw"], do: k) == map_size(app)
+      std = BootCheck.std_mounts(profile)
+      assert for([k, p] <- rows, k == "std_any", do: p) == std.any
+      assert for([k, p] <- rows, k == "std_ro", do: p) == std.ro
+    end
+
+    # Sourcing alone keeps the validated tables (entry.sh does not call rs_profile).
+    {out, 0} = System.cmd("/bin/sh", ["-c", ~S|. "$1"; rs_mounts_table|, "sh", @boot_mounts_sh])
+
+    {prof, 0} =
+      System.cmd("/bin/sh", [
+        "-c",
+        ~S|. "$1"; rs_profile validated; rs_mounts_table|,
+        "sh",
+        @boot_mounts_sh
+      ])
+
+    assert out == prof
+    {_, 1} = System.cmd("/bin/sh", ["-c", ~S|. "$1"; rs_profile other|, "sh", @boot_mounts_sh])
+    assert "/tmp" not in BootCheck.std_mounts(:artifact).any
+
+    assert Map.keys(BootCheck.app_mounts(:artifact)) |> Enum.sort() ==
+             Enum.sort(["/sbx/store" | @artifact_app])
+  end
+
+  test "mounts :artifact: same verdict in boot_mounts.sh and mounts/2", %{tmp_dir: d} do
+    am = artifact_mounts()
+    j = &(Enum.join(&1, "\n") <> "\n")
+
+    tmp =
+      "18 10 0:151 / /tmp rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=65536k,inode64"
+
+    rs =
+      "31 10 0:29 /c/scripts/route-store /opt/route-store ro,nodev,relatime - zfs rpool/ROOT rw,xattr"
+
+    cases = [
+      {:ok, j.(am)},
+      {:ok, j.(Enum.reverse(am))},
+      # /tmp is not part of this profile.
+      {:mount_unexpected, j.(am ++ [tmp])},
+      # The validated profile's directory mount, and OUT/work or other OUT content.
+      {:mount_unexpected, j.(am ++ [rs])},
+      {:mount_unexpected, j.(am ++ [mi("/opt/artifact/work", "ro", "/h/w")])},
+      {:mount_unexpected, j.(am ++ [mi("/opt/artifact", "ro", "/h/out")])},
+      {:mount_unexpected, j.(am ++ [mi("/opt/route-store/entry.sh", "ro", "/h/e")])},
+      {:mount_app_set_mismatch,
+       j.(Enum.reject(am, &String.contains?(&1, " /opt/artifact/PROVENANCE ")))},
+      {:mount_app_set_mismatch,
+       j.(Enum.reject(am, &String.contains?(&1, " /opt/route-store/inetrc ")))},
+      {:mount_app_mode, j.(swap(am, "/opt/artifact/rt", mi("/opt/artifact/rt", "rw", "/c/rt")))},
+      {:mount_app_mode, j.(swap(am, "/sbx/store", mi("/sbx/store", "ro", "/h/store")))},
+      {:mount_rootfs_writable, j.(swap(am, "/", mi("/", "rw")))},
+      {:mount_propagation,
+       j.(
+         swap(am, "/opt/artifact/rt", "60 10 0:29 /c/rt /opt/artifact/rt ro shared:3 - zfs r rw")
+       )}
+    ]
+
+    for {{want, text}, i} <- Enum.with_index(cases) do
+      want = if want == :ok, do: :ok, else: {:error, want}
+      assert BootCheck.mounts(text, :artifact) == want, "case #{i}: mounts/2"
+      assert sh_mounts_profile(text, d, :artifact) == want, "case #{i}: boot_mounts.sh"
+    end
+
+    # The two profiles do not accept each other's mount sets.
+    assert BootCheck.mounts(j.(am), :validated) == {:error, :mount_unexpected}
+    assert BootCheck.mounts(j.(docker_mounts()), :artifact) == {:error, :mount_unexpected}
+    assert sh_mounts_profile(j.(docker_mounts()), d, :validated) == :ok
+    assert BootCheck.mounts(j.(am), :other) == {:error, :mountinfo_unreadable}
+  end
 end

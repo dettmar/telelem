@@ -1028,7 +1028,7 @@ out=$(timeout -k 5 "$T" docker run --rm --name "$n" --label telelem.route-store=
   "$IMAGE" /bin/sh -ec 'mkdir /tmp/e && cd /tmp/e &&
     elixirc /opt/telelem/lib/ops/boundary.ex /opt/telelem/lib/ops/plan_digest.ex \
       /opt/telelem/lib/ops/file_store.ex /opt/telelem/lib/route/revision.ex \
-      /opt/telelem/lib/sandbox/path_policy.ex >&2 && cd / &&
+      /opt/telelem/lib/sandbox/path_policy.ex /opt/route-store/store_lock.ex >&2 && cd / &&
     exec elixir -pa /tmp/e /opt/route-store/main.exs start --dir /sbx/store --tenant local --route chat' 2>&1)
 rc=$?
 expect "main.exs without the wrapper's lock exits 4" "$rc $(grep -c 'does not hold the store lock' <<<"$out")" "4 1"

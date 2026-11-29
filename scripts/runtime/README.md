@@ -1,34 +1,16 @@
 # Listener-free compiled runtime artifact (M2a staged runtime)
 
-This builds and checks an offline, compiled OTP runtime artifact for `telelem`. It boots that artifact with plain `erl`, with no listener. Once every dependency has started, a compiled step owned by the serving code contains OTP `ssl`'s own logger state. If that step runs and finds a state other than the pinned one, the boot halts with status 5.
+This builds and checks an offline, compiled OTP runtime artifact for `telelem`. It boots that artifact with plain `erl`, with no listener. After every dependency has started, a compiled step owned by the serving code contains OTP `ssl`'s own logger state, and the boot fails closed if that state is not the pinned one.
 
-This is **not** a launcher. It does not take the route-store lock, start the gateway or authorize startup or serving. It opens no socket, does no TLS handoff and calls no provider. `VERIFY_PASS` is not a serving or startup authorization.
-
-### The reviewed candidate (historical, not a forward build)
-
-The commands below reproduce the reviewed candidate as it was built. They are **not** a build from committed source going forward. Two pins are needed:
-
-- **Tools checkout:** a clean checkout at exactly `cd0c014d8270c25824a55b12276d5dcccedf9d63`, which supplies `scripts/runtime/*` and the overlay file `lib/telelem/serve/logger_containment.ex`. In that checkout the overlay file has the SHA-256 that `source-overlay` specifies, `8b2c00cb…0174bac`.
-- **Source commit:** `--commit 135cc04e9121b76eb70098e10cc49f84da7dfe62`. Its `lib/` does not contain `logger_containment.ex`, so the overlay adds a new file to the archive input and does not replace one.
-
-`--commit cd0c014…` is refused. That commit already contains the overlay path, and `provenance` accepts overlay files only if they are absent from `--commit`. A forward build from committed source would drop the `source-overlay` line and build from a commit that contains the file. That changes a tool digest, and with it `PROVENANCE`. It has not been done here, and nothing here claims anything about it.
-
-`verify` does not check which commit the tools checkout is at. It checks only the digests of the tool files and the overlay file (see below), so the checkout pin is a procedure for the operator, not something the scripts check.
+The artifact also carries a compiled, listener-free foreground store entry (`RouteStore.Foreground`, below) and its pinned pre-BEAM entry script. This directory is still **not** a launcher: nothing here starts that entry, takes the route-store lock, starts the gateway or authorizes startup. The host launcher that starts it is `scripts/route-store/launch boot-artifact` (its header documents argv, host pins and mounts). Nothing opens a socket, does a TLS handoff or calls a provider.
 
 ```sh
-# run from the root of the clean tools checkout
-test "$(git rev-parse HEAD)" = cd0c014d8270c25824a55b12276d5dcccedf9d63
-test -z "$(git status --porcelain --untracked-files=no)"
 IMG=sha256:6ca63bb1d9663e289550cefe7861b4f28ee9d670a8164b4591a6729dd4db6dc5   # approved runner image ID
-C=135cc04e9121b76eb70098e10cc49f84da7dfe62                                    # source commit (no overlay file)
-OUT=/abs/new/dir      # absolute, must not exist, outside the checkout, canonical existing parent
-scripts/runtime/build  --image-id "$IMG" --commit "$C" --out "$OUT"
-#   last line: rt-build: artifact identity (sha256 of MANIFEST.sha256) <ID>
-#   record <ID> separately from OUT
-scripts/runtime/verify --image-id "$IMG" --commit "$C" --manifest-sha256 <ID> --out "$OUT"
+C=<40-hex reviewed commit>
+scripts/runtime/build  --image-id "$IMG" --commit "$C" --out /abs/new/dir
+#   prints: artifact identity (sha256 of MANIFEST.sha256) <ID>
+scripts/runtime/verify --image-id "$IMG" --commit "$C" --manifest-sha256 <ID> --out /abs/new/dir
 ```
-
-**Keep the checkout and the artifact stable while the scripts run.** Both scripts bind-mount live host directories into their containers: the tools directory as `/tools`, and for `verify` also `OUT/rt` as `/rt`. Those mounts are read-only inside the container, but nothing stops a change on the host. Identity is checked once, before the containers start. A concurrent change on the host to the tools, the overlay file, the git objects or `OUT` during the run is not reliably detected. `build` re-hashes each staged overlay copy against its `PROVENANCE` digest right after copying it, but it does not re-hash the tools mounted at `/tools`. `verify` ends with a manifest comparison, but only against the on-disk `MANIFEST.sha256` (see "Runtime check"). Run both scripts only from a trusted checkout, on a trusted `OUT` that nothing else writes to while they run.
 
 ## Inputs, provenance and identity
 
@@ -36,21 +18,26 @@ scripts/runtime/verify --image-id "$IMG" --commit "$C" --manifest-sha256 <ID> --
 
 - the commit's git objects (tree, and `mix.exs`, `mix.lock` and `lib`);
 - the image ID;
-- `source-overlay`: new source files, each with its SHA-256. Each must be `lib/….ex`, must not exist in `--commit`, so no pinned file is replaced, and must be a regular file in the tools checkout with exactly that digest. The current overlay is `lib/telelem/serve/logger_containment.ex`. It is absent from `135cc04` and present in the `cd0c014` checkout, which is why the historical build pairs those two commits (above).
-- the SHA-256 of every tool file in this directory. `README.md` is not part of the snapshot.
+- `entry_src` lines: the blobs at the commit of `scripts/route-store/{boot_check,store_lock,foreground}.ex`, which the build compiles into the `telelem` app as `lib/route_store/*.ex`. `lib/route_store/` must not exist in the commit.
+- `prebeam` lines: the blobs at the commit of the files a launcher mounts and runs before the VM (`scripts/route-store/{artifact_entry.sh,boot_mounts.sh,inetrc}`, `scripts/with-route-store-lock`). A launcher must check its copies against these blobs.
+- the SHA-256 of every tool file in this directory, and each tool file must be byte-identical to its blob at the commit. `README.md` is not part of the snapshot.
 - the `hex-closure` tarball digests, each checked against the commit's `mix.lock`.
+
+There is no working-tree source. The earlier `source-overlay` mechanism is removed. The tools therefore build and verify only artifacts of their own commit, and no build can depend on a source pin that is not committed yet.
 
 `build` writes this as `OUT/PROVENANCE` and then builds. `MANIFEST.sha256` covers `PROVENANCE` and every file of `rt/`.
 
 ### Identity and reproducibility
 
-**Identity** is the SHA-256 of `MANIFEST.sha256`. `verify` requires it as `--manifest-sha256`, supplied independently of the directory. Before any container runs, `verify` checks three things:
+**Identity** is the SHA-256 of `MANIFEST.sha256`. `verify` requires it as `--manifest-sha256`, supplied independently of the directory. Before any container runs, `verify` runs `identity`, the one implementation that a launcher will share. It checks these things:
 
-- `sha256(MANIFEST.sha256)` must equal `--manifest-sha256`, and the manifest recomputed from `OUT` must equal `MANIFEST.sha256`.
-- `PROVENANCE` must equal what `provenance` prints now for `--commit` and `--image-id`. That means the same commit objects, the same overlay digests (the overlay file is re-hashed in the tools checkout), the same tool digests as the verifier's own files, and the same Hex digests.
+- That digest. Then `rt/` must hold only regular files and directories with names of `[A-Za-z0-9._+-]`, with no write bit on anything in `rt/`, `PROVENANCE` or `MANIFEST.sha256`. Then the recomputed manifest must equal `MANIFEST.sha256`.
+- `PROVENANCE` must be byte-identical to what `provenance` prints now for `--commit` and `--image-id`. That means the same commit objects, entry sources and pre-BEAM blobs, the same tool digests as the verifier's own files (which must be the commit's), and the same Hex digests.
 - The image must be present locally under exactly that ID.
 
-These comparisons are made in bash on command-substitution output (`$(…)` and `$(cat …)`), which drops trailing newlines and discards NUL bytes. So "equal" means equal after that normalization, not byte for byte. The manifest digest itself is compared as a full SHA-256 of the file.
+Every comparison is a `cmp` of files. None is a comparison of shell substitutions, which would drop trailing newlines. Every traversal or read failure is a refusal. After the boots, `verify` runs the whole `identity` again, as a second pin pass (see "Final identity pass" below). This byte-exact identity is separate from the VM output comparisons, which are normalized (see "How outputs are compared" below).
+
+**Keep the checkout and `OUT` stable while the scripts run.** `build` and `verify` bind-mount live host directories into their containers: the tools directory as `/tools`, and for `verify` also `OUT/rt` as `/rt`. Those mounts are read-only inside the container, but nothing stops a change on the host. `identity` checks at the moment it runs. It does not freeze anything, so a concurrent host change between or during the checks is not reliably detected. Run both scripts only from a trusted checkout, on a trusted `OUT` that nothing else writes to while they run.
 
 Supplying a different identity or a different commit fails before any boot or scratch directory is created.
 
@@ -59,7 +46,7 @@ Supplying a different identity or a different commit fails before any boot or sc
 ## Build (`build`, `build.sh`, `telelem_rt_build.erl`)
 
 - **Container:** the image is used only by its full local ID, with `--pull never`. Every container step runs with `--network none`, a read-only rootfs, `--cap-drop ALL`, no-new-privileges, the caller's uid/gid and `env -i` with a fixed environment.
-- **Source:** `git archive COMMIT mix.exs mix.lock lib`, plus the overlay files, each copied and then re-hashed. Nothing from `_build/`, `deps/`, `.cache/` or `tmp/` is reused.
+- **Source:** `git archive COMMIT mix.exs mix.lock lib`, plus the `entry_src` blobs (`git cat-file`, then re-hashed with `git hash-object`) as `lib/route_store/*.ex`. Nothing from the working tree, `_build/`, `deps/`, `.cache/` or `tmp/` is reused. The new modules join the `telelem` app, so the 21-app closure, `build.sh`, the static check and the probe are unchanged.
 - **Dependencies, without `mix deps.get`:** Hex needs its registry cache for that even offline, and that cache cannot be verified. Hex's own unpacker (`mix_hex_tarball`) must report the pinned inner and outer checksums for each tarball. Mix then runs `deps.compile` and `compile --no-deps-check --warnings-as-errors` with `MIX_ENV=prod`.
 - **Boot hook app `telelem_runtime`:** built from `telelem_runtime.app` and `telelem_runtime_app.erl`. It depends on `kernel`, `stdlib`, `ssl` and `telelem`, so it can start only when every application in the closure is running, and it is started last.
 - **Closure:** resolved from the `.app` files, starting at `telelem_runtime`. It must equal `app-closure`: 21 apps, plus `castore` recorded as absent. Each app's `ebin/` gets exactly `APP.app` plus its declared `.beam` files, which leaves out, for example, the undeclared ASN.1 compiler modules in OTP's asn1 `ebin/`. `priv/` is copied as is.
@@ -67,7 +54,7 @@ Supplying a different identity or a different commit fails before any boot or sc
 
 ## Static check (`telelem_rt_build:check/1`)
 
-`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
+`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It is unchanged from the reviewed historical candidate. It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
 
 - The `rt/`, `lib/` and `releases/0.1.0` listings against `app-closure`. Each app directory holds `ebin/`, and optionally `priv/`. Each `ebin/` listing is exactly `APP.app` plus one `.beam` per module that `.app` declares, and the `.app` `vsn` is the closure's.
 - The hook's `.app` term is exact.
@@ -132,26 +119,74 @@ The probe is verification-only. It does no containment and is not in the artifac
 | config_control (refusal control) | `telelem.boot` / Sol kernel-only control config | exit exactly 5, empty stdout and stderr | control |
 | smoke_non_qualifying | `telelem.boot` / `sys.config`, `-s init stop` | Printed only, never in the verdict. Exit 0 with no output would also be seen if the hook had not started at all, so it shows nothing about containment. | no |
 
-**How outputs are compared.** `verify` captures each VM's stdout and stderr in files and compares them in bash as `$(cat FILE)` against the expected text. Command substitution drops trailing newlines and discards NUL bytes. So "exactly" in the table means exact after that normalization, and "empty" means empty after normalization, not zero bytes. The capture runs from the start of the container command. It covers the whole VM run, but has no timestamps or markers, so `verify` cannot say where in the boot timeline any output was written. The smoke run is printed and not compared.
+**How outputs are compared.** Unlike `identity`, this comparison is not byte for byte. `verify` captures each VM's stdout and stderr in files and compares them in bash as `$(cat FILE)` against the expected text. Command substitution drops trailing newlines and discards NUL bytes. So "exactly" in the table means exact after that normalization, and "empty" means empty after normalization, not zero bytes. The capture covers the whole container command, but has no timestamps or markers, so `verify` cannot say where in the boot timeline any output was written. The treated and untreated runs each require their exact, nonempty probe stdout and an empty stderr. Only the config refusal control requires both to be empty. The smoke run is printed and not compared.
 
-**Final manifest comparison.** After all runs, `verify` recomputes the manifest from `OUT` and compares it with the `OUT/MANIFEST.sha256` file on disk. This is a comparison with that file only. It does not check `--manifest-sha256` again, rerun `provenance` or hash the tools again, so it is not a second independent pin check. It does not reliably detect concurrent host changes: a change that was reverted before the comparison, a change to both `rt/` and `MANIFEST.sha256`, or a change to the tools would not be caught. Hence the stable-checkout requirement at the top.
+**Final identity pass.** After all runs, `verify` runs the same `identity` again with the same externally supplied pins: the manifest digest, the byte-exact manifest and `PROVENANCE` (which reruns `provenance` and so rehashes the tools), and the image ID. This is a second check at one later moment, not continuous monitoring. A host change that was reverted before it is not detected. Hence the stable-staging requirement above.
 
-These are post-start observations, one VM per run. **No bootstrap-silence claim is made.** Nothing prevents logging or printing before the hook runs (between `ssl` start and containment, or earlier). Logger events that reach neither stdout nor stderr are not observed. The treated and untreated runs each require their exact, nonempty probe stdout after normalization, and stderr that is empty after normalization. Only the config refusal control requires both stdout and stderr to be empty after normalization. The smoke run is separate and non-qualifying. These comparisons show only what reached the captured stdout and stderr, after normalization. They do not place any output in the boot timeline, and it is not a claim about logger output elsewhere or during boot.
+These are post-start observations, one VM per run. **No bootstrap-silence claim is made.** Nothing prevents logging or printing before the hook runs (between `ssl` start and containment, or earlier). Logger events that reach neither stdout nor stderr are not observed. The output comparisons show only what reached the captured stdout and stderr, after normalization.
 
 **Same-VM requirement for a future bind.** The treated run qualifies only the VM it ran in. Containment changes global, per-VM `:logger` state, so a result from one VM says nothing about another VM, even of the same artifact. A future serving launcher must bind its listener **in the same VM**. Immediately before the bind it must itself require that `telelem_runtime` is running, which implies every application in the closure started and `contain/0` returned `:ok`, and then a fresh `Diagnostics.check/0 == :ok`. A verification run elsewhere does not substitute for that. Nothing here binds, so that check is not implemented.
 
 **Host stability and non-attestation.** The runs show how this image behaves on this host's Docker daemon and kernel at the time of the run. They do not attest the host, the daemon or the image (the image is identified only by its local ID). They are not evidence for another host or a later daemon or kernel. Rerun `verify` where the artifact will run.
 
+## Compiled foreground store entry
+
+These are the in-container and in-VM halves of the `boot-artifact` launcher mode (`scripts/route-store/launch`). They open, fetch and stop a provisioned store. They do not provision, write records, listen or serve.
+
+- **Pre-BEAM (`scripts/route-store/artifact_entry.sh`, a `prebeam` file).** Arguments: `TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT`. The boot-input manifest digest and the artifact identity are separate arguments. Its steps, in order, all before `erl`:
+  1. The mount boundary, using builtins only (`boot_mounts.sh` with `rs_profile artifact`). The read-only mounts are `/opt/artifact/{rt,PROVENANCE,MANIFEST.sha256}` (nothing else of OUT, so no `work/` or verifier scratch), `/opt/route-store/{artifact_entry.sh,boot_mounts.sh,inetrc}`, the lock wrapper and `/sbx/boot`. The only writable mount is `/sbx/store`. There is **no `/tmp`**.
+  2. The exact environment, compared entry by entry: NUL-terminated `env -0` entries in C byte order, against a pinned digest. A newline inside a value never becomes an entry boundary.
+  3. The pinned `inetrc` bytes.
+  4. The mounted artifact (`boot_mounts.sh` `rs_artifact`). The listing must be exact, and `sha256(MANIFEST.sha256)` must equal `ARTIFACT_SHA256`. `rt/` may hold only files and directories, with plain names. The manifest recomputed from the mounted `PROVENANCE` and every `rt/` file must equal `MANIFEST.sha256` byte for byte, so the set and every hash are covered. The `PROVENANCE` commit line must equal `COMMIT`.
+
+  Every traversal, hash, listing and comparison status is checked. Each pipeline stage reports its own exit status, so no stage failure is ignored. None of it needs a writable file system.
+
+  Then it `exec`s the lock wrapper, which execs `erl -mode embedded … -s Elixir.RouteStore.Foreground main …`. A refusal is exit 5 with one `entry_*` line.
+- **Same-VM gate (`Telelem.Serve.RuntimeGate`, serving-owned, reusable by a future bind).** It is a pure `check(snapshot, expected)` and never raises. It requires:
+  - started `{app, vsn}` set equal to the `.rel`, with the hook `telelem_runtime` 0.1.0 among them;
+  - embedded mode, not distributed;
+  - Logger level `none`, no handlers and no module levels;
+  - a fresh, unchanged `Diagnostics.check/0 == :ok`, read last.
+- **In-VM order (`RouteStore.Foreground`).** `main/1` returns to `init`, and the runner waits for `{started, started}`, then swaps the SIGTERM handler. The checks then run in this order:
+  1. closed args (exit 2);
+  2. exact `beam.smp` argv and PID 1 (exit 6);
+  3. gate G1 (exit 6);
+  4. corroboration after load: the manifest digest, every manifested byte, the `PROVENANCE` commit, and the code path and loaded code from the artifact (exit 6);
+  5. trusted store directory (exit 2);
+  6. lock L1 through the shared `RouteStore.StoreLock` (exit 4);
+  7. env, resolver, mounts (`BootCheck` profile `:artifact`) and boot inputs (exit 5);
+  8. a pending stop gives `stopped`/`not_opened`;
+  9. lock L2, which must be the same descriptor, device and inode (exit 4);
+  10. a fresh gate G2 (exit 6), then the pending-stop check again;
+  11. `FileStore.start/1`, then `fetch` (exit 3).
+
+  The final readiness decision (`ready_decision/2`) runs immediately before the `ready` write, with nothing in between. It is keyed to the exact monitored store (monitor ref and pid), and checks in this order:
+  1. a pending DOWN of that monitor → `store_down`, exit 1;
+  2. the pid not alive → the same;
+  3. a pending stop → no `ready`; the store is closed, and `stopped`/`closed` is emitted only if that close returned `:ok`;
+  4. otherwise `ready`.
+
+  Other messages, including other monitors' DOWNs, stay queued and change nothing. **No FileStore call and no route-record access happen before the gates.** The lock wrapper itself opened the store directory earlier.
+- **Readiness.** `ready` means only "store open under the lock", with `listener:"none"` and `serving:"not_authorized"`. Exit 0 proves none of that. The decision is not atomic. A mailbox and liveness check reads one moment, and a SIGTERM (its stop message is sent asynchronously) or a store exit can arrive just after it. The loop then handles that event, so `ready` may be followed at once by `stopped` or `store_down`. No check here can make readiness atomic against future signals. A SIGTERM before the handler swap goes to OTP's `init:stop`, which may exit 0 with no event. A boot that never reaches `main/1` is not bounded inside the VM. The supervisor must key readiness on `ready` and apply its own startup deadline.
+- **Shared lock check.** `RouteStore.StoreLock` is now also what `main.exs` uses, with the same argv, message and exit 4. `entry.sh` compiles it in every mode, together with `boot_check.ex` (the shared `main.exs` references both). `boot_check.ex` is an `entry_src` file; its header comment still says it is compiled for boot-validated only, and is left as is so that its blob stays the one already pinned.
+
+## Historical artifacts (cand4)
+
+cand4 (identity `af78765b52174c9f87944a9af09b822378894f1a85d1283978364a3c94bdee3a`) is a two-pin historical build: the tools from a clean checkout of `cd0c014d8270c25824a55b12276d5dcccedf9d63`, and `--commit 135cc04e9121b76eb70098e10cc49f84da7dfe62` plus the `source-overlay` declaration of `lib/telelem/serve/logger_containment.ex` (`8b2c00cb…`), a file absent from `135cc04` and taken from the `cd0c014` checkout. Its evidence is valid for exactly that tuple. It can be re-verified only with `cd0c014`'s own tools, for example from a detached worktree of `cd0c014`: `scripts/runtime/verify --image-id IMG --commit 135cc04e9121b76eb70098e10cc49f84da7dfe62 --manifest-sha256 af78765b… --out CAND4_OUT`. These tools refuse that tuple: `135cc04` has no `scripts/runtime`, and `cd0c014`'s tool blobs differ from these. Provenance matching was not relaxed to accept it.
+
+The reviewed historical README, with the full two-pin procedure and the caveats of those older tools (which compared identity on normalized shell substitutions, for example), is `git show 7a039b0:scripts/runtime/README.md`. It describes `cd0c014`'s tools, not these.
+
 ## Remaining holds and limits
 
 - **Partial boot:** `init` ignores `start_boot` errors for *every* application. If a dependency fails to start, `telelem_runtime` cannot start either, so containment does not run and nothing halts. The boot then completes in an untreated or partial state. This is why the bare boot is non-qualifying, and why the future bind must check in the same VM (above). Nothing here does that yet.
 - **Refusal diagnosis:** the hook reports nothing, so a refusal shows only as status 5. Which code refused is not visible outside the VM.
-- **Historical artifacts:** artifacts built by earlier candidates are history. Their `PROVENANCE` names earlier tool digests, so `verify` from this candidate refuses them. They are not the approved artifact. The reviewed candidate itself is historical too: it pairs the `cd0c014` tools checkout with source `135cc04` (top).
-- **No deadline:** `verify` has no outer timeout (see "The hook").
-- **Stable inputs required:** the live tools and `rt/` mounts, and the one-time identity check, require a trusted, unchanging checkout and `OUT` for the whole run (top).
+- **Historical artifacts:** artifacts built by earlier candidates (for example the scratch `fin-X` and `fin-Y`, and cand4, above) are history. Their `PROVENANCE` names earlier tool digests, so `verify` from this candidate refuses them. A new artifact must be built from the commit that contains these tools.
 - **Global logger:** `:logger` is global. Containment is a check-then-change on separate reads (a race window), and `ssl` restarting would add its handler again. `Diagnostics` remains a snapshot.
-- **Source overlay:** the overlay file is identified by digest. It is committed in `cd0c014`, but the build still takes it from the working tree on top of `135cc04`. Before any release, drop the `source-overlay` line and build from a commit that contains the file. That is a new `PROVENANCE` and a new artifact, and it has not been done. Tool files are identified by digest only.
+- **Pinned argv and environment:** the foreground entry's exact `beam.smp` argv and environment are derived from the pins observed for this image (the probe's argv, and `boot-validated`'s env without its `cd`). They have not been observed for this entry yet. A mismatch fails closed (exit 6 or 5). It is fixed only by a new commit and a new artifact.
+- **No deadline:** `verify` has no outer timeout (see "The hook").
+- **Normalized output comparison:** VM stdout and stderr are compared after command-substitution normalization, not byte for byte (see "How outputs are compared"). Only `identity` is byte-exact.
+- **Stable staging:** a read-only bind does not freeze host bytes. The tools checkout and `OUT` must be trusted and unchanging while `build` and `verify` run (their live `/tools` and `/rt` mounts), and OUT and BOOT_DIR must be trusted, stable staging until the VM exits. The two `identity` passes and the in-VM byte recheck are checks at single moments, the latter corroboration after load.
 - **Not reproducible byte for byte:** see "Identity and reproducibility" above.
 - **Protocols and ERTS:** protocols are not consolidated. ERTS comes from the image, not the artifact.
 - **Trust:** the Docker daemon and the image are trusted.
-- **Not covered:** store lock, foreground launcher, signals, startup authorization, TLS and listeners.
+- **Not covered:** any real run of `launch boot-artifact` (ordinary tests check only its argv and host-directory refusals with a fake docker and its mounts, pre-BEAM list and environment statically, `test/route_store/launch_test.exs`), any run of the foreground entry, startup authorization, TLS and listeners.

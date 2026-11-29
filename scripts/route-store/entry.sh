@@ -5,9 +5,10 @@
 #
 #   entry.sh provision|start|boot-validated [main.exs options...]
 #
-# 1. Compile the store and sandbox modules and boot_check.ex (main.exs references
-#    RouteStore.BootCheck in every mode) from the read-only checkout sources into the
-#    container's private /tmp (before the lock, so no compiler child inherits it).
+# 1. Compile the store and sandbox modules, the shared lock check (store_lock.ex) and
+#    boot_check.ex (main.exs references RouteStore.StoreLock and RouteStore.BootCheck
+#    in every mode) from the read-only checkout sources into the container's private
+#    /tmp (before the lock, so no compiler child inherits it).
 # 2. exec the lock wrapper on /sbx/store, which execs `elixir`, which execs `erl`,
 #    which execs beam.smp: one PID (the container's PID 1) from the wrapper onwards,
 #    and that process holds the locked descriptor until it exits.
@@ -58,14 +59,15 @@ fi
 
 mkdir /tmp/ebin
 cd /tmp/ebin
-# One module set for every mode: main.exs is shared and references RouteStore.BootCheck
-# (and through it the sandbox modules), so each mode compiles all of them. Fixed paths
-# without spaces or glob characters, so the unquoted expansion is exact.
+# One module set for every mode: main.exs is shared and references RouteStore.StoreLock
+# and RouteStore.BootCheck (and through it the sandbox modules), so each mode compiles
+# all of them. Fixed paths without spaces or glob characters, so the unquoted
+# expansion is exact.
 srcs='/opt/telelem/src/boundary.ex /opt/telelem/src/plan_digest.ex
 /opt/telelem/src/file_store.ex /opt/telelem/src/revision.ex
 /opt/telelem/src/path_policy.ex /opt/telelem/src/id.ex /opt/telelem/src/bindings.ex
 /opt/telelem/src/verified_target.ex /opt/telelem/src/bootstrap.ex
-/opt/route-store/boot_check.ex'
+/opt/route-store/store_lock.ex /opt/route-store/boot_check.ex'
 if [ "$mode" = boot-validated ]; then
   # shellcheck disable=SC2086
   elixirc --warnings-as-errors $srcs >/dev/null 2>&1 || boot_refuse compile_failed

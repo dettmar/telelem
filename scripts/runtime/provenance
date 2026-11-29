@@ -3,19 +3,25 @@
 #
 #   scripts/runtime/provenance COMMIT IMAGE_ID
 #
-# The output depends only on COMMIT's git objects in this checkout, IMAGE_ID, the
-# tool files of this directory and the overlay files they name. Nothing is read from
-# a build. scripts/runtime/build writes it as OUT/PROVENANCE; scripts/runtime/verify
+# The output depends only on COMMIT's git objects in this checkout, IMAGE_ID and the
+# tool files of this directory, and every tool file must be byte-identical to its blob
+# at COMMIT: these tools build and verify only artifacts of their own commit. There is
+# no working-tree source: the earlier source-overlay mechanism is gone (an artifact
+# built with it, such as cand4, is verified only with the tools of the commit that
+# still had it; README "Historical artifacts"). Nothing is read from a build.
+# scripts/runtime/build writes the output as OUT/PROVENANCE; scripts/runtime/identity
 # runs it again and requires OUT/PROVENANCE to be byte-identical. A valid PROVENANCE
 # therefore states *which reviewed inputs* were meant; MANIFEST.sha256 and the
 # independently supplied manifest digest bind it to one artifact (identity). It says
 # nothing about whether a rebuild gives the same bytes (it does not; see README).
 #
-# Lines, in this order:
+# Lines, in this order (the first line is always the commit line):
 #   commit HEX40 / image sha256:HEX64 / src_tree TREE / src_path P OBJ (mix.exs,
-#   mix.lock, lib) / overlay SHA256 PATH (source-overlay, each checked here) /
-#   tool SHA256 scripts/runtime/F (each tool file) / hex OUTER NAME-VSN.tar
-#   (hex-closure, each line checked against COMMIT's mix.lock) / lock_not_staged ...
+#   mix.lock, lib) / entry_src P OBJ (scripts/route-store sources the build compiles
+#   into the telelem app, from these blobs) / prebeam P OBJ (files a launcher mounts
+#   and runs before the VM; it must check its copies against these blobs) / tool
+#   SHA256 scripts/runtime/F (each tool file) / hex OUTER NAME-VSN.tar (hex-closure,
+#   each line checked against COMMIT's mix.lock) / lock_not_staged ...
 #
 # Exit 0, or 2 with "rt-provenance: ..." on stderr and nothing useful on stdout.
 set -euo pipefail
@@ -27,9 +33,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 # Every file that feeds the build or the verification (README.md is documentation
 # and is not part of the snapshot).
-TOOLS=(app-closure build build.sh hex-closure provenance source-overlay sys.config
+TOOLS=(app-closure build build.sh hex-closure identity provenance sys.config
        telelem_rt_build.erl telelem_rt_probe.erl telelem_runtime.app
        telelem_runtime_app.erl verify)
+# Compiled into the artifact's telelem app as lib/route_store/NAME (build).
+ENTRY_SRC=(scripts/route-store/boot_check.ex scripts/route-store/store_lock.ex
+           scripts/route-store/foreground.ex)
+# Run before the artifact VM (scripts/route-store/artifact_entry.sh and what it uses).
+PREBEAM=(scripts/route-store/artifact_entry.sh scripts/route-store/boot_mounts.sh
+         scripts/route-store/inetrc scripts/with-route-store-lock)
 
 (($# == 2)) || die "usage: provenance COMMIT IMAGE_ID"
 commit=$1 image=$2
@@ -37,22 +49,35 @@ commit=$1 image=$2
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "IMAGE_ID must be sha256:<64 hex>"
 got=$(git -C "$ROOT" rev-parse --verify --quiet "$commit^{commit}") || die "commit $commit not found"
 [[ $got == "$commit" ]] || die "commit does not resolve to itself"
-for f in "${TOOLS[@]}"; do [[ -f $HERE/$f && ! -L $HERE/$f ]] || die "missing tool file $f"; done
+# blob PATH: the object ID of PATH at COMMIT, only if it is a blob (a file).
+blob() {
+  local o
+  o=$(git -C "$ROOT" rev-parse --verify --quiet "$commit:$1") || return 1
+  [[ $(git -C "$ROOT" cat-file -t "$o") == blob ]] || return 1
+  printf '%s\n' "$o"
+}
+for f in "${TOOLS[@]}"; do
+  [[ -f $HERE/$f && ! -L $HERE/$f ]] || die "missing tool file $f"
+  want=$(blob "scripts/runtime/$f") || die "tool $f is not in $commit"
+  got=$(git -C "$ROOT" hash-object --no-filters -- "$HERE/$f") || die "cannot hash tool $f"
+  [[ $got == "$want" ]] || die "tool $f differs from its blob at $commit"
+done
 
 echo "commit $commit"
 echo "image $image"
 echo "src_tree $(git -C "$ROOT" rev-parse "$commit^{tree}")"
 for p in mix.exs mix.lock lib; do echo "src_path $p $(git -C "$ROOT" rev-parse "$commit:$p")"; done
 
-while read -r sha path extra; do
-  [[ -z $sha || $sha == \#* ]] && continue
-  [[ -z ${extra-} && $sha =~ ^[0-9a-f]{64}$ && $path =~ ^lib/[a-z0-9_/]+\.ex$ && $path != *//* ]] ||
-    die "bad source-overlay line: $sha $path"
-  ! git -C "$ROOT" cat-file -e "$commit:$path" 2>/dev/null || die "overlay $path exists in $commit (new files only)"
-  [[ -f $ROOT/$path && ! -L $ROOT/$path ]] || die "overlay $path is not a regular file"
-  [[ $(sha256sum -- "$ROOT/$path" | cut -d' ' -f1) == "$sha" ]] || die "overlay $path digest mismatch"
-  echo "overlay $sha $path"
-done <"$HERE/source-overlay"
+for p in "${ENTRY_SRC[@]}"; do
+  obj=$(blob "$p") || die "$p is not in $commit"
+  n=${p##*/}
+  ! git -C "$ROOT" cat-file -e "$commit:lib/route_store/$n" 2>/dev/null || die "lib/route_store/$n exists in $commit"
+  echo "entry_src $p $obj"
+done
+for p in "${PREBEAM[@]}"; do
+  obj=$(blob "$p") || die "$p is not in $commit"
+  echo "prebeam $p $obj"
+done
 
 for f in "${TOOLS[@]}"; do echo "tool $(sha256sum -- "$HERE/$f" | cut -d' ' -f1) scripts/runtime/$f"; done
 

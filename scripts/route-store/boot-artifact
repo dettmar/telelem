@@ -1,0 +1,5 @@
+#!/bin/bash
+# Foreground start of the compiled runtime artifact's store entry after host identity and
+# pre-BEAM pin checks; never provisions, opens no listener, dials nothing and authorizes
+# no serving. See scripts/route-store/launch (boot-artifact).
+exec "$(dirname "${BASH_SOURCE[0]}")/launch" boot-artifact "$@"

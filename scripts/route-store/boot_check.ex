@@ -1,7 +1,9 @@
 # Boot-input preflight for `scripts/route-store/launch boot-validated` (M2a, TEL-014/015
-# local slice). Compiled by entry.sh, in the writer container only, in every mode (the
-# shared main.exs references this module; only boot-validated calls it);
-# test/route_store/boot_check_test.exs loads this file directly.
+# local slice) and for the compiled runtime artifact's foreground entry
+# (RouteStore.Foreground, profile :artifact). Compiled by entry.sh, in the writer
+# container only, for boot-validated; scripts/runtime/build compiles the commit's blob
+# of this file into the artifact's telelem app; test/route_store/boot_check_test.exs
+# loads this file directly.
 #
 # Every check returns :ok / {:ok, _} or {:error, code}, where code is an atom from the
 # closed set in @codes. No error ever carries file contents, paths, key material or a
@@ -10,21 +12,19 @@
 # What is checked (main.exs runs these after the lock check and before any FileStore
 # call; see scripts/route-store/launch for the trust assumptions):
 #
-#   env/1       the BEAM's actual environment is exactly the fixed set entry.sh and the
-#               lock wrapper produce (nothing inherited from the image or the host).
+#   env/1,3     the BEAM's actual environment is exactly the fixed set entry.sh (or
+#               artifact_entry.sh) and the lock wrapper produce (nothing inherited from
+#               the image or the host); one exact set per profile.
 #   resolver/1  the resolver option the booted VM actually uses is hosts-file only,
 #               from the pinned ERL_INETRC path (entry.sh pinned its bytes pre-boot).
-#   mounts/1    /proc/self/mountinfo: no propagation tags, a read-only rootfs, the
+#   mounts/1,2  /proc/self/mountinfo, per profile: no propagation tags, a read-only rootfs, the
 #               exact closed set of application mounts below /opt and /sbx (all
-#               read-only except the store at /sbx/store), and every other mount point
-#               on a fixed path list with a fixed mode rule (@std_any, @std_ro, /sys
-#               read-only, below /proc read-only or bound from /null). Only mount point,
-#               read-only flag and (below /proc) bind root are checked, not fstype,
-#               source or other options, so this does not establish that those mounts
-#               are docker's own. entry.sh already ran the same policy before any BEAM
+#               read-only except the store at /sbx/store), and only docker's standard
+#               mounts elsewhere. entry.sh already ran the same policy before any BEAM
 #               (boot_mounts.sh); this is the writer's runtime recheck. The tables are
-#               shared by test: app_mounts/0, std_mounts/0 must equal boot_mounts.sh's,
-#               and both give the same verdict on the test's mountinfo cases.
+#               shared by test: app_mounts/1, std_mounts/1 must equal boot_mounts.sh's
+#               (rs_profile), and both give the same verdict on the test's mountinfo
+#               cases. The :artifact profile has no /tmp mount at all.
 #   inputs/1    the staged boot directory against the versioned closed manifest:
 #               manifest digest supplied independently (argv), exact roles, exact byte
 #               lengths and SHA-256 per file, manifest/bootstrap/start tenant equal,
@@ -97,18 +97,39 @@ defmodule RouteStore.BootCheck do
   @lock_dir "/sbx/store"
 
   @src ~w(boundary plan_digest file_store revision path_policy id bindings verified_target bootstrap)
-  # Application mounts of this mode: exact set; true = must be rw, false = must be ro.
-  @app_mounts Map.merge(
-                Map.new(@src, &{"/opt/telelem/src/#{&1}.ex", false}),
-                %{
-                  "/opt/route-store" => false,
-                  "/opt/lock/with-route-store-lock" => false,
-                  "/sbx/boot" => false,
-                  "/sbx/store" => true
-                }
-              )
+  # Mount profiles. :validated is `entry.sh boot-validated` (script mode, sources compiled
+  # at run time into /tmp). :artifact is `artifact_entry.sh` (the compiled runtime
+  # artifact; no compiler, no /tmp). Application mounts: exact set; true = must be rw,
+  # false = must be ro. boot_mounts.sh holds the same tables (rs_profile).
+  @app_mounts %{
+    validated:
+      Map.merge(
+        Map.new(@src, &{"/opt/telelem/src/#{&1}.ex", false}),
+        %{
+          "/opt/route-store" => false,
+          "/opt/lock/with-route-store-lock" => false,
+          "/sbx/boot" => false,
+          "/sbx/store" => true
+        }
+      ),
+    artifact: %{
+      "/opt/artifact/rt" => false,
+      "/opt/artifact/PROVENANCE" => false,
+      "/opt/artifact/MANIFEST.sha256" => false,
+      "/opt/route-store/artifact_entry.sh" => false,
+      "/opt/route-store/boot_mounts.sh" => false,
+      "/opt/route-store/inetrc" => false,
+      "/opt/lock/with-route-store-lock" => false,
+      "/sbx/boot" => false,
+      "/sbx/store" => true
+    }
+  }
   @std_ro ~w(/etc/hostname /etc/hosts /etc/resolv.conf)
-  @std_any ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm /tmp)
+  @std_any %{
+    validated: ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm /tmp),
+    artifact: ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm)
+  }
+  @profiles [:validated, :artifact]
 
   @codes ~w(env_unexpected resolver_unexpected mountinfo_unreadable mount_unexpected
             mount_propagation mount_rootfs_writable mount_app_set_mismatch mount_app_mode
@@ -133,29 +154,36 @@ defmodule RouteStore.BootCheck do
   def manifest_version, do: @manifest_version
 
   @doc false
-  def app_mounts, do: @app_mounts
+  def profiles, do: @profiles
 
   @doc false
-  def std_mounts, do: %{any: @std_any, ro: @std_ro}
+  def app_mounts(profile \\ :validated) when profile in @profiles,
+    do: Map.fetch!(@app_mounts, profile)
+
+  @doc false
+  def std_mounts(profile \\ :validated) when profile in @profiles,
+    do: %{any: Map.fetch!(@std_any, profile), ro: @std_ro}
 
   ## environment ----------------------------------------------------------------------
 
   @doc """
   `env` is the BEAM's actual environment (`System.get_env/0`). It must be exactly the
-  set produced by the launcher's `env -i` list, the `cd`s in entry.sh, the lock
-  wrapper and `erl`, with these values. Only the lock fd number varies.
+  set produced by the launcher's `env -i` list, the `cd`s in entry.sh (profile
+  `:validated`; artifact_entry.sh for `:artifact` does no `cd`), the lock wrapper and
+  `erl`, with these values. Only the lock fd number varies. `env/1,2` is the
+  `:validated` profile.
   """
-  def env(env, root \\ :code.root_dir() |> List.to_string()) do
+  def env(env, root \\ :code.root_dir() |> List.to_string()), do: env(env, :validated, root)
+
+  def env(env, profile, root) when profile in @profiles and is_binary(root) do
     bindir = "#{root}/erts-#{:erlang.system_info(:version)}/bin"
 
-    want = %{
+    common = %{
       "BINDIR" => bindir,
       "EMU" => "beam",
       "ERL_CRASH_DUMP_SECONDS" => "0",
       "ERL_INETRC" => @inetrc,
-      "HOME" => "/tmp",
       "LANG" => "C.UTF-8",
-      "OLDPWD" => "/tmp/ebin",
       "PATH" => "#{bindir}:#{root}/bin:/usr/local/bin:/usr/bin:/bin",
       "PROGNAME" => "erl",
       "PWD" => "/",
@@ -163,6 +191,12 @@ defmodule RouteStore.BootCheck do
       "SHLVL" => "0",
       "TELELEM_ROUTE_STORE_LOCK_DIR" => @lock_dir
     }
+
+    want =
+      case profile do
+        :validated -> Map.merge(common, %{"HOME" => "/tmp", "OLDPWD" => "/tmp/ebin"})
+        :artifact -> Map.put(common, "HOME", "/nonexistent")
+      end
 
     with true <- is_map(env),
          {fd, rest} <- Map.pop(env, "TELELEM_ROUTE_STORE_LOCK_FD"),
@@ -173,6 +207,8 @@ defmodule RouteStore.BootCheck do
       _ -> {:error, :env_unexpected}
     end
   end
+
+  def env(_env, _profile, _root), do: {:error, :env_unexpected}
 
   ## resolver -------------------------------------------------------------------------
 
@@ -185,18 +221,26 @@ defmodule RouteStore.BootCheck do
 
   ## mounts ---------------------------------------------------------------------------
 
-  @doc "Check `/proc/self/mountinfo` text (see module header)."
-  def mounts(text) when is_binary(text) do
+  @doc """
+  Check `/proc/self/mountinfo` text (see module header) against a mount profile.
+  `mounts/1` is the `:validated` profile.
+  """
+  def mounts(text, profile \\ :validated)
+
+  def mounts(text, profile) when is_binary(text) and profile in @profiles do
+    app = Map.fetch!(@app_mounts, profile)
+    any = Map.fetch!(@std_any, profile)
+
     with {:ok, ms} <- parse_mountinfo(text),
          :ok <- unique_points(ms),
          :ok <- rootfs_ro(ms),
-         :ok <- every_mount_known(ms),
-         :ok <- app_set(ms) do
+         :ok <- every_mount_known(ms, app, any),
+         :ok <- app_set(ms, app) do
       :ok
     end
   end
 
-  def mounts(_), do: {:error, :mountinfo_unreadable}
+  def mounts(_, _), do: {:error, :mountinfo_unreadable}
 
   # Per line, in this order: single spaces only (no empty field) and at least six
   # fields, else unreadable; field 7 must be the "-" separator, so a mount with any
@@ -251,30 +295,34 @@ defmodule RouteStore.BootCheck do
     end
   end
 
-  defp every_mount_known(ms) do
-    if Enum.all?(ms, &known?/1), do: :ok, else: {:error, :mount_unexpected}
+  defp every_mount_known(ms, app, any) do
+    if Enum.all?(ms, &known?(&1, app, any)), do: :ok, else: {:error, :mount_unexpected}
   end
 
-  defp known?(%{point: "/"}), do: true
-  defp known?(%{point: p}) when is_map_key(@app_mounts, p), do: true
-  defp known?(%{point: p}) when p in @std_any, do: true
-  defp known?(%{point: p, rw: rw}) when p in @std_ro, do: not rw
-  defp known?(%{point: "/sys" <> _ = p, rw: rw}), do: under_sys?(p) and not rw
+  defp known?(%{point: "/"}, _app, _any), do: true
+  defp known?(%{point: p}, app, _any) when is_map_key(app, p), do: true
 
-  # Below /proc: read-only masks, or docker's masked paths bound from /dev/null.
-  defp known?(%{point: "/proc/" <> _, root: root, rw: rw}), do: not rw or root == "/null"
-  defp known?(_), do: false
+  defp known?(%{point: p} = m, _app, any) do
+    cond do
+      p in any -> true
+      p in @std_ro -> not m.rw
+      String.starts_with?(p, "/sys") -> under_sys?(p) and not m.rw
+      # Below /proc: read-only masks, or docker's masked paths bound from /dev/null.
+      String.starts_with?(p, "/proc/") -> not m.rw or m.root == "/null"
+      true -> false
+    end
+  end
 
   defp under_sys?(p), do: p == "/sys" or String.starts_with?(p, "/sys/")
 
-  defp app_set(ms) do
+  defp app_set(ms, want) do
     app = for m <- ms, app_point?(m.point), into: %{}, do: {m.point, m.rw}
 
     cond do
-      Map.keys(app) |> Enum.sort() != Map.keys(@app_mounts) |> Enum.sort() ->
+      Map.keys(app) |> Enum.sort() != Map.keys(want) |> Enum.sort() ->
         {:error, :mount_app_set_mismatch}
 
-      app != @app_mounts ->
+      app != want ->
         {:error, :mount_app_mode}
 
       true ->

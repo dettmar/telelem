@@ -1,0 +1,446 @@
+for f <- ~w(store_lock boot_check foreground),
+    do: Code.require_file("../../scripts/route-store/#{f}.ex", __DIR__)
+
+defmodule RouteStore.ForegroundTest do
+  # The compiled foreground entry's ordering, over fake io (pure fixtures). These are not
+  # real-VM evidence: they show the order of checks, that no FileStore call happens
+  # before the gates, and that no false "ready" is produced. The real path runs only in
+  # the artifact VM (scripts/route-store/artifact_entry.sh).
+  use ExUnit.Case, async: true
+
+  alias RouteStore.Foreground, as: F
+  alias Telelem.Route.Revision
+
+  @b String.duplicate("b", 64)
+  @a String.duplicate("a", 64)
+  @c String.duplicate("c", 40)
+  @opts %{tenant: "local", route: "chat", boot_sha256: @b, artifact_sha256: @a, commit: @c}
+  @lock %{fd: 9, dev: 2049, ino: 42}
+  @summary %{manifest_sha256: @b, tenant_id: "local"}
+
+  defp revision do
+    Revision.new!(%{
+      route_id: "chat",
+      rev: 3,
+      deployments: ["a", "b"],
+      preferred: "a",
+      fallback_on_refusal: true,
+      deadline_ms: 5000,
+      max_attempts: 2
+    })
+  end
+
+  # Each callback records its name, then returns the fixed or next scripted value, or
+  # calls a function given as the value (for example the real mailbox helpers).
+  @arity %{pending_down: 2, alive: 1}
+
+  defp io(over \\ %{}) do
+    me = self()
+
+    base = %{
+      args: {:ok, @opts},
+      argv_ok: true,
+      gate: :ok,
+      artifact_ok: :ok,
+      trusted_dir: :ok,
+      lock: {:ok, @lock},
+      boot: {:ok, @summary},
+      pending_stop: nil,
+      store_start: {:ok, me},
+      store_fetch: {:ok, %{revision: revision(), last_plan_digest: nil}},
+      store_stop: :ok,
+      os_pid: "1",
+      pending_down: &F.pending_down?/2,
+      alive: true
+    }
+
+    vals = Map.merge(base, over)
+    for k <- Map.keys(vals), do: Process.delete({:n, k})
+
+    calls =
+      Map.new(vals, fn {k, v} ->
+        f =
+          case Map.get(@arity, k, 0) do
+            0 ->
+              fn ->
+                send(me, {:call, k})
+                next(k, v, [])
+              end
+
+            1 ->
+              fn a ->
+                send(me, {:call, k})
+                next(k, v, [a])
+              end
+
+            2 ->
+              fn a, b ->
+                send(me, {:call, k})
+                next(k, v, [a, b])
+              end
+          end
+
+        {k, f}
+      end)
+
+    Map.put(calls, :monitor, fn pid ->
+      send(me, {:call, :monitor})
+      Process.monitor(pid)
+    end)
+  end
+
+  # {:seq, [v1, v2, ...]}: successive calls return successive values (last repeats).
+  defp next(k, {:seq, vs}, _args) do
+    n = Process.get({:n, k}, 0)
+    Process.put({:n, k}, n + 1)
+    Enum.at(vs, n, List.last(vs))
+  end
+
+  defp next(_k, f, args) when is_function(f), do: apply(f, args)
+  defp next(_k, v, _args), do: v
+
+  defp calls do
+    receive do
+      {:call, k} -> [k | calls()]
+    after
+      0 -> []
+    end
+  end
+
+  @full [
+    :args,
+    :argv_ok,
+    :gate,
+    :artifact_ok,
+    :trusted_dir,
+    :lock,
+    :boot,
+    :pending_stop,
+    :lock,
+    :gate,
+    :pending_stop,
+    :store_start,
+    :monitor,
+    :store_fetch,
+    :os_pid
+  ]
+
+  # The final readiness decision, in order.
+  @publish [:pending_down, :alive, :pending_stop]
+
+  test "positive: the full order, then the readiness decision publishes a non-serving ready" do
+    io = io()
+    assert {:opened, %{ready: r, pid: pid, ref: ref} = ctx} = F.sequence(io)
+    assert is_reference(ref) and pid == self()
+    assert calls() == @full
+    assert F.ready_decision(ctx, io) == {:publish, r}
+    assert calls() == @publish
+
+    assert %{
+             event: "ready",
+             mode: "boot_artifact",
+             listener: "none",
+             serving: "not_authorized",
+             runtime: "gate_pass",
+             artifact_sha256: @a,
+             commit: @c,
+             tenant_id: "local",
+             boot: @summary,
+             record: %{route_id: "chat", rev: 3, last_plan_digest: nil}
+           } = r
+  end
+
+  # Prefix of @full up to and including the step that refused.
+  defp upto(n), do: Enum.take(@full, n)
+
+  defp refused(over), do: {F.sequence(io(over)), calls()}
+
+  test "refusals before the store: exit status, output and no FileStore call" do
+    cases = [
+      {%{args: :error}, 2, upto(1)},
+      {%{argv_ok: false}, 6, upto(2)},
+      {%{gate: {:refuse, [:hook_not_running]}}, 6, upto(3)},
+      {%{artifact_ok: {:refuse, [:artifact_files_mismatch]}}, 6, upto(4)},
+      {%{trusted_dir: :error}, 2, upto(5)},
+      {%{lock: :error}, 4, upto(6)},
+      {%{boot: {:error, :mount_unexpected}}, 5, upto(7)},
+      {%{boot: {:error, :env_unexpected}}, 5, upto(7)},
+      {%{lock: {:seq, [{:ok, @lock}, :error]}}, 4, upto(9)},
+      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | fd: 10}}]}}, 4, upto(9)},
+      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | ino: 43}}]}}, 4, upto(9)},
+      {%{gate: {:seq, [:ok, {:refuse, [:diagnostics_refused]}]}}, 6, upto(10)}
+    ]
+
+    for {over, status, want_calls} <- cases do
+      {got, seen} = refused(over)
+      assert {:exit, ^status, out} = got, inspect(over)
+      assert seen == want_calls, inspect(over)
+      refute :store_start in seen
+      refute Enum.any?(out, &match?({:stdout, %{event: "ready"}}, &1))
+    end
+  end
+
+  test "refusal events carry only fixed codes" do
+    {{:exit, 6, out}, _} = refused(%{gate: {:refuse, [:apps_mismatch, :hook_not_running]}})
+
+    assert out == [
+             {:stdout,
+              %{
+                event: "error",
+                op: "runtime",
+                reason: "apps_mismatch",
+                codes: ["apps_mismatch", "hook_not_running"]
+              }},
+             {:stderr, "runtime refused: apps_mismatch hook_not_running"}
+           ]
+
+    {{:exit, 5, out}, _} = refused(%{boot: {:error, :manifest_digest_mismatch}})
+
+    assert out == [
+             {:stdout, %{event: "error", op: "boot", reason: "manifest_digest_mismatch"}},
+             {:stderr, "boot refused: manifest_digest_mismatch"}
+           ]
+  end
+
+  test "unknown or malformed refusals are internal, never passed through" do
+    for over <- [
+          %{gate: {:refuse, [:made_up]}},
+          %{gate: {:refuse, []}},
+          %{gate: :maybe},
+          %{artifact_ok: {:refuse, ["artifact_files_mismatch"]}},
+          %{boot: {:error, :made_up}},
+          %{boot: {:error, "mount_unexpected"}},
+          %{store_start: :ignore}
+        ] do
+      {got, seen} = refused(over)
+      assert {:exit, 1, [{:stdout, %{reason: "internal"}}, _]} = got, inspect(over)
+      assert :store_fetch not in seen
+    end
+  end
+
+  test "stop before the store opens: stopped not_opened, no FileStore call" do
+    {got, seen} = refused(%{pending_stop: {:seq, [:sigterm]}})
+
+    assert got ==
+             {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "not_opened"}}]}
+
+    assert seen == upto(8)
+
+    {got, seen} = refused(%{pending_stop: {:seq, [nil, :sigterm]}})
+    assert {:exit, 0, [{:stdout, %{store: "not_opened"}}]} = got
+    assert seen == upto(11)
+    refute :store_start in seen
+  end
+
+  # Open the store through the fake sequence, then return {ctx, io} for a decision.
+  defp opened(over) do
+    io = io(over)
+    {:opened, ctx} = F.sequence(io)
+    _ = calls()
+    {ctx, io}
+  end
+
+  test "queued stop at publication: no ready, stopped/closed only after the store closed" do
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0})
+    send(self(), {:stop, :sigterm})
+
+    assert F.ready_decision(ctx, io) ==
+             {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
+
+    assert calls() == @publish ++ [:store_stop]
+    refute_received {:stop, _}
+
+    # The close fails: no "stopped" and no "ready", internal exit.
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, store_stop: :error})
+    send(self(), {:stop, :sigterm})
+    assert {:exit, 1, out} = F.ready_decision(ctx, io)
+    refute Enum.any?(out, &match?({:stdout, %{event: e}} when e in ["stopped", "ready"], &1))
+    assert calls() == @publish ++ [:store_stop]
+  end
+
+  test "pending exact DOWN at publication: store_down, no ready, no close attempt" do
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0})
+    send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
+
+    assert F.ready_decision(ctx, io) ==
+             {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
+
+    assert calls() == [:pending_down]
+    refute_received {:DOWN, _, _, _, _}
+
+    # A DOWN and a stop both pending: the store is gone, so it cannot be closed and
+    # "stopped" is never claimed; the stop stays queued (the VM halts).
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0})
+    send(self(), {:stop, :sigterm})
+    send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :normal})
+    assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
+    assert calls() == [:pending_down]
+    assert_received {:stop, :sigterm}
+  end
+
+  test "store not alive, its DOWN not delivered yet: store_down, no ready" do
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, alive: false})
+    send(self(), {:stop, :sigterm})
+    assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
+    assert calls() == [:pending_down, :alive]
+  end
+
+  test "unrelated monitor events neither block nor change the decision and stay queued" do
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0})
+    other = make_ref()
+    stranger = spawn(fn -> :ok end)
+    # Another monitor's DOWN, a DOWN with this ref but another pid, and this pid's DOWN
+    # under another ref: none is the exact monitored store's DOWN.
+    send(self(), {:DOWN, other, :process, ctx.pid, :normal})
+    send(self(), {:DOWN, ctx.ref, :process, stranger, :normal})
+    send(self(), {:DOWN, other, :process, stranger, :killed})
+    send(self(), :unrelated)
+
+    assert F.ready_decision(ctx, io) == {:publish, ctx.ready}
+    assert calls() == @publish
+    assert_received {:DOWN, ^other, :process, _, :normal}
+    assert_received {:DOWN, _, :process, ^stranger, :normal}
+    assert_received {:DOWN, ^other, :process, ^stranger, :killed}
+    assert_received :unrelated
+  end
+
+  test "pending helpers take only their own message and never wait" do
+    ref = make_ref()
+    pid = self()
+    refute F.pending_down?(ref, pid)
+    assert F.pending_stop() == nil
+    send(self(), :noise)
+    send(self(), {:stop, :sigterm})
+    send(self(), {:DOWN, ref, :process, pid, :x})
+    assert F.pending_down?(ref, pid)
+    refute F.pending_down?(ref, pid)
+    assert F.pending_stop() == :sigterm
+    assert F.pending_stop() == nil
+    assert_received :noise
+  end
+
+  test "store refusals" do
+    {got, seen} = refused(%{store_start: {:error, :not_provisioned}})
+    assert {:exit, 3, [{:stdout, %{op: "start", reason: "not_provisioned"}}, _]} = got
+    assert List.last(seen) == :store_start
+
+    {got, _} = refused(%{store_start: {:error, {:dir, :changed}}})
+    assert {:exit, 3, [{:stdout, %{reason: "dir_changed"}}, _]} = got
+
+    {got, _} = refused(%{store_start: {:error, {:invalid, "x"}}})
+    assert {:exit, 3, [{:stdout, %{reason: "store_refused"}}, _]} = got
+
+    # Fetch fails after the store opened: it is stopped first, no ready.
+    {got, seen} = refused(%{store_fetch: :not_found})
+    assert {:exit, 3, [{:stdout, %{reason: "fetch_failed"}}, _]} = got
+    assert Enum.take(seen, -2) == [:store_fetch, :store_stop]
+
+    {got, _} = refused(%{store_fetch: :not_found, store_stop: :error})
+    assert {:exit, 1, _} = got
+  end
+
+  test "parse_args: exactly five atoms with closed formats" do
+    good = [:local, :chat, String.to_atom(@b), String.to_atom(@a), String.to_atom(@c)]
+    assert F.parse_args(good) == {:ok, @opts}
+
+    for bad <- [
+          [],
+          Enum.take(good, 4),
+          good ++ [:x],
+          List.replace_at(good, 0, :"bad id"),
+          List.replace_at(good, 1, String.to_atom(String.duplicate("r", 65))),
+          List.replace_at(good, 2, String.to_atom(String.duplicate("B", 64))),
+          List.replace_at(good, 3, String.to_atom(String.duplicate("a", 63))),
+          List.replace_at(good, 4, String.to_atom(String.duplicate("c", 41))),
+          List.replace_at(good, 0, "local"),
+          :not_a_list
+        ] do
+      assert F.parse_args(bad) == :error, inspect(bad)
+    end
+  end
+
+  test "expected_argv: erl's observed prefix, the artifact boot and the -s arguments" do
+    argv = F.expected_argv(@opts)
+    bin = "/usr/local/lib/erlang/erts-16.4.0.7/bin"
+    assert Enum.take(argv, 2) == ["#{bin}/beam.smp", "--"]
+    assert Enum.take(argv, -2) == ["--", ""]
+
+    tail = Enum.drop(argv, 12) |> Enum.drop(-2)
+
+    assert tail == [
+             "-mode",
+             "embedded",
+             "-boot_var",
+             "TELELEM",
+             "/opt/artifact/rt",
+             "-noshell",
+             "-noinput",
+             "-boot",
+             "/opt/artifact/rt/releases/0.1.0/telelem",
+             "-config",
+             "/opt/artifact/rt/releases/0.1.0/sys.config",
+             "-s",
+             "Elixir.RouteStore.Foreground",
+             "main",
+             "local",
+             "chat",
+             @b,
+             @a,
+             @c
+           ]
+
+    assert Enum.slice(argv, 2..11) ==
+             [
+               "-root",
+               "/usr/local/lib/erlang",
+               "-bindir",
+               bin,
+               "-progname",
+               "erl",
+               "--",
+               "-home",
+               "/nonexistent",
+               "--"
+             ]
+  end
+
+  test "rel_apps: only the telelem 0.1.0 release with {name, vsn} entries" do
+    apps = [{:kernel, ~c"10.6.3.4"}, {:telelem_runtime, ~c"0.1.0"}]
+
+    assert F.rel_apps({:ok, [{:release, {~c"telelem", ~c"0.1.0"}, {:erts, ~c"16.4.0.7"}, apps}]}) ==
+             apps
+
+    for bad <- [
+          {:error, :enoent},
+          {:ok, []},
+          {:ok, [{:release, {~c"other", ~c"0.1.0"}, {:erts, ~c"1"}, apps}]},
+          {:ok,
+           [{:release, {~c"telelem", ~c"0.1.0"}, {:erts, ~c"1"}, [{:kernel, ~c"1", :load}]}]},
+          {:ok, [{:release, {~c"telelem", ~c"0.1.0"}, {:erts, ~c"1"}, apps}, :extra]}
+        ] do
+      assert F.rel_apps(bad) == :invalid
+    end
+  end
+
+  test "manifest_entries: closed sha256sum lines, PROVENANCE and rt/ paths only" do
+    h = String.duplicate("f", 64)
+    good = "#{h}  PROVENANCE\n#{h}  rt/lib/a-1/ebin/a.beam\n"
+    assert F.manifest_entries(good) == %{"PROVENANCE" => h, "rt/lib/a-1/ebin/a.beam" => h}
+
+    for bad <- [
+          "",
+          String.trim_trailing(good),
+          good <> "\n",
+          good <> "#{h}  rt/x\n#{h}  rt/x\n",
+          "#{h} PROVENANCE\n",
+          "#{h}  other\n",
+          "#{h}  rt/../x\n",
+          "#{h}  rt//x\n",
+          "\\#{h}  rt/a\\nb\n",
+          "#{String.upcase(h)}  PROVENANCE\n",
+          :nope
+        ] do
+      assert F.manifest_entries(bad) == :invalid, inspect(bad)
+    end
+  end
+end

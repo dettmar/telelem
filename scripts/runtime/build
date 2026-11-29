@@ -8,9 +8,10 @@
 #   --image-id   full local ID of the approved runner image; used by ID with
 #                --pull never. Refused if absent locally under exactly that ID.
 #   --commit     full 40-hex commit of this checkout; the app source is exported from
-#                it with `git archive` (mix.exs, mix.lock, lib/ only). The working
-#                tree's copies of those paths are never used; the only working-tree
-#                source is the new files listed, by digest, in source-overlay.
+#                it with `git archive` (mix.exs, mix.lock, lib/ only), plus the
+#                commit's blobs of the entry_src files (PROVENANCE), written as
+#                lib/route_store/NAME. No working-tree source is used, and the tool
+#                files must equal their blobs at the commit (provenance).
 #   --out        new directory (must not exist; its parent must). Receives
 #                rt/ (the artifact), PROVENANCE (scripts/runtime/provenance output),
 #                MANIFEST.sha256 (PROVENANCE + rt/), work/ (build tree).
@@ -78,21 +79,26 @@ vols=$(docker image inspect --format '{{json (index .Config "Volumes")}}' "$imag
   die "cannot read the VOLUME configuration of $image_id"
 [[ $vols == null || $vols == '{}' ]] || die "approved image $image_id declares VOLUME paths"
 
-# --- stage: fresh dirs, archived source + overlay, digest-checked tarballs ------------
+# --- stage: fresh dirs, archived source + entry sources, digest-checked tarballs -----
 umask 077
 mkdir -- "$out"
 work=$out/work
 mkdir -p "$work/src" "$work/tarballs" "$work/home/hex"
-printf '%s\n' "$prov_text" >"$out/PROVENANCE"
+# Written straight from provenance (no shell substitution: byte-exact), and it must
+# still be what the pre-check printed.
+"$HERE/provenance" "$commit" "$image_id" >"$out/PROVENANCE" || die "provenance refused (see above)"
+[[ $(<"$out/PROVENANCE") == "$prov_text" ]] || die "provenance changed while staging"
 git -C "$ROOT" archive --format=tar "$commit" mix.exs mix.lock lib | tar -x -C "$work/src" --no-same-owner
 
-# Overlay: new files only, copied and then re-hashed (provenance checked the source).
-while read -r _ sha path; do
-  [[ ! -e $work/src/$path ]] || die "overlay $path already exists in the archive"
-  mkdir -p -- "$(dirname -- "$work/src/$path")"
-  cp -- "$ROOT/$path" "$work/src/$path"
-  [[ $(sha256sum -- "$work/src/$path" | cut -d' ' -f1) == "$sha" ]] || die "overlay $path changed while copying"
-done < <(grep '^overlay ' "$out/PROVENANCE")
+# Compiled entry sources: the commit's blobs named by the entry_src lines (provenance
+# checked that lib/route_store/NAME is not in the commit), each re-hashed.
+mkdir -p "$work/src/lib/route_store"
+while read -r _ path obj; do
+  dest=$work/src/lib/route_store/${path##*/}
+  [[ ! -e $dest ]] || die "entry source $dest already exists in the archive"
+  git -C "$ROOT" cat-file blob "$obj" >"$dest"
+  [[ $(git -C "$ROOT" hash-object --no-filters -- "$dest") == "$obj" ]] || die "entry source $path changed while copying"
+done < <(grep '^entry_src ' "$out/PROVENANCE")
 
 # Tarballs: exactly the hex lines of PROVENANCE (provenance checked them against the
 # pinned mix.lock); each cached file must have the outer digest.

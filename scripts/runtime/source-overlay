@@ -1,8 +1,0 @@
-# New source files added on top of `git archive COMMIT mix.exs mix.lock lib` for the
-# runtime build (scripts/runtime/build, scripts/runtime/provenance). They are the
-# reviewed candidate that is not committed yet. One line per file: SHA256 PATH.
-# Each PATH must be lib/....ex, must NOT exist in COMMIT (new files only: no pinned
-# file is replaced), must be a regular file in the working tree with exactly that
-# SHA-256, and is recorded as an `overlay` line in PROVENANCE. Once the file is
-# committed, drop its line and build from the new commit.
-8b2c00cbe31fb52356a63de02d11f69209a2dc08d1e329eb590074bfe0174bac lib/telelem/serve/logger_containment.ex

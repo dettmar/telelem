@@ -14,15 +14,16 @@
 #   --out              the build's --out directory. Only a new DIR/verify.XXXXXX
 #                      scratch directory is written; rt/ is mounted read-only.
 #
-# Identity, before any container runs:
-#   1. sha256(MANIFEST.sha256) equals --manifest-sha256; the manifest, recomputed
-#      from DIR, equals MANIFEST.sha256 byte for byte; DIR has nothing else of
-#      kind other than files and directories under rt/.
+# Identity, before any container runs (steps 1-3): scripts/runtime/identity, the one
+# implementation shared with the foreground launcher:
+#   1. sha256(MANIFEST.sha256) equals --manifest-sha256; rt/ holds only regular files
+#      and directories with plain names and no write bit; the manifest, recomputed
+#      from DIR, equals MANIFEST.sha256 byte for byte.
 #   2. PROVENANCE equals, byte for byte, what scripts/runtime/provenance prints now
-#      for --commit and --image-id: the reviewed source (commit objects + the new
-#      overlay files by digest), this directory's tool files by digest, and the Hex
-#      tarball digests. So the artifact was built from exactly the reviewed snapshot
-#      that this verifier is.
+#      for --commit and --image-id: the reviewed source (commit objects, the entry
+#      sources and pre-BEAM files by blob), this directory's tool files (which must be
+#      the commit's) by digest, and the Hex tarball digests. So the artifact was built
+#      from exactly the reviewed snapshot that this verifier is.
 #   3. The image is present locally under exactly --image-id.
 #   This establishes identity (this is the artifact whose digest was supplied, built
 #   from these inputs). It does not establish reproducibility: an independent rebuild
@@ -92,21 +93,10 @@ rt=$out/rt
 [[ -d $rt && ! -L $rt && -f $out/MANIFEST.sha256 && ! -L $out/MANIFEST.sha256 &&
    -f $out/PROVENANCE && ! -L $out/PROVENANCE ]] || die "$out is not a build output"
 
-manifest() { (cd "$out" && { sha256sum PROVENANCE; find rt -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }); }
-
 # --- 1.-3. identity -------------------------------------------------------------------
-[[ $(sha256sum -- "$out/MANIFEST.sha256" | cut -d' ' -f1) == "$manifest_sha256" ]] ||
-  fail "identity: sha256(MANIFEST.sha256) is not the supplied --manifest-sha256"
-[[ $(manifest) == "$(cat "$out/MANIFEST.sha256")" ]] || fail "identity: rt/ or PROVENANCE differ from MANIFEST.sha256"
-[[ -z $(find "$rt" ! -type f ! -type d) ]] || fail "identity: rt/ has entries that are not files or directories"
-want_prov=$("$HERE/provenance" "$commit" "$image_id") || fail "identity: provenance refused for this checkout"
-[[ $(cat "$out/PROVENANCE") == "$want_prov" ]] ||
-  fail "identity: PROVENANCE is not the reviewed snapshot (commit, overlay, tools, Hex) for --commit/--image-id"
+idargs=(--image-id "$image_id" --commit "$commit" --manifest-sha256 "$manifest_sha256" --out "$out")
+"$HERE/identity" "${idargs[@]}" || fail "identity (status $?)"
 command -v docker >/dev/null 2>&1 || die "docker CLI not found"
-got=$(docker image inspect --format '{{.Id}}' "$image_id" 2>/dev/null) || got=
-[[ $got == "$image_id" ]] || fail "identity: approved image $image_id is not present locally under that exact ID"
-echo "$ME: ok identity: manifest $manifest_sha256 (supplied) matches rt/ + PROVENANCE;" \
-  "PROVENANCE = reviewed snapshot of $commit; image $image_id present"
 
 umask 077
 v=$(mktemp -d "$out/verify.XXXXXX")
@@ -228,8 +218,8 @@ smoke_rc=0
 boot_vm smoke_non_qualifying -boot /rt/releases/0.1.0/telelem -config "$cfg" -s init stop || smoke_rc=$?
 echo "$ME: NON-QUALIFYING observation: bare artifact boot exit $smoke_rc (not part of the verdict)"
 
-# rt/ and PROVENANCE are unchanged by the runs.
-[[ $(manifest) == "$(cat "$out/MANIFEST.sha256")" ]] || failures+=(manifest_changed_after_runs)
+# rt/ and PROVENANCE are unchanged by the runs (the same identity check again).
+"$HERE/identity" "${idargs[@]}" >/dev/null || failures+=(identity_changed_after_runs)
 if ((${#failures[@]})); then
   echo "$ME: FAIL ${failures[*]} (evidence in $v)"
   exit 1

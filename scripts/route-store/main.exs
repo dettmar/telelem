@@ -385,52 +385,20 @@ defmodule RouteStore.Main do
 
   # The lock wrapper exec'd into this OS process with the locked descriptor. Verify,
   # from the kernel's view, that this process still has that descriptor, that it is
-  # the store directory's inode and that an exclusive flock is attached to it.
+  # the store directory's inode and that an exclusive flock is attached to it
+  # (RouteStore.StoreLock, store_lock.ex, shared with the compiled foreground entry).
   defp lock_held!(dir) do
-    with {:ok, fd_s} <- System.fetch_env("TELELEM_ROUTE_STORE_LOCK_FD"),
-         {fd, ""} when fd >= 0 <- Integer.parse(fd_s),
-         {:ok, ^dir} <- System.fetch_env("TELELEM_ROUTE_STORE_LOCK_DIR"),
-         {:ok, held} <- File.stat("/proc/self/fd/#{fd}", time: :posix),
-         {:ok, now} <- File.lstat(dir, time: :posix),
-         true <- held.type == :directory and now.type == :directory,
-         true <- {held.major_device, held.inode} == {now.major_device, now.inode},
-         {:ok, info} <- File.read("/proc/self/fdinfo/#{fd}"),
-         true <- flock_attached?(info, now) do
-      :ok
-    else
-      _ ->
+    case RouteStore.StoreLock.held(dir) do
+      {:ok, _lock} ->
+        :ok
+
+      :error ->
         fail(
           4,
           "this process does not hold the store lock on #{inspect(dir)}; run it through scripts/route-store"
         )
     end
   end
-
-  defp flock_attached?(info, %File.Stat{major_device: dev, inode: ino}) do
-    key = lock_key(dev, ino)
-
-    info
-    |> String.split("\n")
-    |> Enum.any?(fn line ->
-      case Regex.run(~r/^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+\S+\s+(\S+)\s/, line) do
-        [_, ^key] -> true
-        _ -> false
-      end
-    end)
-  end
-
-  # /proc/locks and fdinfo print "%02x:%02x:%lu" of MAJOR(st_dev), MINOR(st_dev),
-  # inode, using the kernel's dev_t; File.Stat.major_device is the raw st_dev.
-  defp lock_key(dev, ino) do
-    major = bor(band(Bitwise.bsr(dev, 8), 0xFFF), band(Bitwise.bsr(dev, 32), bnot(0xFFF)))
-    minor = bor(band(dev, 0xFF), band(Bitwise.bsr(dev, 12), bnot(0xFF)))
-    hex2(major) <> ":" <> hex2(minor) <> ":" <> Integer.to_string(ino)
-  end
-
-  defp hex2(n), do: n |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(2, "0")
-  defp band(a, b), do: Bitwise.band(a, b)
-  defp bor(a, b), do: Bitwise.bor(a, b)
-  defp bnot(a), do: Bitwise.bnot(a)
 
   ## helpers
 
