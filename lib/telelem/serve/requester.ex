@@ -4,9 +4,13 @@ defmodule Telelem.Serve.Requester.Writer do
   process. An adapter (for example over `Plug.Conn`) implements it; this
   slice ships none.
 
-    * `header/1`: write the response status and headers (for example
+    * `header/2`: write the response status and headers (for example
       `send_chunked(conn, 200)`). Called at most once, immediately before the
-      first data chunk or the terminal marker.
+      first data chunk or the terminal marker, with the writer state and
+      exactly the `request_id` of the `Telelem.Serve.Primary.Handle` being
+      served (the gateway-generated id, unchanged and unchecked here). The
+      writer decides whether and how it is sent; it is the only request data
+      a writer gets.
     * `chunk/2`: write exactly the given non-empty binary as one downstream
       write (for example `Plug.Conn.chunk/2`). Called for each committed data
       chunk and once for the terminal marker. Never called with an empty
@@ -20,7 +24,8 @@ defmodule Telelem.Serve.Requester.Writer do
   the disposition `Telelem.Serve.Requester` returns.
   """
 
-  @callback header(state :: term()) :: {:ok, term()} | {:error, term()}
+  @callback header(state :: term(), request_id :: String.t()) ::
+              {:ok, term()} | {:error, term()}
   @callback chunk(state :: term(), bytes :: binary()) :: {:ok, term()} | {:error, term()}
 end
 
@@ -41,7 +46,10 @@ defmodule Telelem.Serve.Requester do
   controller: c, observer: o)` with both report destinations stated
   explicitly (`:controller` and `:observer`, default `self()`), and on
   `{:ok, handle}` calls `serve/3`. `serve/3` is public so the protocol can
-  be driven against a real `Telelem.Handoff` without `Primary`.
+  be driven against a real `Telelem.Handoff` without `Primary`. A writer
+  is `{module, state}` whose module loads and exports `header/2` and
+  `chunk/2`; any other shape (a module with only the older `header/1`
+  included) is `{:invalid, :writer}`.
 
   ## Results (dispositions)
 
@@ -140,9 +148,10 @@ defmodule Telelem.Serve.Requester do
     * `{:elected, id}`: informational; recorded, nothing written.
     * `{:data, chunk}`: `chunk` must be a non-empty binary (else no write,
       cancel, `{:data, :invalid}`). Before the header (first write only) a
-      clock check `now < D`, then `header/1`; then a separate clock check
-      `now < D`, then `chunk/2`. Only on its `{:ok, _}` is exactly
-      `{:telelem_wire_credit, h, byte_size(chunk)}` sent to `handle.owner`.
+      clock check `now < D`, then `header(state, handle.request_id)`; then
+      a separate clock check `now < D`, then `chunk/2`. Only on its
+      `{:ok, _}` is exactly `{:telelem_wire_credit, h, byte_size(chunk)}`
+      sent to `handle.owner`.
       No credit for the header, the marker, a failed or unconfirmed write,
       and none initially.
     * `{:terminal, marker, deadline}`: valid only for a non-empty binary
@@ -346,6 +355,8 @@ defmodule Telelem.Serve.Requester do
       owner: owner,
       d: d,
       mod: mod,
+      # Handed to `header/2` exactly as the handle states it.
+      request_id: handle.request_id,
       bound: d + o.stream_grace_ms,
       observe_ms: o.observe_ms,
       ev: %{
@@ -508,7 +519,7 @@ defmodule Telelem.Serve.Requester do
   # ── Writer calls (contained) ────────────────────────────────────────────
 
   defp header(s) do
-    case contained(fn -> s.mod.header(s.pv.writer) end) do
+    case contained(fn -> s.mod.header(s.pv.writer, s.request_id) end) do
       {:ok, ws} -> {:ok, put_writer(put_ev(s, :header, :ok), ws)}
       fail -> {:header, fail, put_ev(s, :header, fail)}
     end
@@ -635,7 +646,7 @@ defmodule Telelem.Serve.Requester do
   defp check_handle(_), do: {:no_write, {:invalid, :handle}}
 
   defp check_writer({mod, _state}) when is_atom(mod) do
-    if Code.ensure_loaded?(mod) and function_exported?(mod, :header, 1) and
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :header, 2) and
          function_exported?(mod, :chunk, 2),
        do: :ok,
        else: {:no_write, {:invalid, :writer}}
