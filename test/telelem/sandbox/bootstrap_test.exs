@@ -66,9 +66,11 @@ defmodule Telelem.Sandbox.BootstrapTest do
 
     assert [_] = a.cacerts
     assert VerifiedTarget.tls_opts(a)[:verify] == :verify_peer
+    assert VerifiedTarget.tls_opts(a)[:log_level] == :none
 
     assert Keyword.keys(VerifiedTarget.tls_opts(a)) |> Enum.sort() == [
              :cacerts,
+             :log_level,
              :verify,
              :versions
            ]
