@@ -41,6 +41,7 @@ defmodule RouteStore.ForegroundTest do
       args: {:ok, @opts},
       argv_ok: true,
       gate: :ok,
+      bind: :ok,
       artifact_ok: :ok,
       trusted_dir: :ok,
       lock: {:ok, @lock},
@@ -122,11 +123,19 @@ defmodule RouteStore.ForegroundTest do
     :store_start,
     :monitor,
     :store_fetch,
-    :os_pid
+    :os_pid,
+    :pending_down,
+    :alive,
+    :pending_stop,
+    :gate,
+    :bind
   ]
 
-  # The final readiness decision, in order.
+  # The final readiness decision, in order (also the pre-bind lifecycle check).
   @publish [:pending_down, :alive, :pending_stop]
+
+  # @full up to the fetch, before the pre-bind step.
+  @fetched Enum.take(@full, 15)
 
   test "positive: the full order, then the readiness decision publishes a non-serving ready" do
     io = io()
@@ -206,6 +215,7 @@ defmodule RouteStore.ForegroundTest do
     for over <- [
           %{gate: {:refuse, [:made_up]}},
           %{gate: {:refuse, []}},
+          %{gate: {:refuse, [:hook_not_running | :apps_mismatch]}},
           %{gate: :maybe},
           %{artifact_ok: {:refuse, ["artifact_files_mismatch"]}},
           %{boot: {:error, :made_up}},
@@ -279,7 +289,7 @@ defmodule RouteStore.ForegroundTest do
   end
 
   test "store not alive, its DOWN not delivered yet: store_down, no ready" do
-    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, alive: false})
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0, alive: {:seq, [true, false]}})
     send(self(), {:stop, :sigterm})
     assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
     assert calls() == [:pending_down, :alive]
@@ -334,9 +344,216 @@ defmodule RouteStore.ForegroundTest do
     {got, seen} = refused(%{store_fetch: :not_found})
     assert {:exit, 3, [{:stdout, %{reason: "fetch_failed"}}, _]} = got
     assert Enum.take(seen, -2) == [:store_fetch, :store_stop]
+    # No pre-bind step after a failed fetch: no lifecycle check, no G3, no bind.
+    assert seen == Enum.take(@fetched, 14) ++ [:store_stop]
+    assert Enum.count(seen, &(&1 == :gate)) == 2
 
     {got, _} = refused(%{store_fetch: :not_found, store_stop: :error})
     assert {:exit, 1, _} = got
+  end
+
+  ## pre-bind (step 13): lifecycle after the fetch, then G3 and the no-bind step --------
+
+  # io whose monitor also keeps the store's monitor ref in the process dictionary, so
+  # fakes running inside sequence/1 can send that exact store's DOWN.
+  defp io_ref(over) do
+    me = self()
+
+    Map.put(io(over), :monitor, fn pid ->
+      send(me, {:call, :monitor})
+      ref = Process.monitor(pid)
+      Process.put(:store_ref, ref)
+      ref
+    end)
+  end
+
+  defp exact_down, do: send(self(), {:DOWN, Process.get(:store_ref), :process, self(), :killed})
+
+  # A gate (its own counter) whose nth call runs side, then returns :ok like the others.
+  defp gate_at(n, side) do
+    key = {:gates, make_ref()}
+
+    fn ->
+      k = Process.get(key, 0) + 1
+      Process.put(key, k)
+      if k == n, do: side.()
+      :ok
+    end
+  end
+
+  test "pre-bind: G3 then bind run once, adjacent, after the lifecycle check" do
+    {:opened, _} = F.sequence(io())
+    seen = calls()
+    assert seen == @fetched ++ @publish ++ [:gate, :bind]
+    assert Enum.count(seen, &(&1 == :gate)) == 3
+    assert Enum.count(seen, &(&1 == :bind)) == 1
+    # No io call (and so no mailbox read) between G3 and the bind step.
+    assert Enum.take(seen, -2) == [:gate, :bind]
+  end
+
+  test "pre-bind: a known exact DOWN or dead pid is store_down, no close, no G3, no bind" do
+    for over <- [%{pending_down: {:seq, [true]}}, %{alive: {:seq, [false]}}] do
+      {got, seen} = refused(over)
+      assert got == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
+
+      assert seen -- @fetched ==
+               if(over[:alive], do: [:pending_down, :alive], else: [:pending_down])
+
+      refute :store_stop in seen
+      refute :bind in seen
+      assert Enum.count(seen, &(&1 == :gate)) == 2
+    end
+
+    # The exact DOWN really queued in the mailbox, by the fetch: consumed, no close.
+    io =
+      io_ref(%{
+        store_fetch: fn ->
+          exact_down()
+          {:ok, %{revision: revision(), last_plan_digest: nil}}
+        end
+      })
+
+    assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.sequence(io)
+    assert calls() -- @fetched == [:pending_down]
+    refute_received {:DOWN, _, _, _, _}
+  end
+
+  test "pre-bind: a known stop closes; stopped/closed only after the close; no G3, no bind" do
+    {got, seen} = refused(%{pending_stop: {:seq, [nil, nil, :sigterm]}})
+    assert got == {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
+    assert seen == @fetched ++ @publish ++ [:store_stop]
+
+    {got, seen} = refused(%{pending_stop: {:seq, [nil, nil, :sigterm]}, store_stop: :error})
+    assert {:exit, 1, [{:stdout, %{event: "error", reason: "internal"}}, _]} = got
+    assert seen == @fetched ++ @publish ++ [:store_stop]
+
+    # A real queued stop, sent during the fetch.
+    fetch = fn ->
+      send(self(), {:stop, :sigterm})
+      {:ok, %{revision: revision(), last_plan_digest: nil}}
+    end
+
+    {got, seen} = refused(%{pending_stop: &F.pending_stop/0, store_fetch: fetch})
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = got
+    assert seen == @fetched ++ @publish ++ [:store_stop]
+    refute_received {:stop, _}
+  end
+
+  test "pre-bind: G3 refusal is exit 6 only after a successful close, never a bind" do
+    gate = {:seq, [:ok, :ok, {:refuse, [:logger_handlers_present, :diagnostics_refused]}]}
+    {got, seen} = refused(%{gate: gate})
+
+    assert got ==
+             {:exit, 6,
+              [
+                {:stdout,
+                 %{
+                   event: "error",
+                   op: "runtime",
+                   reason: "logger_handlers_present",
+                   codes: ["logger_handlers_present", "diagnostics_refused"]
+                 }},
+                {:stderr, "runtime refused: logger_handlers_present diagnostics_refused"}
+              ]}
+
+    assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+
+    # The close fails: internal only, the refusal is not reported.
+    {got, seen} = refused(%{gate: gate, store_stop: :error})
+
+    assert {:exit, 1, [{:stdout, %{event: "error", op: "foreground", reason: "internal"}}, _]} =
+             got
+
+    assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+  end
+
+  test "pre-bind: a malformed G3 or bind result closes, then internal; never ready" do
+    gates =
+      for r <- [
+            {:refuse, [:made_up]},
+            {:refuse, []},
+            {:refuse, [:diagnostics_refused | :apps_mismatch]},
+            {:refuse, [:apps_mismatch, :diagnostics_refused | :x]},
+            :maybe,
+            true,
+            {:ok, :x}
+          ],
+          do: %{gate: {:seq, [:ok, :ok, r]}}
+
+    binds = for r <- [:error, true, nil, {:ok, :bound}, {:error, :eaddrinuse}], do: %{bind: r}
+
+    for over <- gates ++ binds, close <- [:ok, :error] do
+      {got, seen} = refused(Map.put(over, :store_stop, close))
+
+      assert {:exit, 1, [{:stdout, %{op: "foreground", reason: "internal"}}, _]} = got,
+             inspect(over)
+
+      tail =
+        if Map.has_key?(over, :bind), do: [:gate, :bind, :store_stop], else: [:gate, :store_stop]
+
+      assert seen == @fetched ++ @publish ++ tail, inspect(over)
+    end
+  end
+
+  test "pre-bind: an improper G3 code list is classified without raising: close, then internal" do
+    gate = {:seq, [:ok, :ok, {:refuse, [:diagnostics_refused | :apps_mismatch]}]}
+
+    internal = [
+      {:stdout, %{event: "error", op: "foreground", reason: "internal"}},
+      {:stderr, "internal error"}
+    ]
+
+    for close <- [:ok, :error] do
+      {got, seen} = refused(%{gate: gate, store_stop: close})
+      assert got == {:exit, 1, internal}
+      assert seen == @fetched ++ @publish ++ [:gate, :store_stop]
+    end
+  end
+
+  test "a stop or store exit during G3 or the bind step is caught at the final decision" do
+    stop = fn -> send(self(), {:stop, :sigterm}) end
+
+    for {over, want} <- [
+          {%{gate: gate_at(3, stop)}, :stopped},
+          {%{
+             bind: fn ->
+               stop.()
+               :ok
+             end
+           }, :stopped},
+          {%{gate: gate_at(3, &exact_down/0)}, :down},
+          {%{
+             bind: fn ->
+               exact_down()
+               :ok
+             end
+           }, :down},
+          {%{alive: {:seq, [true, false]}}, :dead}
+        ] do
+      io = io_ref(Map.put(over, :pending_stop, &F.pending_stop/0))
+      assert {:opened, ctx} = F.sequence(io)
+      assert calls() == @fetched ++ @publish ++ [:gate, :bind]
+
+      case want do
+        :stopped ->
+          assert F.ready_decision(ctx, io) ==
+                   {:exit, 0,
+                    [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]}
+
+          assert calls() == @publish ++ [:store_stop]
+
+        :down ->
+          assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
+          assert calls() == [:pending_down]
+
+        :dead ->
+          assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
+          assert calls() == [:pending_down, :alive]
+      end
+
+      refute_received {:stop, _}
+      refute_received {:DOWN, _, _, _, _}
+    end
   end
 
   test "parse_args: exactly five atoms with closed formats" do

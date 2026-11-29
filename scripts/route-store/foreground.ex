@@ -29,7 +29,21 @@
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
 #  11. FileStore.start/1 (it may remove an ordinary recovery temp)                 -> 3
 #  12. FileStore.fetch/3; on failure the opened store is stopped                   -> 3
-#  13. the final readiness decision (ready_decision/2), made immediately before the
+#  13. pre-bind, only after a successful fetch:
+#        a. the store's lifecycle (the same check as 14 a-c): a pending DOWN of the
+#           exact monitor or a dead pid -> "store_down", exit 1, no close; a stop
+#           pending -> "stopped"/"closed" only after FileStore.stop/1 returned :ok
+#           (else exit 1). Either skips b and c;
+#        b. G3: a fresh RuntimeGate pass (its last read is a fresh Diagnostics.check/0);
+#        c. on exactly :ok, at once (no I/O, mailbox read or log in between), the bind
+#           step io.bind: in production a constant that returns :ok and binds nothing.
+#           It must return exactly :ok.
+#      A G3 refusal with known codes (a proper, non-empty list) is the runtime refusal
+#      (exit 6); any other G3 result, or a bind result other than :ok, is internal
+#      (exit 1). Each is reported only after FileStore.stop/1 returned :ok, else
+#      internal (exit 1), never "ready". Step 14 runs only when G3 and the bind step
+#      both returned exactly :ok.
+#  14. the final readiness decision (ready_decision/2), made immediately before the
 #      "ready" write with nothing in between, keyed to the exact monitored store
 #      (monitor ref and pid):
 #        a. a pending DOWN of that monitor -> "store_down", exit 1, no "ready";
@@ -38,18 +52,33 @@
 #           :ok "stopped" with store "closed", exit 0 (else exit 1, no "stopped");
 #        d. otherwise "ready" is written next.
 #      Other messages, including DOWNs of other monitors, are left in the mailbox and
-#      do not affect the decision.
-#  14. "ready": the store is open under the lock, listener "none", serving
+#      do not affect the decision. A stop or store exit that arrives during a G3 and
+#      bind step that both returned :ok is caught here.
+#  15. "ready": the store is open under the lock, listener "none", serving
 #      "not_authorized". Then the foreground loop: a stop -> FileStore.stop/1 ->
 #      "stopped"/"closed" -> exit 0 (exit 1 without "stopped" if the stop fails); that
 #      store's own DOWN -> "store_down" -> exit 1.
 #
-# Readiness is not atomic. Step 13 reads the mailbox and the store's liveness at one
-# moment; a SIGTERM (whose stop message the signal handler sends asynchronously) or a
-# store exit can arrive after that read, before or after "ready" is written. Such a
-# later event is handled by the loop, so "ready" can be followed at once by "stopped"
-# or "store_down". "ready" reports the state at the decision, not a guarantee about
-# any later moment, and nothing here can make it one.
+# Readiness is not atomic. Steps 13a and 14 read the mailbox and the store's liveness
+# at one moment each, and G3 is a snapshot of separate reads; a SIGTERM (whose stop
+# message the signal handler sends asynchronously) or a store exit can arrive after
+# such a read, before or after "ready" is written. Such a later event is handled by
+# the loop, so "ready" can be followed at once by "stopped" or "store_down". "ready"
+# reports the state at the decision, not a guarantee about any later moment, and
+# nothing here can make it one. G3 and the bind step run while the store is open and
+# the route record has been read; neither touches the store. A G3 pass binds nothing
+# and authorizes nothing.
+#
+# Close and deadline. Every decided exit after step 11 except store_down calls
+# FileStore.stop/1 first (a raise in the runner is internal, exit 1, without a close;
+# the VM halts). Nothing in this VM bounds G3, the bind step or that close. Under
+# scripts/route-store/supervise (--startup-deadline-ms) the startup deadline covers
+# them: if it passes before "ready" or a terminal event, the supervisor's cleanup
+# SIGKILLs the client and, only with a complete container ID that inspect verified,
+# attempts `docker container rm -f ID` (a SIGKILL); that removal may fail or stay
+# "unconfirmed" (launch header). Either way FileStore.stop/1 may not run or finish,
+# and the disk is the only truth. A direct
+# (unsupervised) launch has no startup deadline; its caller must apply its own.
 #
 # Exit status: 0 stopped; 2 usage or store-directory contract; 3 store refused; 4 lock
 # not held; 5 boot check refused (op "boot"); 6 runtime refused (op "runtime"); 1
@@ -227,18 +256,27 @@ defmodule RouteStore.Foreground do
   @doc false
   # The final readiness decision for the opened store ctx (pid and its monitor ref),
   # immediately before "ready" would be written. Returns {:publish, ready_event} or
-  # {:exit, status, outputs}. See the header (step 13) for the order and the limit:
+  # {:exit, status, outputs}. See the header (step 14) for the order and the limit:
   # this is a check at one moment, not an atomic guarantee.
-  def ready_decision(%{pid: pid, ref: ref, ready: event}, io) do
-    cond do
-      io.pending_down.(ref, pid) -> {:exit, 1, store_down()}
-      not io.alive.(pid) -> {:exit, 1, store_down()}
-      true -> ready_or_close(io.pending_stop.(), event, io)
+  def ready_decision(%{ready: event} = ctx, io) do
+    case lifecycle(ctx, io) do
+      :live -> {:publish, event}
+      decided -> decided
     end
   end
 
-  defp ready_or_close(nil, event, _io), do: {:publish, event}
-  defp ready_or_close(why, _event, io), do: close(io, why)
+  # The exact monitored store at one moment: :live, or the decided {:exit, ...}. Used
+  # after the fetch (step 13) and at the final decision (step 14).
+  defp lifecycle(%{pid: pid, ref: ref}, io) do
+    cond do
+      io.pending_down.(ref, pid) -> {:exit, 1, store_down()}
+      not io.alive.(pid) -> {:exit, 1, store_down()}
+      true -> live_or_close(io.pending_stop.(), io)
+    end
+  end
+
+  defp live_or_close(nil, _io), do: :live
+  defp live_or_close(why, io), do: close(io, why)
 
   # "stopped"/"closed" only after FileStore.stop/1 returned :ok.
   defp close(io, why) do
@@ -298,13 +336,44 @@ defmodule RouteStore.Foreground do
 
     case io.store_fetch.() do
       {:ok, %{revision: %Revision{} = rev, last_plan_digest: last}} ->
-        {:opened, %{ready: ready(opts, summary, rev, last, io.os_pid.()), pid: pid, ref: ref}}
+        pre_bind(%{ready: ready(opts, summary, rev, last, io.os_pid.()), pid: pid, ref: ref}, io)
 
       _ ->
-        case io.store_stop.() do
-          :ok -> {:exit, 3, store_refusal("fetch_failed")}
-          _ -> {:exit, 1, internal()}
-        end
+        closed_then(io, {:exit, 3, store_refusal("fetch_failed")})
+    end
+  end
+
+  # Step 13 (header): the store's lifecycle at one moment, then, only if it is live, G3
+  # and the no-bind stub. A known DOWN or a dead pid is store_down (no close); a known
+  # stop closes as at the final decision. Neither runs G3 or the stub.
+  defp pre_bind(ctx, io) do
+    case lifecycle(ctx, io) do
+      :live -> after_bind(gate_then_bind(io), ctx, io)
+      decided -> decided
+    end
+  end
+
+  # G3, then on exactly :ok the stub at once: nothing (no I/O, no mailbox read, no log)
+  # runs between the gate returning :ok and the stub call.
+  defp gate_then_bind(io) do
+    case io.gate.() do
+      :ok -> {:bound, io.bind.()}
+      other -> {:gate, other}
+    end
+  end
+
+  defp after_bind({:bound, :ok}, ctx, _io), do: {:opened, ctx}
+  defp after_bind({:bound, _}, _ctx, io), do: closed_then(io, {:exit, 1, internal()})
+  # runtime/1 maps a known refusal to exit 6 and anything else to internal; either is
+  # reported only after the store closed.
+  defp after_bind({:gate, result}, _ctx, io), do: closed_then(io, runtime(result))
+
+  # A refusal once the store is open: the store is stopped first; the refusal is
+  # reported only if that stop returned :ok, else internal.
+  defp closed_then(io, {:exit, _, _} = refusal) do
+    case io.store_stop.() do
+      :ok -> refusal
+      _ -> {:exit, 1, internal()}
     end
   end
 
@@ -320,7 +389,9 @@ defmodule RouteStore.Foreground do
 
   defp runtime(:ok), do: :ok
 
-  defp runtime({:refuse, codes}) when is_list(codes) and codes != [] do
+  # length/1 fails the guard (no raise) on an improper list, so only a proper, non-empty
+  # list reaches Enum.all?/2; anything else is internal.
+  defp runtime({:refuse, codes}) when is_list(codes) and length(codes) > 0 do
     known = runtime_codes()
 
     if Enum.all?(codes, &(&1 in known)),
@@ -564,6 +635,7 @@ defmodule RouteStore.Foreground do
       args: fn -> parsed end,
       argv_ok: fn -> argv_ok?(opts) end,
       gate: fn -> RuntimeGate.run(rel) end,
+      bind: &no_bind/0,
       artifact_ok: fn -> artifact_ok(opts, rel) end,
       trusted_dir: &trusted_dir/0,
       lock: fn -> StoreLock.held(@store_dir) end,
@@ -719,6 +791,10 @@ defmodule RouteStore.Foreground do
   catch
     _, _ -> :error
   end
+
+  # The production bind step (io.bind): a constant that binds, opens and sends nothing.
+  # It stands where a future listener's bind will run, right after G3.
+  defp no_bind, do: :ok
 
   defp read_file(path, code) do
     case File.read(path) do
