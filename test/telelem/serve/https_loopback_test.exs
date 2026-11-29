@@ -33,6 +33,15 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   offered `h2`, the exact fixed status line, header set and body, and the
   connection closed by the server after exactly that response.
 
+  Credentials come only from the child's SNI callback (see the child's
+  moduledoc). Checked here: the configured TLS options are exactly one
+  external `sni_fun` with no captured environment and no credential option,
+  also after `Plug.SSL.configure/1`; a successful handshake sends SNI
+  `localhost`; a ClientHello without SNI is refused (`illegal_parameter` on
+  the pinned `ssl`, see that test) and any other name gets
+  `unrecognized_name`. Handshake failures are compared as fixed
+  outcomes only (alert atom), never as bytes or alert text.
+
   Not claimed: anything about requests that reach `Requester.run/5` (the
   child's primary configuration is inert; see the child's moduledoc), a
   production listener owner, startup authorization, single-owner or
@@ -64,7 +73,10 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   @stop_ms 10_000
   @io_ms 5_000
   @prefix "telelem-loopback "
-  @pre_ready ["apps ok", "contain ok", "pki ok", "inert ok", "diagnostics ok"]
+  @pre_ready ["apps ok", "contain ok", "pki ok", "holder ok", "inert ok", "diagnostics ok"]
+  # TLS options that would carry credential material or a default identity.
+  @credential_keys ~w(cert key certfile keyfile certs_keys sni_hosts password
+                      cacerts cacertfile dh dhfile otp_app cipher_suite)a
 
   test "wrong path: fixed 404 over verified TLS 1.3, ALPN http/1.1, then peer close" do
     with_child(fn child ->
@@ -93,6 +105,53 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
       assert {:error, {:tls_alert, {:unknown_ca, _}}} =
                :ssl.connect({127, 0, 0, 1}, child.port, client_opts([other]), @io_ms)
+    end)
+  end
+
+  test "credential options: only an external sni_fun with no environment, no inline or default credentials" do
+    tls = Child.tls_options()
+    assert [sni_fun: fun] = tls
+    assert fun == (&Child.SNI.sni/1)
+    assert Function.info(fun, :type) == {:type, :external}
+    assert Function.info(fun, :env) == {:env, []}
+
+    opts = Child.bandit_options([primary: Child.inert_config(), path: Child.path()], tls)
+    ti = Keyword.fetch!(opts, :thousand_island_options)
+    assert Keyword.get_values(ti, :transport_options) == [tls]
+    assert Enum.filter(Keyword.keys(opts) ++ Keyword.keys(ti), &(&1 in @credential_keys)) == []
+
+    # What pinned Bandit 1.14.1 hands to Thousand Island for `scheme: :https`
+    # (bandit.ex: the top-level ip/keyfile/certfile/otp_app/cipher_suite plus
+    # ALPN, appended to transport_options, through Plug.SSL.configure/1).
+    top = Keyword.take(opts, [:ip, :keyfile, :certfile, :otp_app, :cipher_suite])
+
+    assert {:ok, configured} =
+             Plug.SSL.configure(tls ++ top ++ [alpn_preferred_protocols: ["http/1.1"]])
+
+    assert Keyword.get_values(configured, :sni_fun) == [fun]
+    assert Enum.filter(Keyword.keys(configured), &(&1 in @credential_keys)) == []
+
+    # This VM never starts the holder: every name is unrecognized, at once.
+    assert Child.SNI.sni(~c"localhost") == :unrecognized
+    assert Child.SNI.sni(~c"other.invalid") == :unrecognized
+  end
+
+  # Pinned OTP 28.5 / ssl 11.6.0.7: with no default certificate the TLS 1.3
+  # server's certificate selection raises (`public_key:pkix_decode_cert([],
+  # otp)`, function_clause) and `tls_server_connection_1_3` maps that to a
+  # fatal `illegal_parameter` alert (`illegal_parameter_in_client_hello`),
+  # not `handshake_failure`. The handshake is refused either way.
+  test "absent SNI: no default credentials, refused with illegal_parameter (pinned ssl)" do
+    with_child(fn child ->
+      assert handshake(child, :disable) == {:tls_alert, :illegal_parameter}
+    end)
+  end
+
+  test "wrong SNI: unrecognized_name for any name but exactly localhost" do
+    with_child(fn child ->
+      for name <- [~c"other.invalid", ~c"localhost.invalid", ~c"Localhost"] do
+        assert handshake(child, name) == {:tls_alert, :unrecognized_name}
+      end
     end)
   end
 
@@ -186,13 +245,29 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     end
   end
 
-  defp client_opts(cacerts) do
+  # A handshake reduced to a fixed outcome; no socket data, alert text or
+  # other bytes are kept or shown.
+  defp handshake(child, sni) do
+    case :ssl.connect({127, 0, 0, 1}, child.port, client_opts([child.ca], sni), @io_ms) do
+      {:ok, sock} ->
+        :ssl.close(sock)
+        :connected
+
+      {:error, {:tls_alert, {alert, _}}} when is_atom(alert) ->
+        {:tls_alert, alert}
+
+      {:error, _} ->
+        :other_error
+    end
+  end
+
+  defp client_opts(cacerts, sni \\ ~c"localhost") do
     [
       :binary,
       active: false,
       verify: :verify_peer,
       cacerts: cacerts,
-      server_name_indication: ~c"localhost",
+      server_name_indication: sni,
       versions: [:"tlsv1.3"],
       alpn_advertised_protocols: ["h2", "http/1.1"],
       log_level: :none

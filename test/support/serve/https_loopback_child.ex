@@ -17,18 +17,40 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     3. Generates a disposable in-memory test PKI (`:public_key.pkix_test_data/1`,
        a root and a `localhost` leaf). The key never leaves this VM and is
        never written to disk or output.
-    4. Checks that the inert primary configuration below is refused by
-       `Telelem.Serve.Primary.start/4` as `:invalid_config`.
-    5. Calls the unchanged `Telelem.Serve.Diagnostics.check/0`; anything but
-       `:ok` stops here, before any bind.
-    6. Binds `Bandit` with `Telelem.Serve.ListenerSpec.options/0` unchanged
-       plus only the runnable parts that module leaves out: the plug
-       (`{Telelem.Serve.HTTP, init_opts}`; Bandit runs `init/1` and
-       serves through `call/2`), `ip:
-       {127, 0, 0, 1}`, `port: 0` and TLS `transport_options` (cert and key).
-    7. Prints the bound port and the root certificate (public DER, Base64),
-       then waits for `stop`, stops the listener with a bounded wait and
-       halts with status 0.
+    4. Starts the one SNI holder (`__MODULE__.SNI`, see below) with the
+       generated leaf certificate and key.
+    5. Checks that the inert primary configuration below is refused by
+       `Telelem.Serve.Primary.start/4` as `:invalid_config`, and builds the
+       Bandit options (pure, no output): `Telelem.Serve.ListenerSpec.options/0`
+       unchanged plus only the runnable parts that module leaves out: the
+       plug (`{Telelem.Serve.HTTP, init_opts}`; Bandit runs `init/1` and
+       serves through `call/2`), `ip: {127, 0, 0, 1}`, `port: 0` and TLS
+       `transport_options`, which are exactly `tls_options/0`:
+       `[sni_fun: &__MODULE__.SNI.sni/1]` and no certificate, key or other
+       credential option.
+    6. Calls the unchanged `Telelem.Serve.Diagnostics.check/0`; anything but
+       `:ok` stops here, before any bind. Between this check and the bind
+       the child only prints the fixed `diagnostics ok` line.
+    7. Binds `Bandit` with the options built in step 5.
+    8. Prints the bound port and the root certificate (public DER, Base64),
+       then waits for `stop`, stops the listener with a bounded wait, then
+       the holder with a bounded wait, and halts with status 0. If the
+       holder exits while the listener is up, the child prints `holder
+       refused` and halts with status 3.
+
+  ## SNI credentials
+
+  The listener has no default credentials; a handshake gets them only from
+  `SNI.sni/1`, an external function (`&Module.fun/1`, no captured
+  environment). For exactly the name `localhost` it asks the holder, with a
+  bounded call, for `[certs_keys: [%{cert: leaf, key: key}]]`; any other
+  name, a missing holder, a timeout or a holder exit answers
+  `:unrecognized`, which OTP `ssl` turns into a fatal `unrecognized_name`
+  alert. A ClientHello without SNI never reaches `sni/1` and has no
+  certificate to use; the pinned `ssl` refuses it with `illegal_parameter`.
+  The holder is a process registered under its module name in this child
+  VM only; it is started before the Diagnostics check and stopped only
+  after `ThousandIsland.stop/2` returned, so it outlives the listener.
 
   Every output line is fixed text starting with `telelem-loopback `, except
   the port number and the public root DER on the `ready` line. A refusal or
@@ -113,13 +135,20 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     with :ok <- step(start_apps(), "apps"),
          :ok <- step(LoggerContainment.contain(), "contain"),
          {:ok, server, ca} <- pki(),
+         {:ok, holder} <- start_holder(server),
          :ok <- step(inert_refused(), "inert"),
+         options = bandit_options([primary: inert_config(), path: @path], tls_options()),
          :ok <- step(Diagnostics.check(), "diagnostics"),
-         {:ok, pid, port} <- bind(server) do
+         {:ok, pid, port} <- bind(options) do
       line("ready #{port} #{Base.encode64(ca)}")
 
       receive do
-        :stop -> stop(pid)
+        :stop ->
+          stop(pid, holder)
+
+        {:EXIT, ^holder, _} ->
+          line("holder refused")
+          @refused
       end
     end
   end
@@ -221,11 +250,29 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       runnable
   end
 
-  defp bind(server) do
-    plug_init = [primary: inert_config(), path: @path]
-    tls = [cert: Keyword.fetch!(server, :cert), key: Keyword.fetch!(server, :key)]
+  @doc """
+  The listener's TLS `transport_options`: only the SNI callback, as an
+  external function with no captured environment. No certificate, key or
+  other credential material.
+  """
+  def tls_options, do: [sni_fun: &__MODULE__.SNI.sni/1]
 
-    with {:ok, pid} <- Bandit.start_link(bandit_options(plug_init, tls)),
+  defp start_holder(server) do
+    certs_keys = [%{cert: Keyword.fetch!(server, :cert), key: Keyword.fetch!(server, :key)}]
+
+    case __MODULE__.SNI.start_link(certs_keys) do
+      {:ok, holder} ->
+        line("holder ok")
+        {:ok, holder}
+
+      _ ->
+        line("holder refused")
+        @refused
+    end
+  end
+
+  defp bind(options) do
+    with {:ok, pid} <- Bandit.start_link(options),
          {:ok, {{127, 0, 0, 1}, port}} when is_integer(port) and port > 0 <-
            ThousandIsland.listener_info(pid) do
       {:ok, pid, port}
@@ -236,12 +283,13 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     end
   end
 
-  defp stop(pid) do
-    case ThousandIsland.stop(pid, @stop_wait_ms) do
-      :ok ->
-        line("stopped")
-        0
-
+  # The listener first, then the holder: the holder outlives the listener.
+  defp stop(pid, holder) do
+    with :ok <- ThousandIsland.stop(pid, @stop_wait_ms),
+         :ok <- __MODULE__.SNI.stop(holder, @stop_wait_ms) do
+      line("stopped")
+      0
+    else
       _ ->
         line("stop refused")
         @refused
@@ -275,4 +323,53 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   end
 
   defp line(text), do: IO.write(:stdio, "telelem-loopback " <> text <> "\n")
+
+  defmodule SNI do
+    @moduledoc """
+    Test-only SNI holder and callback for `Telelem.Test.Serve.HTTPSLoopbackChild`.
+
+    One process, registered under this module's name and started only by
+    the child VM, holds the generated `certs_keys`. `sni/1` is the listener's
+    `sni_fun`: for exactly `~c"localhost"` it fetches them with a call
+    bounded by `@lookup_ms`; every other name, and any lookup failure
+    (no holder, timeout, holder exit), answers `:unrecognized`. It never
+    raises, so OTP `ssl` never logs a crashed or erroneous `sni_fun`.
+    Nowhere else in this repository starts the holder.
+    """
+    use GenServer
+
+    @host ~c"localhost"
+    @lookup_ms 1_000
+
+    @doc "Starts the holder, linked to the caller."
+    def start_link([_ | _] = certs_keys),
+      do: GenServer.start_link(__MODULE__, certs_keys, name: __MODULE__)
+
+    @doc "Stops the holder within `timeout` ms; `:ok` or `:error`."
+    def stop(holder, timeout) do
+      GenServer.stop(holder, :normal, timeout)
+    catch
+      :exit, _ -> :error
+    end
+
+    @doc "The listener's `sni_fun`; see the moduledoc."
+    def sni(@host) do
+      GenServer.call(__MODULE__, :certs_keys, @lookup_ms)
+    catch
+      :exit, _ -> :unrecognized
+    end
+
+    def sni(_name), do: :unrecognized
+
+    @impl true
+    def init(certs_keys), do: {:ok, certs_keys}
+
+    @impl true
+    def handle_call(:certs_keys, _from, certs_keys),
+      do: {:reply, [certs_keys: certs_keys], certs_keys}
+
+    # Replaces the `:state` field (the held `certs_keys`) with `:redacted`.
+    @impl true
+    def format_status(status), do: Map.replace(status, :state, :redacted)
+  end
 end
