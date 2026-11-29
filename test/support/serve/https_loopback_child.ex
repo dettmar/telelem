@@ -59,8 +59,9 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   ## Stdin control and bounds
 
   Before step 1, `main/1` starts a watchdog and one stdin reader. The reader
-  forwards exactly the lines `release` and `stop` to `main/1` and keeps
-  reading; any other line (the test sends `abort`), EOF or a read error
+  forwards exactly the lines `release`, `reinit` (acted on only by
+  `:permit`, see below) and `stop` to `main/1` and keeps reading; any other
+  line (the test sends `abort`), EOF or a read error
   halts the VM at once with status 5 and `flush: false`, whatever step is
   running, before or after `ready`. `stop` is acted on only after `ready`;
   after it, any further input or EOF also halts with status 5. Halting the
@@ -77,6 +78,43 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   `abort` while the barrier is held. `main/0` is `main(:run)`, which has no
   barrier.
 
+  ## One-shot listen permit modes (permit tests only)
+
+  `main(:permit)`, `main(:revoked)` and `main(:busy)` run the same steps 1-6
+  with three additions, and bind through `Telelem.Test.Serve.OneShotSSL` (the
+  pinned SSL transport behind a one-shot listen permit) instead of the
+  default SSL transport:
+
+    * right after `contain`, an observer: `:erlang.trace_pattern/3` call
+      counters (no trace messages, no tracer output) on
+      `OneShotSSL.listen/2`, `ThousandIsland.Transports.SSL.listen/2` and
+      `:ssl.listen/2`, printed by the fixed `listen calls` line. These count
+      calls independently of the permit's own state;
+    * after `inert`, `OneShotSSL.Permit.arm/0` (`permit ok`), the one launch
+      permit of this VM;
+    * the Bandit options are `permit_options/1`: `bandit_options/4` with only
+      `thousand_island_options` `transport_module: OneShotSSL` and
+      `handshake_timeout: handshake_ms()` added, the same `tls_options/0`.
+
+  `:permit` binds on port 0 and prints `ready` like `:run`. Its next control
+  line is `stop` (the normal stop above) or `reinit`: an orderly
+  `ThousandIsland.stop/2` of that listener (`unbind ok`), then the same
+  `Bandit.start_link/1` again, which must fail with the listener's start
+  error `:listen_permit_consumed` (`reinit listen_permit_consumed`), then the
+  counters; it then waits for `stop` and stops the holder.
+
+  `:revoked` revokes the armed permit before Diagnostics (`revoke ok`); its
+  one bind must fail with `:listen_permit_revoked`. `:busy` holds a plain
+  `127.0.0.1` port-0 TCP listen socket in this VM (`occupier ok`) and binds
+  on that port, which must fail with `:eaddrinuse` from the one delegated
+  call; it then closes that socket, retries the same options and must be
+  denied with `:listen_permit_consumed`, and then shows the port could be
+  bound again (`port free ok`). Both then print the counters, stop the holder,
+  print `stopped` and halt with status 0 without any control line and without
+  `ready`. Any other start result prints `<name> unexpected` and halts with
+  status 3. Not covered here: what a listener leaves behind if the VM is
+  aborted after its bind but before `ready`.
+
   ## The inert primary configuration
 
   `HTTP.init/1` requires a `Primary.Config` with an ingress `max_body_bytes`.
@@ -89,11 +127,20 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   """
 
   alias Telelem.Serve.{Diagnostics, HTTP, Ingress, ListenerSpec, LoggerContainment, Primary}
+  alias Telelem.Test.Serve.OneShotSSL
+  alias Telelem.Test.Serve.OneShotSSL.Permit
 
   @path "/v1/chat/completions"
   @max_body 1024
   @lifetime_ms 60_000
   @stop_wait_ms 2_000
+  @handshake_ms 1_000
+  @modes [:run, :held, :permit, :revoked, :busy]
+  @observed [
+    {OneShotSSL, :listen, 2},
+    {ThousandIsland.Transports.SSL, :listen, 2},
+    {:ssl, :listen, 2}
+  ]
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost"]}
 
   # Halt statuses: 0 stopped cleanly; 2 raised; 3 refused or failed (see the
@@ -107,8 +154,11 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @doc "Child VM entry without the boot barrier; never returns."
   def main, do: main(:run)
 
-  @doc "Child VM entry; `:held` adds the boot barrier. Never returns."
-  def main(mode) when mode in [:run, :held] do
+  @doc "The `handshake_timeout` (ms) the permit modes configure."
+  def handshake_ms, do: @handshake_ms
+
+  @doc "Child VM entry; `:held` adds the boot barrier; see the moduledoc for the permit modes. Never returns."
+  def main(mode) when mode in @modes do
     watchdog()
     control(self())
     Process.flag(:trap_exit, true)
@@ -123,12 +173,147 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
     status =
       try do
-        run()
+        run(mode)
       catch
         _, _ -> 2
       end
 
     :erlang.halt(status)
+  end
+
+  defp run(mode) when mode in [:run, :held], do: run()
+
+  defp run(:permit) do
+    with {:ok, holder, ca} <- permit_prelude(),
+         options = permit_options(0),
+         :ok <- step(Diagnostics.check(), "diagnostics"),
+         {:ok, pid, port} <- bind(options) do
+      line("ready #{port} #{Base.encode64(ca)}")
+
+      receive do
+        :stop ->
+          stop(pid, holder)
+
+        :reinit ->
+          reinit(pid, holder, options)
+
+        {:EXIT, ^holder, _} ->
+          line("holder refused")
+          @refused
+      end
+    end
+  end
+
+  defp run(:revoked) do
+    with {:ok, holder, _ca} <- permit_prelude(),
+         :ok <- step(Permit.revoke(), "revoke"),
+         options = permit_options(0),
+         :ok <- step(Diagnostics.check(), "diagnostics"),
+         :ok <- expect_start(options, "bind", :listen_permit_revoked) do
+      listen_calls()
+      stop_holder(holder)
+    end
+  end
+
+  defp run(:busy) do
+    with {:ok, holder, _ca} <- permit_prelude(),
+         {:ok, occupier, port} <- occupy(),
+         options = permit_options(port),
+         :ok <- step(Diagnostics.check(), "diagnostics"),
+         :ok <- expect_start(options, "bind", :eaddrinuse),
+         :ok <- step(:gen_tcp.close(occupier), "occupier close"),
+         :ok <- expect_start(options, "retry", :listen_permit_consumed),
+         :ok <- step(port_free(port), "port free") do
+      listen_calls()
+      stop_holder(holder)
+    end
+  end
+
+  # Steps 1-5 of `run/0` up to the inert check, plus the observer and the
+  # launch permit.
+  defp permit_prelude do
+    with :ok <- step(start_apps(), "apps"),
+         :ok <- step(LoggerContainment.contain(), "contain"),
+         :ok <- step(observe(), "observer"),
+         {:ok, server, ca} <- pki(),
+         {:ok, holder} <- start_holder(server),
+         :ok <- step(inert_refused(), "inert"),
+         :ok <- step(Permit.arm(), "permit") do
+      {:ok, holder, ca}
+    end
+  end
+
+  # Orderly stop of the bound listener, then the same start once more.
+  defp reinit(pid, holder, options) do
+    with :ok <- step(ThousandIsland.stop(pid, @stop_wait_ms), "unbind"),
+         :ok <- expect_start(options, "reinit", :listen_permit_consumed) do
+      listen_calls()
+
+      receive do
+        :stop ->
+          stop_holder(holder)
+
+        {:EXIT, ^holder, _} ->
+          line("holder refused")
+          @refused
+      end
+    end
+  end
+
+  # A start that must fail in the listener's init with exactly `reason`. A
+  # start that succeeds instead is left to the halt that follows.
+  defp expect_start(options, name, reason) do
+    case Bandit.start_link(options) do
+      {:error, {:shutdown, {:failed_to_start_child, :listener, ^reason}}} ->
+        line("#{name} #{reason}")
+        :ok
+
+      _ ->
+        line("#{name} unexpected")
+        @refused
+    end
+  end
+
+  defp observe do
+    Enum.reduce_while(@observed, :ok, fn {m, _, _} = mfa, :ok ->
+      with {:module, ^m} <- Code.ensure_loaded(m),
+           1 <- :erlang.trace_pattern(mfa, true, [:call_count]) do
+        {:cont, :ok}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp listen_calls do
+    [wrapper, transport, ssl] =
+      for mfa <- @observed do
+        case :erlang.trace_info(mfa, :call_count) do
+          {:call_count, n} when is_integer(n) -> n
+          _ -> -1
+        end
+      end
+
+    line("listen calls wrapper #{wrapper} transport #{transport} ssl #{ssl}")
+  end
+
+  defp occupy do
+    with {:ok, sock} <- :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false),
+         {:ok, {{127, 0, 0, 1}, port}} <- :inet.sockname(sock) do
+      line("occupier ok")
+      {:ok, sock, port}
+    else
+      _ ->
+        line("occupier refused")
+        @refused
+    end
+  end
+
+  defp port_free(port) do
+    case :gen_tcp.listen(port, ip: {127, 0, 0, 1}, active: false, reuseaddr: true) do
+      {:ok, sock} -> :gen_tcp.close(sock)
+      _ -> :error
+    end
   end
 
   defp run do
@@ -237,17 +422,36 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @doc false
   # Bandit options: the unchanged policy plus only the runnable parts.
   # Bandit itself calls `HTTP.init/1` on `plug_init` when it starts.
-  def bandit_options(plug_init, tls) do
+  def bandit_options(plug_init, tls), do: bandit_options(plug_init, tls, [], 0)
+
+  @doc false
+  # As `bandit_options/2`, plus `ti_extra` added to `thousand_island_options`
+  # and the given port (the permit modes; see the moduledoc).
+  def bandit_options(plug_init, tls, ti_extra, port) do
     policy = ListenerSpec.options()
     ti = Keyword.fetch!(policy, :thousand_island_options)
-    runnable = [plug: {HTTP, plug_init}, ip: {127, 0, 0, 1}, port: 0]
+    runnable = [plug: {HTTP, plug_init}, ip: {127, 0, 0, 1}, port: port]
 
     # Only adds keys the policy leaves out; never replaces a policy value.
     false = Enum.any?(Keyword.keys(runnable), &Keyword.has_key?(policy, &1))
     false = Keyword.has_key?(ti, :transport_options)
 
-    Keyword.replace!(policy, :thousand_island_options, ti ++ [transport_options: tls]) ++
+    false =
+      Enum.any?(Keyword.keys(ti_extra), &(Keyword.has_key?(ti, &1) or &1 == :transport_options))
+
+    Keyword.replace!(policy, :thousand_island_options, ti ++ ti_extra ++ [transport_options: tls]) ++
       runnable
+  end
+
+  @doc false
+  # The permit modes' Bandit options on `port`; see the moduledoc.
+  def permit_options(port) do
+    bandit_options(
+      [primary: inert_config(), path: @path],
+      tls_options(),
+      [transport_module: OneShotSSL, handshake_timeout: @handshake_ms],
+      port
+    )
   end
 
   @doc """
@@ -285,15 +489,26 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
   # The listener first, then the holder: the holder outlives the listener.
   defp stop(pid, holder) do
-    with :ok <- ThousandIsland.stop(pid, @stop_wait_ms),
-         :ok <- __MODULE__.SNI.stop(holder, @stop_wait_ms) do
-      line("stopped")
-      0
-    else
-      _ ->
-        line("stop refused")
-        @refused
+    case ThousandIsland.stop(pid, @stop_wait_ms) do
+      :ok -> stop_holder(holder)
+      _ -> stop_refused()
     end
+  end
+
+  defp stop_holder(holder) do
+    case __MODULE__.SNI.stop(holder, @stop_wait_ms) do
+      :ok ->
+        line("stopped")
+        0
+
+      _ ->
+        stop_refused()
+    end
+  end
+
+  defp stop_refused do
+    line("stop refused")
+    @refused
   end
 
   defp control(main), do: spawn(fn -> control_loop(main) end)
@@ -302,6 +517,10 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     case IO.gets(:stdio, "") do
       "release\n" ->
         send(main, :release)
+        control_loop(main)
+
+      "reinit\n" ->
+        send(main, :reinit)
         control_loop(main)
 
       "stop\n" ->
