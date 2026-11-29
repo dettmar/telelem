@@ -26,8 +26,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   is closed. If this test process dies, the port closes and the child
   halts on EOF. The child's watchdog (60 s) and the `timeout -s KILL`
   wrapper (90 s) bound it regardless. The test itself sends no OS signal.
-  Only the unpublished-bind and owner-exit tests use numeric OS PIDs, and
-  only to read `/proc` (below).
+  Only the unpublished-bind, owner-exit and accepted-teardown tests use
+  numeric OS PIDs, and only to read `/proc` (below).
 
   Observed per request: TLS 1.3, a peer verified against the child's
   disposable root (and `localhost`), ALPN `http/1.1` while the client also
@@ -103,7 +103,9 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   starter's normal exit all arrived under the child's own deadline, with the
   counters unchanged (no retry or restart). Then, under the same deadline,
   while the same pinned BEAM is still live, `/proc` shows the inode in none
-  of its descriptors and in neither shared tcp/tcp6 table. That snapshot is
+  of its descriptors and in neither shared tcp/tcp6 table, and no LISTEN row
+  for the exact IPv4 endpoint 127.0.0.1:<bound port> in its IPv4 table (not
+  a claim about other addresses or tcp6). That snapshot is
   retried (10 ms apart) only while every read is valid, the BEAM identity
   still matches and the old inode is still present; anything else fails at
   once. A line or snapshot is accepted only if taken before the deadline.
@@ -111,6 +113,35 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   output (so no `ready`), each taken before the same deadline. In every other
   mode `cancel` is not a control
   line: the child halts with status 5 on it, as on any other line.
+
+  Accepted teardown (test-only, Linux `/proc`): the child (`:accepted` mode)
+  binds a one-shot listener as in the permit tests, but with a fixture-only
+  plug (`HTTPSLoopbackChild.Fixed`, one fixed length-delimited `GET`
+  response) and `max_requests` 2 instead of the policy's 1, so a completed
+  response leaves the connection open; the test pins exactly that options
+  difference. Over one verified TLS 1.3 / ALPN `http/1.1` connection this
+  test sends one fixed `GET` and reads the whole response by its
+  `content-length` (exact status, header set and body; no `connection`
+  header, no close; mismatches fail with fixed text only, never the bytes).
+  Claimed: a completed response on one accepted connection that is still
+  open (its server side ESTABLISHED and held by the BEAM, below); not that
+  the handler had re-armed or was idle (the child observes nothing about the
+  connection). The child reports its OS PID (`accepted pid`), used only for
+  `/proc`. Before any teardown the test pins the wrapper,
+  BEAM and LISTEN inode as in the owner-exit test, plus a second, distinct
+  inode: the one ESTABLISHED row with the full tuple (127.0.0.1:bound port,
+  127.0.0.1:client port), held by exactly one BEAM descriptor and none of
+  this VM's. Then `unbind`: the child's ordinary `ThousandIsland.stop/2`
+  (default handler shutdown, no kill, no forced reason). Under one
+  absolute deadline, in either order, this client's next read is `:closed`
+  with no bytes (it never closed or wrote first) and the child reports the
+  stop returned and the listener's link exited `:normal` (`unbind ok`), with
+  unchanged counters (no retry bind). Then, as in the owner-exit test (same
+  bounded retry), the same live BEAM holds neither inode, neither is in
+  either table, and its IPv4 table has no LISTEN row for exactly
+  127.0.0.1:<bound port>; the BEAM then answers
+  `stop` and exits 0 with no other output. `unbind` is a control line only
+  in this mode.
 
   Not claimed: anything about requests that reach `Requester.run/5` (the
   child's primary configuration is inert; see the child's moduledoc), a
@@ -120,9 +151,15 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   process holding an unpublished bind, after any abort other than the
   exercised one after an unpublished bind, or beyond this one child VM (its
   own helper processes, such as its `erl_child_setup`, are not tracked),
-  graceful listener teardown, the exit of any other process (Bandit or
+  graceful listener teardown other than the exercised ordinary stop with
+  one still-open accepted connection after a complete response (not whether
+  its handler was idle or re-armed, not with a request in flight,
+  several connections, a connection still in the listen backlog, or
+  `Telelem.Serve.HTTP` and the `max_requests: 1` policy), which process
+  closed which socket or in what order during that stop, the exit of any
+  other process (Bandit or
   Thousand Island supervisor, acceptor, a process that received the socket),
-  any other exit reason, ownership transfer or explicit close, an exit after
+  any other exit reason, ownership transfer or explicit close, a kill after
   acceptors started or connections were accepted, an in-VM (same VM) abort,
   teardown by any external supervisor, what happens to OTP `ssl`'s listen
   tracker processes, or Logger/telemetry silence beyond the point-in-time
@@ -346,7 +383,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
           redacted(fn ->
             pinned = pin_unpublished(port, bound, reported, :owner_exit)
             check(fd_link(reported, fd) == ~c"socket:[#{pinned.inode}]", "reported descriptor")
-            Map.put(pinned, :fd, fd)
+            check(pinned.held == [{pinned.inode, Integer.to_string(fd)}], "reported descriptor")
+            pinned
           end)
 
         # Only now does the child kill that listener process (in its own VM),
@@ -380,6 +418,135 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     assert {result, counts} == {{:exited, 0}, %{lines: 0, fragments: 0, ready: 0}}
     if drained >= deadline, do: flunk("child exit taken at or after the deadline")
     assert_port_closed(port)
+  end
+
+  test "accepted teardown: the ordinary stop of a one-shot listener closes its still-open accepted TLS connection after a complete response, and both sockets in the still-live child BEAM" do
+    # The fixture options are the permit options with only the plug and the
+    # request cap replaced; TLS, transport and timeouts are unchanged.
+    accepted = Child.accepted_options()
+    permit = Child.permit_options(0)
+
+    assert Keyword.drop(accepted, [:plug, :http_1_options]) ==
+             Keyword.drop(permit, [:plug, :http_1_options])
+
+    assert Keyword.fetch!(accepted, :plug) == {Child.Fixed, Child.path()}
+
+    assert Keyword.fetch!(accepted, :http_1_options) ==
+             Keyword.replace!(Keyword.fetch!(permit, :http_1_options), :max_requests, 2)
+
+    port = open_child(:accepted, [:eof])
+    calls = "listen calls wrapper 1 transport 1 ssl 1"
+    boot = System.monotonic_time(:millisecond) + @boot_ms
+
+    # Everything before the final drain aborts the child on failure (bounded).
+    # The try returns the teardown deadline, which also bounds the drain.
+    deadline =
+      try do
+        # Diagnostics, then the bind with nothing but `diagnostics ok` between.
+        for want <- @permit_prelude ++ ["diagnostics ok"],
+            do: expect_line(%{owner: port}, boot, want)
+
+        {bound, ca} = ready_line(%{owner: port}, boot)
+        reported = pid_line(%{owner: port}, boot)
+        child = %{owner: port, port: bound, ca: ca}
+        {:ok, sock} = :ssl.connect({127, 0, 0, 1}, bound, client_opts([ca]), @io_ms)
+
+        try do
+          tls = tls_evidence(child, sock)
+
+          if tls != %{protocol: :"tlsv1.3", alpn: {:ok, "http/1.1"}, path_valid: true},
+            do: flunk("accepted: not verified TLS 1.3 with ALPN http/1.1")
+
+          peer =
+            case :ssl.sockname(sock) do
+              {:ok, {{127, 0, 0, 1}, peer}} -> peer
+              _ -> flunk("accepted: client sockname not loopback")
+            end
+
+          # One fixed GET on this connection; the whole response is read by
+          # its length, with no close, and compared with fixed failures only.
+          :ok = :ssl.send(sock, "GET #{Child.path()} HTTP/1.1\r\nhost: localhost\r\n\r\n")
+          {head, body} = recv_response(sock, System.monotonic_time(:millisecond) + @io_ms, "")
+          if not keep_alive_response?(head, body), do: flunk("accepted: unexpected response")
+
+          # The pins of the owner exit test (wrapper, BEAM, LISTEN inode and
+          # its one descriptor) plus the accepted connection's own inode by
+          # its full tuple, still ESTABLISHED, and its one descriptor, all
+          # after the complete response and before `unbind`.
+          pinned = redacted(fn -> pin_unpublished(port, bound, reported, :accepted, peer) end)
+
+          # The ordinary stop, while the connection is still open and this
+          # client has not closed or written anything since the response.
+          # Under one absolute deadline, in either order: the peer's close
+          # (no bytes) and the child's stop acknowledgement, then the
+          # unchanged counters.
+          deadline = System.monotonic_time(:millisecond) + @stop_ms
+          true = Port.command(port, "unbind\n")
+          closed = :ssl.recv(sock, 0, max(deadline - System.monotonic_time(:millisecond), 0))
+          if closed != {:error, :closed}, do: flunk("peer did not close the open connection")
+
+          if System.monotonic_time(:millisecond) >= deadline,
+            do: flunk("peer close at or after the deadline")
+
+          for want <- ["unbind ok", calls], do: expect_line_before(child, deadline, want)
+
+          # Same pinned BEAM, still live: neither inode in any of its
+          # descriptors or in either shared table, and no LISTEN row for
+          # exactly 127.0.0.1:`bound` in its IPv4 table (bounded retry; see
+          # released/2).
+          redacted(fn -> released(pinned, deadline) end)
+
+          # That BEAM still answers a control line, before the same deadline.
+          true = Port.command(port, "stop\n")
+          expect_line_before(child, deadline, "stopped")
+          deadline
+        after
+          :ssl.close(sock)
+        end
+      rescue
+        e ->
+          _ = abort_child(port)
+          close_port(port)
+          reraise e, __STACKTRACE__
+      end
+
+    {result, counts} = drain_exit(port, deadline)
+    drained = System.monotonic_time(:millisecond)
+    assert {result, counts} == {{:exited, 0}, %{lines: 0, fragments: 0, ready: 0}}
+    if drained >= deadline, do: flunk("child exit taken at or after the deadline")
+    assert_port_closed(port)
+  end
+
+  # `accepted pid <os pid>`; a malformed line is reported by size only.
+  defp pid_line(child, deadline) do
+    line = next_line(child, deadline)
+
+    with "accepted pid " <> pid_s <- line,
+         {:ok, pid} when pid > 1 <- decimal(pid_s) do
+      pid
+    else
+      _ -> flunk("malformed or unexpected accepted pid line (#{byte_size(line)} bytes)")
+    end
+  end
+
+  # The fixture's response, exactly: status line `200 OK`, the fixed body,
+  # and as headers exactly one `date`, Plug's default cache-control and
+  # Bandit's content-length, each once; no `connection` header (keep-alive
+  # is the HTTP/1.1 default; pinned Bandit adds `connection: close` when it
+  # closes). A boolean, so no byte reaches a failure message.
+  defp keep_alive_response?(head, body) do
+    with true <- body == Child.Fixed.body(),
+         ["HTTP/1.1 200 OK" | lines] <- String.split(head, "\r\n"),
+         headers = Enum.map(lines, &:binary.split(&1, ": ")),
+         true <- Enum.all?(headers, &match?([_, _], &1)),
+         [_] <- for(["date", _] = h <- headers, do: h) do
+      Enum.sort(for [n, _] = h <- headers, n != "date", do: h) == [
+        ["cache-control", "max-age=0, private, must-revalidate"],
+        ["content-length", Integer.to_string(byte_size(body))]
+      ]
+    else
+      _ -> false
+    end
   end
 
   # Regression for drain_exit/2 on an ordinary local subprocess (no network):
@@ -419,9 +586,17 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     listen6 =
       "   0: #{six}:ADB9 #{String.duplicate("0", 32)}:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4243 1 #{ptr} 100 0 0 10 0"
 
-    assert tcp_row(listen, :tcp) == {:ok, %{local: "0100007F:E989", st: "0A", inode: 4242}}
-    assert tcp_row(tw, :tcp) == {:ok, %{local: "0100007F:9062", st: "06", inode: 0}}
+    assert tcp_row(listen, :tcp) ==
+             {:ok, %{local: "0100007F:E989", remote: "00000000:0000", st: "0A", inode: 4242}}
+
+    assert tcp_row(tw, :tcp) ==
+             {:ok, %{local: "0100007F:9062", remote: "0100007F:E989", st: "06", inode: 0}}
+
     assert {:ok, %{inode: 4243}} = tcp_row(listen6, :tcp6)
+
+    # An orphaned FIN_WAIT2 time-wait socket: the short layout, state 05.
+    assert {:ok, %{st: "05", inode: 0}} = tcp_row(String.replace(tw, " 06 ", " 05 "), :tcp)
+    assert tcp_row(String.replace(tw, " 06 ", " 01 "), :tcp) == :error
 
     # A LISTEN row with its inode missing: every later field shifts left by
     # one (refcount where the inode was). Also 12-field LISTEN rows, extra or
@@ -727,14 +902,19 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     end
   end
 
-  # After `cancel`: one snapshot of the pinned BEAM and the old socket, by the
-  # same validated readers; repeated only while the snapshot is valid, the
-  # BEAM is the pinned one (stat, wrapper's only child, namespace, before and
-  # after the socket reads) and the old inode is still present (in at most
-  # the reported descriptor and at most one table row). Any reader failure,
-  # identity change or other count fails at once. Absence is accepted only
-  # from a snapshot started and completed before `deadline`; a snapshot is
-  # not started at or after it, and at the deadline it fails.
+  # After `cancel` (or `unbind`): one snapshot of the pinned BEAM and the old
+  # sockets, by the same validated readers; repeated only while the snapshot
+  # is valid, the BEAM is the pinned one (stat, wrapper's only child,
+  # namespace, before and after the socket reads) and an old inode is still
+  # present (each in at most its pinned descriptor and at most one table
+  # row) or the old LISTEN inode is still the only LISTEN row for exactly
+  # 127.0.0.1:<pinned port> in the BEAM's IPv4 table (no other address or
+  # tcp6 is read for LISTEN rows; the inode scans read tcp and tcp6). Any
+  # reader failure, identity change, other count or other such LISTEN row
+  # fails at once. Absence of every pinned inode and of any such LISTEN row
+  # is accepted only from a snapshot started and completed
+  # before `deadline`; a snapshot is not started at or after it, and at the
+  # deadline it fails.
   @release_poll_ms 10
   defp released(pinned, deadline) do
     if System.monotonic_time(:millisecond) >= deadline,
@@ -742,27 +922,34 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
     {wpid, _} = pinned.wrapper
     {beam, _} = pinned.beam
-    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam live after cancel")
-    check(children(wpid) == [beam], "wrapper children after cancel")
-    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace after cancel")
-    fds = socket_fds(beam, pinned.inode)
-    rows = inode_rows(pinned.inode)
-    check(fds in [0, 1] and rows in [0, 1], "socket counts after cancel")
+    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam live after teardown")
+    check(children(wpid) == [beam], "wrapper children after teardown")
+    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace after teardown")
 
-    if fds == 1,
-      do:
-        check(fd_link(beam, pinned.fd) == ~c"socket:[#{pinned.inode}]", "descriptor after cancel")
+    present =
+      Enum.map(pinned.held, fn {inode, fd} ->
+        fds = socket_fds(beam, inode)
+        rows = inode_rows(inode)
+        check(fds in [0, 1] and rows in [0, 1], "socket counts after teardown")
 
-    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam re-read after cancel")
-    check(children(wpid) == [beam], "wrapper children re-read after cancel")
-    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace re-read after cancel")
+        if fds == 1,
+          do: check(fd_link(beam, fd) == ~c"socket:[#{inode}]", "descriptor after teardown")
+
+        fds + rows
+      end)
+
+    listening = listen_inodes(beam, pinned.bound)
+    check(listening in [[], [pinned.inode]], "IPv4 LISTEN rows on 127.0.0.1:port after teardown")
+    check(same_process(live_stat(beam, "beam"), pinned.stat), "beam re-read after teardown")
+    check(children(wpid) == [beam], "wrapper children re-read after teardown")
+    check(link("/proc/#{beam}/ns/net") == pinned.net, "network namespace re-read after teardown")
     left = deadline - System.monotonic_time(:millisecond)
 
     cond do
       left <= 0 ->
         flunk("unpublished: socket not released before the deadline")
 
-      fds == 0 and rows == 0 ->
+      Enum.sum(present) == 0 and listening == [] ->
         :ok
 
       true ->
@@ -800,8 +987,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
   # Pins the wrapper and the BEAM of the child started in `mode` by (PID,
   # start time) and finds the one LISTEN socket on 127.0.0.1:`bound`, held by
-  # that BEAM.
-  defp pin_unpublished(port, bound, reported, mode) do
+  # that BEAM (and, with `peer`, its accepted connection; see below).
+  defp pin_unpublished(port, bound, reported, mode, peer \\ nil) do
     # /proc/net/tcp prints the IPv4 address in host byte order.
     check(:erlang.system_info(:endian) == :little, "little-endian host")
     own = own_os_pid()
@@ -847,9 +1034,24 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         _ -> flunk("unpublished: not exactly one LISTEN row on the reported port")
       end
 
-    check(socket_fds(reported, inode) == 1, "beam socket fd")
-    check(socket_fds(own, inode) == 0, "test VM socket fd")
-    check(inode_rows(inode) == 1, "socket inode present")
+    held = [owned_socket(reported, own, inode, "")]
+
+    # With `peer` (the accepted test): also exactly one ESTABLISHED row with
+    # the full tuple local 127.0.0.1:`bound`, remote 127.0.0.1:`peer` (this
+    # VM's client), a second inode held, like the first, by exactly one of
+    # the BEAM's descriptors and none of this VM's.
+    held =
+      if peer do
+        accepted =
+          case tuple_inodes(reported, bound, peer, "01") do
+            [accepted] when accepted != inode -> accepted
+            _ -> flunk("unpublished: not exactly one ESTABLISHED row for the accepted tuple")
+          end
+
+        held ++ [owned_socket(reported, own, accepted, "accepted ")]
+      else
+        held
+      end
 
     # Still the same two processes after the scan (no PID reuse in between).
     check(same_process(live_stat(wpid, "wrapper"), w), "wrapper re-read")
@@ -857,7 +1059,29 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     check(children(wpid) == [reported], "wrapper children re-read")
     check(link("/proc/#{reported}/ns/net") == net, "network namespace re-read")
 
-    %{wrapper: {wpid, w.start}, beam: {reported, b.start}, inode: inode, net: net, stat: b}
+    %{
+      wrapper: {wpid, w.start},
+      beam: {reported, b.start},
+      inode: inode,
+      bound: bound,
+      held: held,
+      net: net,
+      stat: b
+    }
+  end
+
+  # `{inode, fd}`: the one BEAM descriptor that holds `inode`; none of this
+  # VM's does, and this VM's own tcp/tcp6 reader sees exactly one row with it.
+  defp owned_socket(beam, own, inode, what) do
+    fd =
+      case socket_fd_list(beam, inode) do
+        [fd] -> fd
+        _ -> flunk("unpublished: #{what}beam socket fd check failed")
+      end
+
+    check(socket_fds(own, inode) == 0, "#{what}test VM socket fd")
+    check(inode_rows(inode) == 1, "#{what}socket inode present")
+    {inode, fd}
   end
 
   defp check(true, _what), do: :ok
@@ -972,13 +1196,24 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
   # Inodes of the LISTEN (st 0A) rows bound to 127.0.0.1:`port` in the
   # process's network namespace.
-  defp listen_inodes(pid, port) do
-    local = "0100007F:" <> String.pad_leading(Integer.to_string(port, 16), 4, "0")
+  defp listen_inodes(pid, port), do: tuple_inodes(pid, port, nil, "0A")
 
-    for %{local: ^local, st: "0A", inode: inode} <- tcp_rows("/proc/#{pid}/net/tcp", :tcp) do
-      if inode > 0, do: inode, else: flunk("unpublished: LISTEN row without inode")
+  # Inodes of the rows in state `st` with local 127.0.0.1:`port` and remote
+  # 127.0.0.1:`peer` (`nil`: the unconnected 0.0.0.0:0) in the process's
+  # network namespace; a matching row without an inode fails.
+  defp tuple_inodes(pid, port, peer, st) do
+    {local, remote} =
+      {loopback_hex(port), if(peer, do: loopback_hex(peer), else: "00000000:0000")}
+
+    for %{local: ^local, remote: ^remote, st: ^st, inode: inode} <-
+          tcp_rows("/proc/#{pid}/net/tcp", :tcp) do
+      if inode > 0, do: inode, else: flunk("unpublished: #{st} row without inode")
     end
   end
+
+  # /proc/net/tcp prints the IPv4 address in host byte order.
+  defp loopback_hex(port),
+    do: "0100007F:" <> String.pad_leading(Integer.to_string(port, 16), 4, "0")
 
   # Rows in this VM's tcp and tcp6 tables (the BEAM's namespace, checked
   # above) whose inode is `inode`.
@@ -1023,12 +1258,14 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   #     refcount, pointer (16 lower-case hex), rto, ato, quick/pingpong,
   #     cwnd, ssthresh; any state but TIME_WAIT (06), LISTEN (0A) included;
   #   * request or TIME_WAIT socket (get_openreq*, get_timewait*_sock),
-  #     12 fields: inode (always 0), refcount, pointer; state SYN_RECV (03)
-  #     or TIME_WAIT (06) only.
+  #     12 fields: inode (always 0), refcount, pointer; state SYN_RECV (03),
+  #     or the time-wait socket's substate: FIN_WAIT2 (05, an orphaned
+  #     socket after its own active close, as the accepted test's server side
+  #     is) or TIME_WAIT (06) only.
   #
   # Anything else, including a LISTEN row with a field missing, is `:error`.
   @full_states ~w(01 02 03 04 05 07 08 09 0A 0B)
-  @short_states ~w(03 06)
+  @short_states ~w(03 05 06)
 
   defp tcp_row(row, family) do
     addr =
@@ -1045,7 +1282,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
          {:ok, _} <- decimal(uid),
          {:ok, _} <- decimal(timeout),
          {:ok, inode} <- tcp_tail(st, tail) do
-      {:ok, %{local: local, st: st, inode: inode}}
+      {:ok, %{local: local, remote: remote, st: st, inode: inode}}
     else
       _ -> :error
     end
@@ -1075,10 +1312,13 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   defp signed("-" <> s) when s != "0", do: decimal(s)
   defp signed(s), do: decimal(s)
 
-  # How many of the process's descriptors link to `socket:[inode]`. A
-  # descriptor closed between listing and reading is skipped; any other
+  # How many of the process's descriptors link to `socket:[inode]`.
+  defp socket_fds(pid, inode), do: length(socket_fd_list(pid, inode))
+
+  # The process's descriptors (decimal names) that link to `socket:[inode]`.
+  # A descriptor closed between listing and reading is skipped; any other
   # read error or a non-numeric descriptor name fails.
-  defp socket_fds(pid, inode) do
+  defp socket_fd_list(pid, inode) do
     dir = "/proc/#{pid}/fd"
     want = ~c"socket:[#{inode}]"
 
@@ -1090,7 +1330,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         _ -> flunk("unpublished: unreadable descriptor list")
       end
 
-    Enum.count(fds, fn fd ->
+    Enum.filter(fds, fn fd ->
       case :file.read_link_all(Path.join(dir, fd)) do
         {:ok, ^want} -> true
         {:ok, _} -> false
@@ -1145,18 +1385,58 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     {:ok, sock} = :ssl.connect({127, 0, 0, 1}, child.port, client_opts([child.ca]), @io_ms)
 
     try do
-      {:ok, [protocol: protocol]} = :ssl.connection_information(sock, [:protocol])
-      alpn = :ssl.negotiated_protocol(sock)
-      {:ok, leaf} = :ssl.peercert(sock)
-      ca = :public_key.pkix_decode_cert(child.ca, :otp)
-      path_valid = match?({:ok, _}, :public_key.pkix_path_validation(ca, [leaf], []))
-
+      tls = tls_evidence(child, sock)
       :ok = :ssl.send(sock, request)
       deadline = System.monotonic_time(:millisecond) + @io_ms
       bytes = recv_until_closed(sock, deadline, [])
-      %{bytes: bytes, tls: %{protocol: protocol, alpn: alpn, path_valid: path_valid}}
+      %{bytes: bytes, tls: tls}
     after
       :ssl.close(sock)
+    end
+  end
+
+  defp tls_evidence(child, sock) do
+    {:ok, [protocol: protocol]} = :ssl.connection_information(sock, [:protocol])
+    alpn = :ssl.negotiated_protocol(sock)
+    {:ok, leaf} = :ssl.peercert(sock)
+    ca = :public_key.pkix_decode_cert(child.ca, :otp)
+    path_valid = match?({:ok, _}, :public_key.pkix_path_validation(ca, [leaf], []))
+    %{protocol: protocol, alpn: alpn, path_valid: path_valid}
+  end
+
+  # One length-delimited response on a connection that stays open: the head
+  # up to the blank line, which must carry exactly one `content-length`, then
+  # exactly that many body bytes, all before `deadline` and with no close.
+  # Returns `{head, body}`; bytes past the body (a second response) fail.
+  defp recv_response(sock, deadline, acc) do
+    case :binary.split(acc, "\r\n\r\n") do
+      [head, body] ->
+        lengths = for "content-length: " <> n <- String.split(head, "\r\n"), do: decimal(n)
+
+        case lengths do
+          [{:ok, n}] when byte_size(body) < n -> recv_more(sock, deadline, acc)
+          [{:ok, n}] when byte_size(body) == n -> {head, body}
+          _ -> flunk("response not exactly one length-delimited message")
+        end
+
+      [_] ->
+        recv_more(sock, deadline, acc)
+    end
+  end
+
+  defp recv_more(sock, deadline, acc) do
+    left = deadline - System.monotonic_time(:millisecond)
+    if left <= 0, do: flunk("response not complete within #{@io_ms} ms")
+
+    case :ssl.recv(sock, 0, left) do
+      {:ok, data} ->
+        recv_response(sock, deadline, acc <> data)
+
+      {:error, reason} when is_atom(reason) ->
+        flunk("recv failed before a complete response: #{reason}")
+
+      {:error, _} ->
+        flunk("recv failed before a complete response")
     end
   end
 
