@@ -38,9 +38,17 @@ defmodule Telelem.WireUpstreamTest do
     defp serve(conn, test_pid) do
       receive do
         {:send, bin} ->
-          {:ok, conn} = chunk(conn, bin)
-          send(test_pid, {:sent, byte_size(bin)})
-          serve(conn, test_pid)
+          case chunk(conn, bin) do
+            {:ok, conn} ->
+              send(test_pid, {:sent, byte_size(bin)})
+              serve(conn, test_pid)
+
+            {:error, reason} ->
+              # The attempt already closed the connection: answer every later
+              # step instead of crashing silently.
+              send(test_pid, {:send_failed, reason})
+              closed(conn, test_pid, reason)
+          end
 
         :finish ->
           conn
@@ -48,6 +56,17 @@ defmodule Telelem.WireUpstreamTest do
         :abort ->
           # Bandit closes the socket without the chunked terminator.
           raise "scripted abort"
+      end
+    end
+
+    defp closed(conn, test_pid, reason) do
+      receive do
+        {:send, _} ->
+          send(test_pid, {:send_failed, reason})
+          closed(conn, test_pid, reason)
+
+        ctl when ctl in [:finish, :abort] ->
+          conn
       end
     end
   end
@@ -157,6 +176,14 @@ defmodule Telelem.WireUpstreamTest do
   defp push(up, bin) do
     send(up, {:send, bin})
     assert_receive {:sent, _}, 5_000
+  end
+
+  # For bytes sent after the attempt has already ended the stream (violation,
+  # error event): it closes the connection at once, so the write may land or
+  # fail. Either is a definite answer from the fixture.
+  defp push_after_end(up, bin) do
+    send(up, {:send, bin})
+    assert_receive {k, _} when k in [:sent, :send_failed], 5_000
   end
 
   defp probe(pid) do
@@ -362,6 +389,7 @@ defmodule Telelem.WireUpstreamTest do
       case step do
         {:sleep, ms} -> Process.sleep(ms)
         bin when is_binary(bin) -> push(up, bin)
+        {:after_end, bin} -> push_after_end(up, bin)
         ctl when ctl in [:finish, :abort] -> send(up, ctl)
       end
     end
@@ -402,8 +430,13 @@ defmodule Telelem.WireUpstreamTest do
           {[event(1), @done, :finish], {:done_without_finish_reason, :no_finish}},
           {[event(1), @stop, @done, event(2), :finish],
            {:protocol_violation, {:event_after_done, :semantic}}},
-          {[event(1), "event: x\ndata: {}\n\n", @stop, @done, :finish],
-           {:protocol_violation, {:unsupported, 19}}}
+          {[
+             event(1),
+             "event: x\ndata: {}\n\n",
+             {:after_end, @stop},
+             {:after_end, @done},
+             :finish
+           ], {:protocol_violation, {:unsupported, 19}}}
         ] do
       r = run_script(ctx, steps)
       assert {:incomplete, _} = r.outcome, inspect(steps)
@@ -417,12 +450,12 @@ defmodule Telelem.WireUpstreamTest do
        ctx do
     err = "data: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
 
-    r = run_script(ctx, [event(1), err, @done, :finish])
+    r = run_script(ctx, [event(1), err, {:after_end, @done}, :finish])
     assert {:incomplete, _} = r.outcome
     assert r.reason == {:upstream_error_event, "boom"}
     assert List.last(r.data) == err
 
-    r = run_script(ctx, [err, @done, :finish])
+    r = run_script(ctx, [err, {:after_end, @done}, :finish])
     assert {:failed, _} = r.outcome
     assert r.reason == {:upstream_error_event, "boom"}
     assert r.data == []
