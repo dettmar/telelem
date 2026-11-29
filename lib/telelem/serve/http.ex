@@ -14,16 +14,21 @@ defmodule Telelem.Serve.HTTP.Opts do
   `Inspect` shows only the path: these options can appear in a host's
   diagnostics (for example Bandit's error-log metadata names the plug and its
   options).
+
+  `receipts` is `nil` (the default: no receipt read) or, when opted in at
+  `init/1`, `%{prefix: prefix, store: pid}` with the exact `store` pid of
+  the `Primary.Config`, confirmed once by `Producer.binding/2`.
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [receipts: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
           path: String.t(),
           requester: keyword(),
-          max_body: pos_integer()
+          max_body: pos_integer(),
+          receipts: nil | %{prefix: String.t(), store: pid()}
         }
 end
 
@@ -124,12 +129,57 @@ defmodule Telelem.Serve.HTTP do
   listener; the server (Bandit in production, a fake in tests) owns those.
 
       init(primary: %Primary.Config{}, path: "/v1/chat/completions", requester: [])
+      init(..., receipts: "/v1/receipts")   # opt-in receipt read; see below
       call(conn, opts) -> conn   # or raises Telelem.Serve.HTTP.Aborted
 
   `path` must be normalized: `/`-separated segments of `A-Z a-z 0-9 - . _ ~`,
   no empty, `.` or `..` segment, no trailing slash. `requester` is passed to
   `Requester.run/5` as its options (`:controller`, `:observer`,
   `:stream_grace_ms`, `:observe_ms`; Requester validates the values).
+
+  ## Receipt read (opt-in, disabled by default)
+
+  Without `:receipts` there is no receipt route: every path but `path` is
+  `:not_found`. With `receipts: prefix` (normalized like `path`, and not
+  overlapping it: not equal, and neither under the other) `init/1` also
+  confirms, once, with `Telelem.Receipts.Producer.binding/2` (ETS reads, no
+  message) that the config's producer is the canonical handle of exactly the
+  config's `store` pid in mode `:sandbox`, else `ArgumentError`. Only that pid
+  is retained; it is never re-resolved, rediscovered or retried.
+
+  A request whose raw `request_path` is byte-for-byte `prefix <> "/" <>
+  segment`, with one non-empty segment and no further `/` (never decoded;
+  `path_info`, path params and the query are not used), is the receipt
+  route. After the HTTP/1.1 check, in this order (the first failing check
+  answers; `Requester.run/5`, the body reader and the writer are never used;
+  no body byte is read):
+
+    1. `conn.method` is exactly `"GET"`, else `:method_not_allowed` with
+       `allow: GET` (`fixed_headers(code, :receipt)`).
+    2. No `expect` header, else `:expectation_failed`; no
+       `transfer-encoding` header, else `:bad_request`.
+    3. `content-length` absent, or exactly one value of 1 to 16 ASCII digits
+       that is zero; anything else (nonzero, repeated, longer) `:bad_request`.
+    4. Exactly one `authorization` header, else `:unauthenticated`.
+    5. `Telelem.Serve.Ingress.authenticate/2` (the same contained callback
+       and `Principal.check/1` as Ingress): `:unauthenticated` on refusal,
+       `:internal` for an Ingress config that is not intact.
+    6. Principal mode `:sandbox` and `:receipt_read`, else `:forbidden`.
+    7. The segment is a `Telelem.Sandbox.Id`, else `:not_found`.
+    8. **One** `Telelem.Receipts.Store.lookup/3` on the pinned pid with the
+       original principal. `{:error, :not_found}` (another tenant's request
+       or a missing one: the store decides by `{tenant, request_id}`) is
+       `:not_found`; an exit (dead or replaced pin, or the call's own 5 s
+       timeout) is `:unavailable`; any other reply, or a receipt not for
+       exactly this tenant and id or outside the closed values, `:internal`.
+
+  A receipt is answered with status 200, `receipt_headers/0` (the same
+  content-type, `cache-control: no-store, no-transform` and `connection:
+  close` as every fixed response) and `receipt_json/1`: compact JSON of
+  exactly `request_id`, `completeness`, `gaps`, `observed_outcome`,
+  `exposure` and `usage`, in that order. No tenant, subject, event, payload
+  or any id but the requested `request_id`. Every 404 of either route is
+  byte-identical apart from the server's `date`.
 
   ## Before `Requester.run/5` (no read, no start; a fixed response)
 
@@ -139,8 +189,9 @@ defmodule Telelem.Serve.HTTP do
     1. `Plug.Conn.get_http_protocol/1` is exactly `:"HTTP/1.1"`, else
        `:version_not_supported`.
     2. `conn.request_path` is byte-for-byte the configured path, else
-       `:not_found` (the same answer as a missing or foreign route). The
-       query string is neither checked nor used.
+       `:not_found` (the same answer as a missing or foreign route), unless
+       it is the opt-in receipt route (above). The query string is neither
+       checked nor used.
     3. `conn.method` is exactly `"POST"`, else `:method_not_allowed`.
     4. No `expect` request header (any value, any count), else
        `:expectation_failed`. No `100 Continue` is ever sent.
@@ -200,12 +251,14 @@ defmodule Telelem.Serve.HTTP do
   Every response this module starts has its own exact header list
   (replacing whatever earlier plugs set), no `before_send` hooks and no
   response cookies, and `connection: close`. Only the stream response
-  carries a request id (below); no fixed response does.
+  carries a request id header (below); no fixed response carries a request
+  id, and a receipt read carries only the requested one, in its body.
 
     * **Fixed responses** (`responses/0`): one of a closed table of statuses
       and fixed JSON bodies, with `content-type: application/json`,
       `cache-control: no-store, no-transform` and `connection: close`, sent
-      with `Plug.Conn.send_resp/3`. The 405 also carries `allow: POST`;
+      with `Plug.Conn.send_resp/3`. The 405 also carries `allow: POST`
+      (`allow: GET` on the receipt route);
       every 401 (a missing or repeated `authorization` header, or Ingress's
       `:unauthenticated`) carries the same `www-authenticate: Bearer`
       (`fixed_headers/1`). No header or body carries diagnostics, a
@@ -270,12 +323,19 @@ defmodule Telelem.Serve.HTTP do
 
   @behaviour Plug
 
+  alias Telelem.Receipts.{Producer, Receipt, Store}
+  alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
   alias Telelem.Serve.{Ingress, Primary, Requester}
 
   @sentinel {:plug_conn, :sent}
   @requester_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
   @max_length_digits 16
+
+  # The closed value sets a receipt read may report (`Telelem.Receipts.Receipt`).
+  @completeness [:complete, :incomplete]
+  @outcomes [:done, :incomplete, :failed, :not_observed]
+  @exposures [:none, :possible, :unknown]
 
   @responses %{
     bad_request: {400, ~s({"error":"bad_request"})},
@@ -311,6 +371,9 @@ defmodule Telelem.Serve.HTTP do
     unauthenticated: [{"www-authenticate", "Bearer"}]
   }
 
+  # The receipt route's only difference: its one method is GET.
+  @receipt_extra_headers %{@extra_headers | method_not_allowed: [{"allow", "GET"}]}
+
   if Map.keys(@extra_headers) -- Map.keys(@responses) != [] do
     raise CompileError, description: "extra headers for a code outside the fixed table"
   end
@@ -335,8 +398,25 @@ defmodule Telelem.Serve.HTTP do
   `www-authenticate: Bearer` for `:unauthenticated`, nothing more.
   """
   @spec fixed_headers(atom()) :: [{binary(), binary()}]
-  def fixed_headers(code) when is_map_key(@responses, code),
+  def fixed_headers(code), do: fixed_headers(code, :primary)
+
+  @doc """
+  The exact header list of the fixed response for `code` on `route`
+  (`:primary` or `:receipt`). They differ only in the 405's `allow`: `POST`
+  on the primary route, `GET` on the receipt route.
+  """
+  @spec fixed_headers(atom(), :primary | :receipt) :: [{binary(), binary()}]
+  def fixed_headers(code, :primary) when is_map_key(@responses, code),
     do: @fixed_headers ++ Map.get(@extra_headers, code, [])
+
+  def fixed_headers(code, :receipt) when is_map_key(@responses, code),
+    do: @fixed_headers ++ Map.get(@receipt_extra_headers, code, [])
+
+  @doc """
+  The exact header list of a successful receipt read (status 200): the
+  common fixed-response headers, nothing more.
+  """
+  def receipt_headers, do: @fixed_headers
 
   @doc """
   The fixed header list of the stream response; the writer appends exactly
@@ -349,19 +429,55 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def init(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:primary, :path, :requester],
+         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts],
          true <- length(Enum.uniq(Keyword.keys(opts))) == length(opts),
          %Primary.Config{ingress: %Ingress.Config{max_body_bytes: max}} = cfg
          when is_integer(max) and max > 0 <- Keyword.get(opts, :primary),
          path when is_binary(path) <- Keyword.get(opts, :path),
          true <- normalized_path?(path),
          req = Keyword.get(opts, :requester, []),
-         true <- requester_opts?(req) do
-      %Opts{primary: cfg, path: path, requester: req, max_body: max}
+         true <- requester_opts?(req),
+         {:ok, receipts} <- receipts_opt(opts, cfg, path) do
+      %Opts{primary: cfg, path: path, requester: req, max_body: max, receipts: receipts}
     else
       _ -> raise ArgumentError, "invalid Telelem.Serve.HTTP options"
     end
   end
+
+  # Opt-in only. The prefix is normalized like `path` and must not overlap
+  # it (equal, or either one under the other). The store is exactly the
+  # config's pinned pid, accepted only if the existing binding check (ETS
+  # reads, no message) confirms the config's producer is that store's
+  # canonical handle in mode `:sandbox`. Once, here: nothing is rediscovered.
+  defp receipts_opt(opts, cfg, path) do
+    case Keyword.fetch(opts, :receipts) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, prefix} when is_binary(prefix) ->
+        with true <- normalized_path?(prefix),
+             true <- not overlap?(prefix, path),
+             {:ok, store} <- receipt_store(cfg) do
+          {:ok, %{prefix: prefix, store: store}}
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp overlap?(a, b),
+    do: a == b or String.starts_with?(a, b <> "/") or String.starts_with?(b, a <> "/")
+
+  defp receipt_store(%Primary.Config{store: store, producer: producer})
+       when is_pid(store) and node(store) == node() do
+    case contained(fn -> Producer.binding(producer, store) end) do
+      {:returned, {:ok, %{mode: :sandbox}}} -> {:ok, store}
+      _ -> :error
+    end
+  end
+
+  defp receipt_store(_cfg), do: :error
 
   @impl Plug
   def call(conn, opts), do: serve(conn, opts, &Requester.run/5)
@@ -383,21 +499,79 @@ defmodule Telelem.Serve.HTTP do
   defp checked(conn, opts, runner) do
     case check(conn, opts) do
       {:ok, n, auth} -> dispatch(conn, opts, n, auth, runner)
+      {:receipt, segment, auth} -> receipt(conn, opts, segment, auth)
       {:reject, code} -> respond(conn, code)
+      {:reject, code, route} -> respond(conn, code, route)
     end
   end
 
   # ── Request checks (pure; no read) ──────────────────────────────────────
 
   defp check(conn, opts) do
-    with :ok <- version(conn),
-         :ok <- if(conn.request_path === opts.path, do: :ok, else: {:reject, :not_found}),
-         :ok <- if(conn.method === "POST", do: :ok, else: {:reject, :method_not_allowed}),
+    with :ok <- version(conn) do
+      case route(conn.request_path, opts) do
+        :primary -> primary_check(conn, opts)
+        {:receipt, segment} -> receipt_check(conn, segment)
+        :none -> {:reject, :not_found}
+      end
+    end
+  end
+
+  # The raw `request_path`, never decoded, never `path_info`, `path_params`
+  # or the query. The receipt route is `prefix <> "/" <> segment` with one
+  # non-empty segment; the segment is validated as an id only after
+  # authorization (`receipt/4`).
+  defp route(path, %Opts{path: primary}) when path === primary, do: :primary
+
+  defp route(path, %Opts{receipts: %{prefix: prefix}}) when is_binary(path) do
+    size = byte_size(prefix)
+
+    case path do
+      <<^prefix::binary-size(^size), "/", segment::binary>> when segment != "" ->
+        if :binary.match(segment, "/") == :nomatch, do: {:receipt, segment}, else: :none
+
+      _ ->
+        :none
+    end
+  end
+
+  defp route(_path, _opts), do: :none
+
+  defp primary_check(conn, opts) do
+    with :ok <- if(conn.method === "POST", do: :ok, else: {:reject, :method_not_allowed}),
          :ok <- absent(conn, "expect", :expectation_failed),
          :ok <- absent(conn, "transfer-encoding", :bad_request),
          {:ok, n} <- content_length(conn, opts.max_body),
          {:ok, auth} <- authorization(conn) do
       {:ok, n, auth}
+    end
+  end
+
+  # GET only; no body is ever read, so none may be announced: no `expect`,
+  # no `transfer-encoding`, and `content-length` absent or exactly one value
+  # of 1 to 16 ASCII digits that is zero.
+  defp receipt_check(conn, segment) do
+    with :ok <- if(conn.method === "GET", do: :ok, else: {:reject, :method_not_allowed}),
+         :ok <- absent(conn, "expect", :expectation_failed),
+         :ok <- absent(conn, "transfer-encoding", :bad_request),
+         :ok <- no_body(conn),
+         {:ok, auth} <- authorization(conn) do
+      {:receipt, segment, auth}
+    else
+      {:reject, code} -> {:reject, code, :receipt}
+    end
+  end
+
+  defp no_body(conn) do
+    case values(conn, "content-length") do
+      [] ->
+        :ok
+
+      [v] when is_binary(v) and byte_size(v) in 1..@max_length_digits ->
+        if zeros?(v), do: :ok, else: {:reject, :bad_request}
+
+      _ ->
+        {:reject, :bad_request}
     end
   end
 
@@ -442,6 +616,106 @@ defmodule Telelem.Serve.HTTP do
   defp digits?(<<>>), do: true
   defp digits?(<<c, rest::binary>>) when c in ?0..?9, do: digits?(rest)
   defp digits?(_), do: false
+
+  defp zeros?(<<>>), do: true
+  defp zeros?(<<?0, rest::binary>>), do: zeros?(rest)
+  defp zeros?(_), do: false
+
+  # ── Receipt read (opt-in GET) ───────────────────────────────────────────
+
+  # Authentication (shared with Ingress), then sandbox mode and
+  # `:receipt_read`, then the id, then one lookup on the pinned store with
+  # the original principal. No body read, no Requester, no slot, no writer.
+  defp receipt(conn, %Opts{receipts: %{store: store}} = opts, segment, auth) do
+    with {:ok, principal} <- receipt_reader(opts.primary.ingress, auth),
+         :ok <- if(Id.valid?(segment), do: :ok, else: {:reject, :not_found}) do
+      lookup(conn, store, principal, segment)
+    else
+      {:reject, code} -> respond(conn, code, :receipt)
+    end
+  end
+
+  defp receipt_reader(ingress, auth) do
+    case contained(fn -> Ingress.authenticate(ingress, auth) end) do
+      {:returned, {:ok, %Principal{} = p}} ->
+        if p.mode === :sandbox and Principal.permitted?(p, :receipt_read),
+          do: {:ok, p},
+          else: {:reject, :forbidden}
+
+      {:returned, {:error, :unauthenticated}} ->
+        {:reject, :unauthenticated}
+
+      _ ->
+        {:reject, :internal}
+    end
+  end
+
+  # One `Store.lookup/3` (its own 5 s call timeout); no retry, no other
+  # store. A dead, replaced (stale) or unresponsive pin exits: 503. Another
+  # tenant's request and a missing one are the store's `:not_found`: the
+  # same 404 as any unknown path. A receipt that is not exactly for this
+  # tenant and id, or not within the closed values, is never sent: 500.
+  defp lookup(conn, store, principal, id) do
+    tenant = principal.tenant_id
+
+    case contained(fn -> Store.lookup(store, principal, id) end) do
+      {:returned, {:ok, %Receipt{tenant_id: ^tenant, request_id: ^id} = r}} ->
+        case receipt_json(r) do
+          {:ok, body} -> send_fixed(conn, 200, @fixed_headers, body)
+          :error -> respond(conn, :internal, :receipt)
+        end
+
+      {:returned, {:error, :not_found}} ->
+        respond(conn, :not_found, :receipt)
+
+      {:returned, _} ->
+        respond(conn, :internal, :receipt)
+
+      :failed ->
+        respond(conn, :unavailable, :receipt)
+    end
+  end
+
+  @doc false
+  # The receipt read body: compact JSON of exactly these six fields, in this
+  # order, each key and value encoded by `JSON.encode!/1`. Only the closed
+  # values (and the `Receipt` invariants: complete iff no gap, gaps distinct
+  # and in report order, exposure unknown unless complete, usage unknown);
+  # anything else is `:error`. No tenant, subject, events or payload.
+  def receipt_json(%Receipt{
+        request_id: id,
+        completeness: c,
+        gaps: gaps,
+        observed_outcome: o,
+        exposure: e,
+        usage: :unknown
+      })
+      when c in @completeness and o in @outcomes and e in @exposures and is_list(gaps) do
+    complete? = c == :complete
+    no_gaps? = gaps == []
+
+    ok =
+      Id.valid?(id) and gaps == Enum.filter(Receipt.gaps(), &(&1 in gaps)) and
+        complete? == no_gaps? and (complete? or e == :unknown)
+
+    if ok do
+      fields = [
+        request_id: id,
+        completeness: c,
+        gaps: gaps,
+        observed_outcome: o,
+        exposure: e,
+        usage: :unknown
+      ]
+
+      pairs = for {k, v} <- fields, do: [JSON.encode!(Atom.to_string(k)), ?:, JSON.encode!(v)]
+      {:ok, IO.iodata_to_binary([?{, Enum.intersperse(pairs, ?,), ?}])}
+    else
+      :error
+    end
+  end
+
+  def receipt_json(_), do: :error
 
   # ── One Requester.run ───────────────────────────────────────────────────
 
@@ -623,11 +897,12 @@ defmodule Telelem.Serve.HTTP do
 
   # ── Endings ─────────────────────────────────────────────────────────────
 
-  defp respond(conn, code) do
+  defp respond(conn, code, route \\ :primary) do
     {status, body} = Map.fetch!(@responses, code)
+    send_fixed(conn, status, fixed_headers(code, route), body)
+  end
 
-    headers = fixed_headers(code)
-
+  defp send_fixed(conn, status, headers, body) do
     case contained(fn -> Plug.Conn.send_resp(owned(conn, headers), status, body) end) do
       {:returned, %Plug.Conn{state: :sent} = sent} -> sent
       _ -> abort!()

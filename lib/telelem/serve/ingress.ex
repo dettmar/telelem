@@ -96,6 +96,10 @@ defmodule Telelem.Serve.Ingress do
   receipt and logs nothing.
 
       prepare(config, auth_input, body_reader) -> {:ok, Prepared} | {:error, reason}
+      authenticate(config, auth_input) -> {:ok, Principal} | {:error, :unauthenticated | :invalid_config}
+
+  `authenticate/2` is step 2 below on its own (the same contained callback
+  and `Principal.check/1`), for readers that need only the principal.
 
   ## Trusted inputs
 
@@ -342,6 +346,29 @@ defmodule Telelem.Serve.Ingress do
 
   def prepare(_cfg, _auth_input, _body_reader), do: {:error, :invalid_config}
 
+  @doc """
+  Step 2 of `prepare/3` on its own, for a reader that needs the
+  authenticated principal and nothing else (`Telelem.Serve.HTTP`'s receipt
+  read): the same `config_intact?` re-check, then the same contained call of
+  the authentication callback with `auth_input` unchanged, accepted only as
+  `{:ok, %Principal{}}` that passes `Principal.check/1` (a raise, throw or
+  exit from either is contained).
+
+  `{:ok, principal}`, `{:error, :unauthenticated}` or
+  `{:error, :invalid_config}`. No clock reading, no deadline, no mode,
+  permission or tenant check (the caller decides what the principal may do),
+  no store read, no body, no ID.
+  """
+  @spec authenticate(Config.t(), term()) ::
+          {:ok, Principal.t()} | {:error, :unauthenticated | :invalid_config}
+  def authenticate(%Config{} = cfg, auth_input) do
+    if contained(fn -> config_intact?(cfg) end) == {:returned, true},
+      do: principal(cfg, auth_input),
+      else: {:error, :invalid_config}
+  end
+
+  def authenticate(_cfg, _auth_input), do: {:error, :invalid_config}
+
   defp run(cfg, auth_input, body_reader) do
     with {:ok, t0} <- now(cfg) do
       run(cfg, auth_input, body_reader, t0)
@@ -351,7 +378,7 @@ defmodule Telelem.Serve.Ingress do
   defp run(cfg, auth_input, body_reader, t0) do
     ceiling_deadline = t0 + cfg.deadline_ceiling_ms
 
-    with {:ok, principal} <- authenticate(cfg, auth_input),
+    with {:ok, principal} <- principal(cfg, auth_input),
          :ok <- in_time(cfg, ceiling_deadline, :authenticate),
          :ok <- authorize(cfg, principal),
          {:ok, revision} <- fetch_revision(cfg, principal),
@@ -384,7 +411,8 @@ defmodule Telelem.Serve.Ingress do
 
   ## Steps
 
-  defp authenticate(cfg, auth_input) do
+  # Shared by `prepare/3` (step 2) and `authenticate/2`.
+  defp principal(cfg, auth_input) do
     case contained(fn -> cfg.authenticate.(auth_input) end) do
       # `check/1` itself may raise on a malformed struct (e.g. a bogus
       # `MapSet`); that is contained too.
