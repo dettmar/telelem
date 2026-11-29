@@ -542,10 +542,13 @@ defmodule Telelem.HandoffTest do
       assert {:error, {:linked, ^role}} = Handoff.start_link(opts)
     end
 
-    # Unlinked start by the requester itself is fine.
-    assert {:ok, h} = Handoff.start(requester: self(), attempts: [:a], register_timeout: 10)
-    ref = Process.monitor(h)
-    assert_receive {:telelem_handoff, ^h, {:failed, :no_winner}}, @t
+    # Unlinked start by the requester itself is fine. The register deadline
+    # is out of reach, so only our cancel, sent after the monitor is in
+    # place, closes it.
+    assert {:ok, h} = Handoff.start(requester: self(), attempts: [:a], register_timeout: 60_000)
+    ref = monitor!(h)
+    assert Handoff.cancel(h, :client_gone) == :ok
+    assert_receive {:telelem_handoff, ^h, {:failed, :client_gone}}, @t
     assert_receive {:DOWN, ^ref, _, _, :normal}, @t
   end
 
@@ -555,16 +558,20 @@ defmodule Telelem.HandoffTest do
 
     parent =
       spawn(fn ->
-        {:ok, h} = Handoff.start_link(requester: req, attempts: [:a], register_timeout: 10)
+        # Register deadline out of reach: neither the attach nor our monitor
+        # races it; the requester's cancel below closes the handoff.
+        {:ok, h} = Handoff.start_link(requester: req, attempts: [:a], register_timeout: 60_000)
         send(test, {:attach_result, h, Handoff.attach(h, :a)})
         receive do: (:never -> :ok)
       end)
 
     on_exit(fn -> Process.exit(parent, :kill) end)
     assert_receive {:attach_result, h, {:error, :linked_to_handoff}}, @t
-    ref = Process.monitor(h)
+    ref = monitor!(h)
     # It stays unregistered and is closed without dispatch permission.
-    assert_receive {:req, {:failed, :no_winner}}, @t
+    send(req, {:do_cancel, h, :client_gone})
+    assert_receive {:req, :cancel_result, :ok}, @t
+    assert_receive {:req, {:failed, :client_gone}}, @t
     assert_receive {:req, {:closed, r}}, @t
     assert r.attempts[:a].cleanup == :never_registered
     assert_receive {:DOWN, ^ref, _, _, :normal}, @t
