@@ -1,0 +1,291 @@
+#!/usr/bin/env escript
+%% -*- erlang -*-
+%% The one fixed telemetry producer patch for the pinned Hex packages Bandit 1.14.1 and
+%% Thousand Island 1.6.0 (scripts/runtime/README.md, "Telemetry producer patch").
+%%
+%%   telemetry-patch fresh ROOT
+%%       Artifact build (scripts/runtime/build.sh), right after the verified Hex unpack
+%%       and before `mix deps.compile`. ROOT/_build must not exist and both files must
+%%       be the pinned base.
+%%   telemetry-patch gate ROOT
+%%       scripts/mix, in the runner that then starts Mix, before every task except the
+%%       fetch/cleanup tasks. Each file must be the pinned base or the exact result, or
+%%       both packages must be absent from ROOT/deps. Every existing
+%%       ROOT/_build/ENV/lib/{bandit,thousand_island}/ebin must pass check-ebin, so no
+%%       stock or unverifiable build of either package is left for Mix to load.
+%%   telemetry-patch check-ebin BANDIT_EBIN THOUSAND_ISLAND_EBIN
+%%       Static check of two compiled ebin directories (build.sh, verify).
+%%
+%% The patch replaces the body of the private event/3 of Bandit.Telemetry and
+%% ThousandIsland.Telemetry (the only callers of :telemetry.execute/3 in either package)
+%% with :ok, underscores its now unused arguments and removes the now unused @app_name.
+%% Nothing else changes: span structs, span contexts, the Thousand Island exception
+%% marker and every transport module stay as published. Each edit is an exact substring
+%% that must occur exactly once; base, package metadata and result are pinned by
+%% SHA-256. There is no fuzzy match, fallback, other version or Hex metadata edit.
+%%
+%% Writes (fresh and gate only): nothing is written unless both packages validate
+%% (package metadata, real directories, regular file, base or result) and, for gate, the
+%% build check passes. Then each base file is replaced atomically (an exclusive dot
+%% temp file in the same directory, synced, given the old mode, renamed over it) and
+%% both files are read again and must be the result. A file already at the result is
+%% not written, so an ordinary retry after an interruption completes the other one.
+%% Cooperating writers must be serialized by the caller (scripts/mix holds a lock;
+%% build.sh owns a private stage).
+%%
+%% Exit 0 ok; 3 refused ("telemetry-patch: REFUSED CODE ..." on stderr); 2 usage.
+-module(telemetry_patch).
+-mode(compile).
+-export([main/1]).
+
+-include_lib("kernel/include/file.hrl").
+
+pkgs() ->
+    [#{app => "bandit", vsn => "1.14.1",
+       %% hex_metadata.config = the tarball's metadata.config (covered by the inner checksum)
+       meta => "e503829277a9c172a6d13a02ce42ec686b925094dba0fdb406b6d4e8e317d83f",
+       file => ["lib", "bandit", "telemetry.ex"],
+       base => "029c40cb8f7af0846cf76f3d2db72aab5305af37a52166e6027de05f76efbc40",
+       result => "2c72fd1836461626fb168be0ecda4727dccc772ea5b85f1f6228af0a34ce4399",
+       edits => [{<<"  @app_name :bandit\n\n">>, <<>>},
+                 {<<"  defp event(suffix, measurements, metadata) do\n"
+                    "    :telemetry.execute([@app_name | suffix], measurements, metadata)\n"
+                    "  end\n">>,
+                  <<"  defp event(_suffix, _measurements, _metadata) do\n"
+                    "    :ok\n"
+                    "  end\n">>}],
+       module => 'Elixir.Bandit.Telemetry',
+       %% Every telemetry import of the compiled app, by module. Bandit.Trace is an
+       %% opt-in handler (attach/detach), not an emitter.
+       imports => [{'Elixir.Bandit.Trace', [{telemetry, attach_many, 4}, {telemetry, detach, 1}]}]},
+     #{app => "thousand_island", vsn => "1.6.0",
+       meta => "d4a1085610259fd98f0588ba4ee21f0c4fe0c6ac50f3c146e516716bd8d57ef1",
+       file => ["lib", "thousand_island", "telemetry.ex"],
+       base => "8e7736459dc13c902e95e9e7eb666245ef379c084a7eed6e2a28cd743ff5b483",
+       result => "953f1d87e07def2ed91be3166f0b10ced875296d03ddaec73b39347491fd3653",
+       edits => [{<<"  @app_name :thousand_island\n\n">>, <<>>},
+                 {<<"  defp event(suffix, measurements, metadata) do\n"
+                    "    :telemetry.execute([@app_name | suffix], measurements, metadata)\n"
+                    "  end\n">>,
+                  <<"  defp event(_suffix, _measurements, _metadata) do\n"
+                    "    :ok\n"
+                    "  end\n">>}],
+       module => 'Elixir.ThousandIsland.Telemetry',
+       imports => [{'Elixir.ThousandIsland.Logger',
+                    [{telemetry, attach_many, 4}, {telemetry, detach, 1}]}]}].
+
+main(["fresh", Root]) -> run(fun() -> patch(fresh, Root) end);
+main(["gate", Root]) -> run(fun() -> patch(gate, Root) end);
+main(["check-ebin", Bandit, Island]) ->
+    run(fun() ->
+                [P1, P2] = pkgs(),
+                check_ebin(P1, Bandit),
+                check_ebin(P2, Island),
+                say("ok check-ebin: ~s and ~s: required modules present, telemetry imports "
+                    "exactly the pinned handler set (no emitter)", [Bandit, Island])
+        end);
+main(_) ->
+    io:format(standard_error, "telemetry-patch: usage: fresh ROOT | gate ROOT | "
+              "check-ebin BANDIT_EBIN THOUSAND_ISLAND_EBIN~n", []),
+    halt(2).
+
+%% ------------------------------------------------------------------------------------
+
+patch(Mode, Root) ->
+    States = [{P, source_state(P, Root)} || P <- pkgs()],
+    Kinds = [K || {_, {K, _}} <- States],
+    case Mode of
+        fresh ->
+            expect(Kinds =:= [base, base], {not_fresh_base, Kinds}),
+            expect(type(filename:join(Root, "_build")) =:= enoent, build_dir_exists);
+        gate ->
+            expect(Kinds =:= [absent, absent] orelse not lists:member(absent, Kinds),
+                   {one_package_absent, Kinds}),
+            check_build(Root)
+    end,
+    Written = [write_result(P, Path, Base) || {P, {base, {Path, Base}}} <- States],
+    case Kinds of
+        [absent, absent] -> ok;
+        _ -> [expect(element(1, source_state(P, Root)) =:= result, {not_result_after_write, app(P)})
+              || P <- pkgs()]
+    end,
+    [say("patched deps/~s (sha256 ~s -> ~s)", [filename:join([A | F]), B, R])
+     || {#{app := A, file := F}, B, R} <- Written],
+    ok.
+
+%% absent | {base, {Path, Bytes}} | {result, Path}; anything else refuses.
+source_state(#{app := App, meta := Meta, file := File, base := Base, result := Result}, Root) ->
+    Deps = filename:join(Root, "deps"),
+    PkgDir = filename:join(Deps, App),
+    case {type(Deps), type(PkgDir)} of
+        {enoent, _} -> {absent, none};
+        {directory, enoent} -> {absent, none};
+        {directory, directory} ->
+            MetaFile = filename:join(PkgDir, "hex_metadata.config"),
+            expect(type(MetaFile) =:= regular, {metadata_not_regular, App}),
+            expect(sha256(read(MetaFile)) =:= Meta, {package_identity_not_pinned, App}),
+            Dirs = lists:droplast(File),
+            [expect(type(filename:join([PkgDir | lists:sublist(Dirs, N)])) =:= directory,
+                    {not_a_real_directory, App, filename:join(lists:sublist(Dirs, N))})
+             || N <- lists:seq(1, length(Dirs))],
+            Path = filename:join([PkgDir | File]),
+            expect(type(Path) =:= regular, {telemetry_ex_not_regular, App}),
+            Bytes = read(Path),
+            case sha256(Bytes) of
+                Base -> {base, {Path, Bytes}};
+                Result -> {result, Path};
+                _ -> fail({telemetry_ex_not_pinned_base_or_result, App})
+            end;
+        _ -> fail({not_a_real_directory, App, "deps"})
+    end.
+
+transform(#{app := App, edits := Edits, result := Result}, Base) ->
+    Out = lists:foldl(
+            fun({From, To}, Acc) ->
+                    expect(length(binary:matches(Acc, From)) =:= 1, {edit_anchor, App}),
+                    binary:replace(Acc, From, To)
+            end, Base, Edits),
+    expect(binary:match(Out, [<<":telemetry.execute">>, <<"@app_name">>]) =:= nomatch,
+           {emitter_left, App}),
+    expect(sha256(Out) =:= Result, {result_digest, App}),
+    Out.
+
+write_result(#{base := B, result := R} = P, Path, Base) ->
+    Out = transform(P, Base),
+    {ok, #file_info{mode = Mode}} = file:read_link_info(Path),
+    Tmp = filename:join(filename:dirname(Path),
+                        ".telemetry.ex.telemetry-patch." ++ os:getpid() ++ "." ++
+                            integer_to_list(erlang:unique_integer([positive])) ++ ".tmp"),
+    try
+        {ok, Fd} = file:open(Tmp, [write, exclusive, raw, binary]),
+        ok = file:write(Fd, Out),
+        ok = file:sync(Fd),
+        ok = file:close(Fd),
+        ok = file:change_mode(Tmp, Mode band 8#777),
+        ok = file:rename(Tmp, Path)
+    catch
+        C:E ->
+            _ = file:delete(Tmp),
+            fail({write_failed, app(P), C, E})
+    end,
+    {P, B, R}.
+
+%% Every ROOT/_build/ENV/lib/APP that Mix could load for either package (paths in
+%% refusals are relative to ROOT).
+check_build(Root) ->
+    case type(filename:join(Root, "_build")) of
+        enoent -> ok;
+        directory ->
+            [check_env(Root, filename:join("_build", E)) || E <- ls(filename:join(Root, "_build"))],
+            ok;
+        _ -> fail({not_a_real_directory, "_build"})
+    end.
+
+check_env(Root, Env) ->
+    case type(filename:join(Root, Env)) of
+        directory ->
+            Lib = filename:join(Env, "lib"),
+            case type(filename:join(Root, Lib)) of
+                enoent -> ok;
+                directory -> [check_app_build(P, Root, filename:join(Lib, app(P))) || P <- pkgs()];
+                _ -> fail({not_a_real_directory, Lib})
+            end;
+        regular -> ok;
+        _ -> fail({not_a_real_directory, Env})
+    end.
+
+check_app_build(P, Root, AppDir) ->
+    case type(filename:join(Root, AppDir)) of
+        enoent -> ok;
+        directory ->
+            Ebin = filename:join([Root, AppDir, "ebin"]),
+            case type(Ebin) of
+                enoent -> ok;
+                _ ->
+                    try check_ebin(P, Ebin)
+                    catch throw:{refused, Code} -> fail({stale_build, AppDir, Code})
+                    end
+            end;
+        _ -> fail({not_a_real_directory, AppDir})
+    end.
+
+%% The ebin is a real directory of regular .beam files (plus the .app); the patched
+%% emitter module is present; the telemetry imports of all its modules are exactly the
+%% pinned handler set (so no module imports telemetry:execute/2,3 or span/3).
+check_ebin(#{app := App, module := Mod, imports := Want}, Ebin) ->
+    expect(type(Ebin) =:= directory, {ebin_not_a_real_directory, App}),
+    Beams = [N || N <- ls(Ebin), filename:extension(N) =:= ".beam"],
+    expect(lists:member(atom_to_list(Mod) ++ ".beam", Beams), {required_module_missing, App, Mod}),
+    Got = lists:append(
+            [begin
+                 F = filename:join(Ebin, N),
+                 expect(type(F) =:= regular, {beam_not_regular, App, N}),
+                 case beam_lib:chunks(F, [imports]) of
+                     {ok, {M, [{imports, Imports}]}} ->
+                         expect(atom_to_list(M) ++ ".beam" =:= N, {beam_name_mismatch, App, N}),
+                         case lists:usort([I || {telemetry, _, _} = I <- Imports]) of
+                             [] -> [];
+                             T -> [{M, T}]
+                         end;
+                     _ -> fail({beam_unreadable, App, N})
+                 end
+             end || N <- Beams]),
+    expect(lists:sort(Got) =:= lists:sort(Want), {telemetry_imports_not_pinned, App, Got}).
+
+%% ------------------------------------------------------------------------------------
+
+app(#{app := A}) -> A.
+
+type(Path) ->
+    case file:read_link_info(Path) of
+        {ok, #file_info{type = T}} -> T;
+        {error, enoent} -> enoent;
+        {error, R} -> fail({unreadable, Path, R})
+    end.
+
+read(Path) ->
+    case file:read_file(Path) of
+        {ok, B} -> B;
+        {error, R} -> fail({unreadable, Path, R})
+    end.
+
+ls(Dir) ->
+    case file:list_dir(Dir) of
+        {ok, Names} -> lists:sort(Names);
+        {error, R} -> fail({unreadable, Dir, R})
+    end.
+
+sha256(Bin) -> string:lowercase(binary_to_list(binary:encode_hex(crypto:hash(sha256, Bin)))).
+
+say(Fmt, Args) -> io:format(standard_error, "telemetry-patch: " ++ Fmt ++ "~n", Args).
+
+expect(true, _) -> ok;
+expect(_, Code) -> fail(Code).
+
+fail(Code) -> throw({refused, Code}).
+
+run(F) ->
+    try
+        F(),
+        halt(0)
+    catch
+        throw:{refused, Code} ->
+            io:format(standard_error, "telemetry-patch: REFUSED ~0tp~n~ts", [Code, recovery(Code)]),
+            halt(3);
+        C:R ->
+            io:format(standard_error, "telemetry-patch: REFUSED internal ~0tp~n", [{C, R}]),
+            halt(3)
+    end.
+
+recovery({stale_build, AppDir, _}) ->
+    io_lib:format("telemetry-patch: ~ts was not built from the patched source (a stock or "
+                  "unverifiable build). Nothing was written. Remove it and rerun; Mix then "
+                  "rebuilds it from the patched source:~n  rm -rf -- '~ts'~n", [AppDir, AppDir]);
+recovery({telemetry_ex_not_pinned_base_or_result, App}) ->
+    io_lib:format("telemetry-patch: deps/~s is neither the pinned published source nor the "
+                  "exact patched result. Nothing was written. Fetch it again: rm -rf -- "
+                  "deps/~s, then scripts/setup (or scripts/mix deps.get).~n", [App, App]);
+recovery({package_identity_not_pinned, App}) ->
+    io_lib:format("telemetry-patch: deps/~s is not the pinned Hex package (a version change "
+                  "needs a reviewed change to scripts/runtime/telemetry-patch).~n", [App]);
+recovery(_) -> "".

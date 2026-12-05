@@ -35,6 +35,8 @@ If `--check-locked` fails, Mix may already have fetched the newer package into `
 
 Maintainers who change deps: edit `mix.exs`, run `scripts/setup --relock`, review the `mix.lock` diff, then run `TELELEM_NETWORK=bridge scripts/mix hex.audit`.
 
+**Telemetry producer patch.** Every `scripts/mix` call except the fetch/cleanup tasks (`deps.get`, `deps.update`, `deps.unlock`, `deps.clean`) first runs `scripts/runtime/telemetry-patch gate` in the same runner. It turns the fetched Bandit 1.14.1 and Thousand Island 1.6.0 `telemetry.ex` into the pinned patched result, or refuses. It also refuses a `_build/ENV/lib/{bandit,thousand_island}` that was not built from the patched source, for example a build from before this change, and prints the `rm -rf` that fixes it. Calls in one checkout are serialized by a lock on `.cache/scripts-mix.lock`. `mix do`, a `MIX_ENV` other than `dev|test|prod`, and `MIX_BUILD_ROOT`, `MIX_BUILD_PATH`, `MIX_DEPS_PATH`, `MIX_TARGET`, `MIX_EXS`, `MIX_LOCKFILE` and `MIX_PATH` are refused. A Bandit or Thousand Island version change needs a reviewed change to the transformer. See `scripts/runtime/README.md`.
+
 ## Pins (actual, as reported by `MIX_ENV=test scripts/mix run --no-start scripts/versions.exs`)
 
 | Component | Version |
@@ -58,7 +60,7 @@ The image's `apt` packages are not upgraded at build time, so OS libraries chang
 | `TELELEM_RUNNER` | `auto` (default), `docker`, `local` | `auto` uses Docker if a daemon answers, otherwise `mix` on `PATH`. `local` warns if the toolchain isn't 1.20.5 / OTP 28. It sets only `HEX_OFFLINE=1` and cannot remove network access. |
 | `TELELEM_NETWORK` | `none` (default), `host`, `bridge` | `host` lets tests reach loopback fixtures started on the host (Hex stays offline). `bridge` is for fetching deps only. |
 | `TELELEM_IMAGE` | tag | Runner image tag. Default: `telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0`. |
-| passthrough | `MIX_ENV`, `ERL_AFLAGS`, `ELIXIR_ERL_OPTIONS`, `TELELEM_TEST_*` | Forwarded into the container. Nothing else from the host environment is forwarded, so host provider keys never reach tests. |
+| passthrough | `MIX_ENV`, `ERL_AFLAGS`, `ELIXIR_ERL_OPTIONS`, `TELELEM_TEST_*` | Forwarded into the container. Nothing else from the host environment is forwarded, so host provider keys never reach tests. Code-path or eval flags in `ERL_AFLAGS`/`ELIXIR_ERL_OPTIONS` are the caller's own code and outside the telemetry patch guarantee. |
 
 Per-checkout state lives in `deps/`, `_build/` and `.cache/` (container `HOME` and Hex cache). All three are git-ignored, and deleting them returns the checkout to a clean state.
 

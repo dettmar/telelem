@@ -48,13 +48,49 @@ Supplying a different identity or a different commit fails before any boot or sc
 - **Container:** the image is used only by its full local ID, with `--pull never`. Every container step runs with `--network none`, a read-only rootfs, `--cap-drop ALL`, no-new-privileges, the caller's uid/gid and `env -i` with a fixed environment.
 - **Source:** `git archive COMMIT mix.exs mix.lock lib`, plus the `entry_src` blobs (`git cat-file`, then re-hashed with `git hash-object`) as `lib/route_store/*.ex`. Nothing from the working tree, `_build/`, `deps/`, `.cache/` or `tmp/` is reused. The new modules join the `telelem` app, so the 21-app closure, `build.sh`, the static check and the probe are unchanged.
 - **Dependencies, without `mix deps.get`:** Hex needs its registry cache for that even offline, and that cache cannot be verified. Hex's own unpacker (`mix_hex_tarball`) must report the pinned inner and outer checksums for each tarball. Mix then runs `deps.compile` and `compile --no-deps-check --warnings-as-errors` with `MIX_ENV=prod`.
+- **Telemetry producer patch:** right after the unpack and before `mix deps.compile`, `telemetry-patch fresh` (below) patches the two emitters. After `deps.compile`, and again on the assembled `rt/`, `telemetry-patch check-ebin` must pass.
 - **Boot hook app `telelem_runtime`:** built from `telelem_runtime.app` and `telelem_runtime_app.erl`. It depends on `kernel`, `stdlib`, `ssl` and `telelem`, so it can start only when every application in the closure is running, and it is started last.
 - **Closure:** resolved from the `.app` files, starting at `telelem_runtime`. It must equal `app-closure`: 21 apps, plus `castore` recorded as absent. Each app's `ebin/` gets exactly `APP.app` plus its declared `.beam` files, which leaves out, for example, the undeclared ASN.1 compiler modules in OTP's asn1 `ebin/`. `priv/` is copied as is.
 - **Release files:** `systools:make_script` with `no_dot_erlang` and `warnings_as_errors`, with every path under `$TELELEM`. `sys.config` is copied byte for byte (SHA-256 `b622309e…8dc3`, the Sol treatment file).
 
+## Telemetry producer patch (`telemetry-patch`)
+
+**What changes.** In the pinned Hex packages Bandit 1.14.1 and Thousand Island 1.6.0, the private `event/3` of `Bandit.Telemetry` and of `ThousandIsland.Telemetry` is the only caller of `:telemetry.execute/3`. Every span start, stop, exception and Thousand Island raw I/O event (`recv`, `send`, `sendfile`, `async_recv`) goes through it. The patch replaces its body with `:ok`, underscores its arguments and removes the then unused `@app_name`. Nothing else changes: span structs and contexts, the Thousand Island exception marker (`Process.put`/`Process.delete`), and every transport module stay as published. `Bandit.Trace` and `ThousandIsland.Logger` still import `telemetry:attach_many/4` and `detach/1`: they are opt-in handlers, not emitters, and `Diagnostics` refuses if a handler is attached.
+
+| Package | `hex_metadata.config` sha256 | base `telemetry.ex` sha256 | result sha256 |
+| --- | --- | --- | --- |
+| bandit 1.14.1 | `e5038292…7d83f` | `029c40cb…efbc40` | `2c72fd18…ce4399` |
+| thousand_island 1.6.0 | `d4a10856…57ef1` | `8e773645…b483` | `953f1d87…fd3653` |
+
+Full digests are in the tool. The metadata file is the tarball's own `metadata.config`, which the inner checksum covers. Each edit is an exact substring that must occur exactly once. There is no fuzzy match, no fallback and no other version, and no Hex metadata (`.hex`, `hex_metadata.config`, `mix.lock`) is edited.
+
+**Modes.** `telemetry-patch` is one escript, listed in `provenance` as a tool.
+
+- `fresh ROOT`, used by `build.sh`: `ROOT/_build` must not exist, and both files must be the base.
+- `gate ROOT`, used by `scripts/mix` in the runner that then starts Mix: each file must be the base or the exact result, or both packages must be absent. Every existing `ROOT/_build/ENV/lib/{bandit,thousand_island}/ebin` must pass `check-ebin`. Otherwise it refuses with `stale_build` and the `rm -rf` to run. Mix rebuilds the dep from the patched source after that.
+- `check-ebin BANDIT_EBIN THOUSAND_ISLAND_EBIN`: each ebin is a real directory of regular `.beam` files, the emitter module is present, and the telemetry imports of all modules are exactly the pinned handler set above. A static check: dynamic calls and literal funs are not imports, which is what the probe covers.
+
+**Writes.** Nothing is written unless both packages validate first: pinned metadata, real directories, a regular file, base or result, and for `gate` also the build check. Each base file is then replaced atomically: an exclusive dot temp file in the same directory, synced, given the old mode and renamed over the original. Both files are read again and must be the result. A file already at the result is not written, so an ordinary retry finishes an interrupted run.
+
+**Callers.**
+
+- `scripts/mix` gates every task except `deps.get`, `deps.update`, `deps.unlock` and `deps.clean`. Those only fetch or unlock: in the pinned Mix, they run only `archive.check` or `deps.unlock` and compile nothing. `mix clean` runs `loadpaths` and is gated. `mix do` is refused, so a fetch and a build never share one Mix VM.
+- Calls in one checkout hold an exclusive `flock` on `.cache/scripts-mix.lock`. `scripts/dialyzer` holds it across its gated prod compile and the analysis (`TELELEM_MIX_LOCK_HELD=1`).
+- `scripts/setup` fetches (ungated), then the gated `deps.compile` calls patch.
+- CI uses only `scripts/setup` and `scripts/mix`, prod build included. `build.sh` works in its own private stage.
+- The supported layout is `deps/` and `_build/{dev,test,prod}` of the checkout. The Mix variables that move them or add code paths are refused (docs/runner.md).
+
+**Limits.**
+
+- The lock serializes cooperating `scripts/mix` runs only. A bare `mix`, a manual edit or a run outside `scripts/mix` is not covered. A killed docker client can leave its container running without the lock.
+- `ERL_AFLAGS`/`ELIXIR_ERL_OPTIONS` code-path or eval flags are outside the guarantee.
+- The `local` runner uses the host's `escript` and was not exercised in this change (no host toolchain).
+- Other telemetry producers are not patched: `telemetry` itself, Plug's opt-in `Plug.Telemetry`, and anything under prefixes other than `[:bandit]`/`[:thousand_island]`.
+- This does not contain OTP or Bandit **logging**. That containment is separate, and the bind stays held.
+
 ## Static check (`telelem_rt_build:check/1`)
 
-`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It is unchanged from the reviewed historical candidate. It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
+`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It is unchanged from the reviewed historical candidate. Beside it, the same container now runs `telemetry-patch check-ebin` on `rt/lib/bandit-1.14.1/ebin` and `rt/lib/thousand_island-1.6.0/ebin` (above). It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
 
 - The `rt/`, `lib/` and `releases/0.1.0` listings against `app-closure`. Each app directory holds `ebin/`, and optionally `priv/`. Each `ebin/` listing is exactly `APP.app` plus one `.beam` per module that `.app` declares, and the `.app` `vsn` is the closure's.
 - The hook's `.app` term is exact.
@@ -114,7 +150,7 @@ The probe is verification-only. It does no containment and is not in the artifac
 
 | Run | Boot / config | Expected | Counts |
 | --- | --- | --- | --- |
-| treated | `telelem_verify` / `sys.config` | Exactly the target sequence from **this one VM**: argv exact with PID 1, embedded mode, started apps = the full `.rel` (`APPS_STARTED_EQUAL_REL`), `HOOK_RUNNING`, code path = artifact, every loaded module from the artifact or preloaded in ERTS, apart from the probe itself from `/probe` (`LOADED_FROM_ARTIFACT_OR_PRELOADED`), hook/containment/`Diagnostics` loaded code = the artifact beams (md5), no Mix/IEx/ExUnit, kernel and Elixir logger env, `PRIMARY_NONE`, `HANDLERS_EMPTY`, `MODULE_LEVELS_EMPTY`, a fresh call of the unchanged `Diagnostics.check/0` = `DIAGNOSTICS_OK`, ets telemetry registry, no inet ports or sockets. | the only qualifying run |
+| treated | `telelem_verify` / `sys.config` | Exactly the target sequence from **this one VM**: argv exact with PID 1, embedded mode, started apps = the full `.rel` (`APPS_STARTED_EQUAL_REL`), `HOOK_RUNNING`, code path = artifact, every loaded module from the artifact or preloaded in ERTS, apart from the probe itself from `/probe` (`LOADED_FROM_ARTIFACT_OR_PRELOADED`), hook/containment/`Diagnostics` loaded code = the artifact beams (md5), both telemetry emitters loaded from their artifact beams (md5, `EMITTER_CODE_IS_ARTIFACT_BEAMS`), the socket-free emitter probe (`EMITTERS_SILENT_CONTROL_DELIVERED_DETACHED`, below), no Mix/IEx/ExUnit, kernel and Elixir logger env, `PRIMARY_NONE`, `HANDLERS_EMPTY`, `MODULE_LEVELS_EMPTY`, a fresh call of the unchanged `Diagnostics.check/0` = `DIAGNOSTICS_OK`, ets telemetry registry, no inet ports or sockets. | the only qualifying run |
 | untreated (refusal control) | `telelem_untreated` / `sys.config` | Identical except `APPS_STARTED_EQUAL_REL_EXCEPT_HOOK`, `HOOK_NOT_RUNNING`, `HANDLERS_SSL_HANDLER_ONLY`, `MODULE_LEVELS_SSL_LOGGER_DEBUG_ONLY` and `DIAGNOSTICS_REFUSE logger_handlers_present logger_module_level_permissive`. | control |
 | config_control (refusal control) | `telelem.boot` / Sol kernel-only control config | exit exactly 5, zero-byte stdout and stderr | control |
 | smoke_non_qualifying | `telelem.boot` / `sys.config`, `-s init stop` | Only its exit status is printed, never in the verdict; its output is neither compared nor printed. Exit 0 with no output would also be seen if the hook had not started at all, so it shows nothing about containment. | no |
@@ -180,7 +216,11 @@ cand4 (identity `af78765b52174c9f87944a9af09b822378894f1a85d1283978364a3c94bdee3
 
 The reviewed historical README, with the full two-pin procedure and the caveats of those older tools (which compared identity on normalized shell substitutions, for example), is `git show 7a039b0:scripts/runtime/README.md`. It describes `cd0c014`'s tools, not these.
 
+**Emitter probe.** Both the treated and the untreated run (fixed lines, so both transcripts keep every earlier line in place) run `emitter_probe/2` before `Diagnostics` is read. It attaches one handler, an external fun so telemetry logs nothing, to nine event names. Those are the names the exercised calls make the stock emitters execute: Bandit `request` start, exception and stop, and Thousand Island `connection` start, `recv`, `send`, `async_recv`, exception and stop. It calls the patched emitters directly, with no socket and a benign marker as metadata and data. It requires no delivery, the published return values, and the Thousand Island exception marker set by `exception_span/4` and cleared by `stop_span/3`. As the positive control, it then executes the same nine names itself and requires exactly those, in order. It detaches in an `after` block and requires no handler under `[bandit]` or `[thousand_island]`. `test/runtime/telemetry_patch_test.exs` runs the same function against stock-source copies of each emitter, which report `EMITTER_EVENT_DELIVERED`. Calls into Bandit or Thousand Island from other processes during the probe would also be caught (fail closed). Nothing listens, so none are expected.
+
 ## Remaining holds and limits
+
+- **Telemetry producer patch:** the limits are listed under "Telemetry producer patch" above. The artifact probe shows the patched emitters are silent and the loaded code is the artifact's, in one VM. It does not contain logging, and it does not authorize a bind: OTP diagnostic containment, G3, the diagnostics policy, no-bind and A5 are unchanged. Any artifact built before this change carries the stock emitters, and its `PROVENANCE` names other tool digests, so this `verify` refuses it.
 
 - **Partial boot:** `init` ignores `start_boot` errors for *every* application. If a dependency fails to start, `telelem_runtime` cannot start either, so containment does not run and nothing halts. The boot then completes in an untreated or partial state. This is why the bare boot is non-qualifying, and why the future bind must check in the same VM (above). The foreground entry's G3 runs at that point, before a bind step that binds nothing; no real bind exists yet, and G3 has not run in a real artifact VM (a new artifact from this commit is needed).
 - **Refusal diagnosis:** the hook reports nothing, so a refusal shows only as status 5. Which code refused is not visible outside the VM.

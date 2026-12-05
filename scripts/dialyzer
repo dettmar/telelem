@@ -5,7 +5,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${TELELEM_IMAGE:-telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0}"
 
-TELELEM_RUNNER=docker TELELEM_NETWORK=none MIX_ENV=prod \
+# Hold the scripts/mix lock across the gated compile (scripts/runtime/telemetry-patch
+# gate, inside scripts/mix) and the analysis, so no cooperating scripts/mix run changes
+# deps/ or _build/prod in between. fd 9 stays open in the docker client below.
+mkdir -p "$ROOT/.cache"
+exec 9>>"$ROOT/.cache/scripts-mix.lock"
+flock 9
+TELELEM_MIX_LOCK_HELD=1 TELELEM_RUNNER=docker TELELEM_NETWORK=none MIX_ENV=prod \
   "$ROOT/scripts/mix" compile --warnings-as-errors
 
 docker run --rm --network none \

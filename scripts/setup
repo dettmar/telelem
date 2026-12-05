@@ -30,6 +30,10 @@ else
   TELELEM_NETWORK=bridge "$ROOT/scripts/mix" deps.get
 fi
 
+# deps.get is a fetch task and runs Mix alone. Each call below first runs
+# scripts/runtime/telemetry-patch gate (inside scripts/mix), which patches the fetched
+# Bandit and Thousand Island telemetry sources before Mix compiles them, or refuses
+# (for example after --relock to a version the patch does not pin).
 echo "==> [offline] compiling dependencies for dev and test"
 MIX_ENV=dev "$ROOT/scripts/mix" deps.compile
 MIX_ENV=test "$ROOT/scripts/mix" deps.compile
