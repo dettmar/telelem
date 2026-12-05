@@ -16,9 +16,10 @@
 # and both must give the same verdict on every mountinfo case in the test.
 #
 # rs_mounts runs only shell builtins (read, case, set, [, printf), so no program from
-# the container's filesystem runs before the mount boundary is known. rs_env_exact and
-# rs_artifact (end of file; artifact_entry.sh only) run fixed /usr/bin programs and may
-# be called only after rs_mounts passed. Mounts cannot change
+# the container's filesystem runs before the mount boundary is known. rs_env_exact,
+# rs_artifact, rs_null_dev and rs_stderr_sink (end of file; artifact_entry.sh only)
+# run fixed /usr/bin programs and may be called only after rs_mounts passed. Mounts
+# cannot change
 # after the check: the container has no capabilities, and every mount must show no
 # propagation tag (no shared:/master:/propagate_from:/unbindable optional field), so
 # no later host mount event reaches it.
@@ -247,4 +248,36 @@ h0" ]; then
   fi
   if [ "$_rs_first" != "commit $3" ]; then RS_ARTIFACT_CODE=artifact_provenance; return 1; fi
   return 0
+}
+
+# rs_null_dev PATH: 0 if PATH is, by its own lstat and stat, a character device 1:3
+# that is not a symlink (`[ -c ]`, `[ -L ]` and `stat %t:%T`, not its name); else 1.
+# stat runs with fd 2 closed (no diagnostic, and no dependence on opening /dev/null)
+# and without fd 9.
+rs_null_dev() {
+  { [ -c "$1" ] && [ ! -L "$1" ]; } || return 1
+  _rs_r=$(LC_ALL=C /usr/bin/stat -c '%t:%T' -- "$1" 2>&- 9>&-) || return 1
+  [ "$_rs_r" = "1:3" ]
+}
+
+# rs_stderr_sink NULL: point this shell's fd 2 at NULL (artifact_entry.sh: /dev/null,
+# as its last step before the final exec). 0 once fd 2 is open on NULL; 1 if NULL
+# fails rs_null_dev or the redirection itself fails. While it runs, the original fd 2
+# is held on fd 9 and fd 2 is closed, so nothing it runs (stat, or dash's own "cannot
+# create" message for a failed open) can write to the original stderr; `command exec`
+# makes a failed redirection return 1 instead of ending the shell. On 0, fd 9 is
+# closed (nothing execed later inherits a copy of the original stderr). On 1, fd 2 is
+# the original again and fd 9 is closed, so the caller's one fixed refusal line is the
+# only output. If the original fd 2 was not open, 1 at once (nothing changed). This
+# checks the path before the open, not the descriptor after it:
+# RouteStore.Foreground.stderr_sink/2 checks the VM's own open fd 2 by device and inode
+# before any key material is read.
+rs_stderr_sink() {
+  command exec 9>&2 2>&- || return 1
+  if rs_null_dev "$1" && command exec 2>"$1"; then
+    command exec 9>&-
+    return 0
+  fi
+  command exec 2>&9 9>&-
+  return 1
 }
