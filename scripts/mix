@@ -14,6 +14,23 @@
 #   TELELEM_IMAGE    runner image tag (default below; built by scripts/setup)
 #   Passed through when set: MIX_ENV, ERL_AFLAGS, ELIXIR_ERL_OPTIONS and any
 #   TELELEM_TEST_* variable (local test settings only; never provider creds).
+#
+# Telemetry producer patch (scripts/runtime/README.md): the only supported layout is
+# this checkout's deps/ and _build/ENV/, with MIX_ENV unset or dev|test|prod. The Mix
+# variables that move those paths or add code paths are refused. Runs in one checkout
+# are serialized by an exclusive lock on .cache/scripts-mix.lock (a caller that already
+# holds it on fd 9 sets TELELEM_MIX_LOCK_HELD=1, as scripts/dialyzer does).
+#   fetch/cleanup  deps.get, deps.update, deps.unlock, deps.clean: Mix alone. They
+#                  neither compile nor load dependency code; the next build applies
+#                  the patch.
+#   every other    (any other task, `help`, options, no task): first
+#                  `scripts/runtime/telemetry-patch gate` in the same runner, which
+#                  patches deps/{bandit,thousand_island} or refuses, and refuses any
+#                  _build/ENV/lib/{bandit,thousand_island}/ebin that is not a
+#                  patched build. Mix starts only after it passed.
+#   `mix do` is refused: fetch/cleanup and build tasks run as separate calls.
+# ERL_AFLAGS and ELIXIR_ERL_OPTIONS are passed unchanged; code-path or eval flags in
+# them are the caller's own code and outside this guarantee.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,6 +41,16 @@ NETWORK="${TELELEM_NETWORK:-none}"
 die() { echo "scripts/mix: $*" >&2; exit 2; }
 
 case "$NETWORK" in none | host | bridge) ;; *) die "TELELEM_NETWORK must be none|host|bridge, got '$NETWORK'" ;; esac
+case "${MIX_ENV-dev}" in dev | test | prod) ;; *) die "MIX_ENV must be unset or dev|test|prod, got '${MIX_ENV-}'" ;; esac
+for v in MIX_BUILD_ROOT MIX_BUILD_PATH MIX_DEPS_PATH MIX_TARGET MIX_EXS MIX_LOCKFILE MIX_PATH; do
+  [[ -z "${!v+x}" ]] || die "$v is not supported (deps/ and _build/ENV/ of this checkout only)"
+done
+
+gate=1
+case "${1-}" in
+  do) die "'mix do' is not supported: run fetch/cleanup and build tasks as separate scripts/mix calls" ;;
+  deps.get | deps.update | deps.unlock | deps.clean) gate=0 ;;
+esac
 
 if [[ "$RUNNER" == auto ]]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -36,6 +63,19 @@ if [[ "$RUNNER" == auto ]]; then
 fi
 
 mkdir -p "$ROOT/.cache/home" "$ROOT/.cache/hex"
+
+command -v flock >/dev/null 2>&1 || die "flock (util-linux) not found; it serializes runs in this checkout"
+lock="$ROOT/.cache/scripts-mix.lock"
+if [[ "${TELELEM_MIX_LOCK_HELD-}" == 1 ]]; then
+  [[ -e /proc/self/fd/9 && /proc/self/fd/9 -ef "$lock" ]] || die "TELELEM_MIX_LOCK_HELD=1 but fd 9 is not $lock"
+  flock -n 9 || die "TELELEM_MIX_LOCK_HELD=1 but another process holds $lock"
+else
+  exec 9>>"$lock"
+  if ! flock -n 9; then
+    echo "scripts/mix: waiting for another scripts/mix run in this checkout ($lock)" >&2
+    flock 9
+  fi
+fi
 
 case "$RUNNER" in
 docker)
@@ -51,12 +91,15 @@ docker)
   tty_args=(-i)
   [[ -t 0 && -t 1 ]] && tty_args=(-it)
 
+  cmd=(mix "$@")
+  ((gate)) && cmd=(/bin/sh -c 'escript /work/scripts/runtime/telemetry-patch gate /work && exec mix "$@"' scripts/mix "$@")
+  # fd 9 (the lock) stays open in the docker client until the container exits.
   exec docker run --rm "${tty_args[@]}" \
     --network "$NETWORK" \
     --user "$(id -u):$(id -g)" \
     -v "$ROOT:/work" -w /work \
     "${env_args[@]}" \
-    "$IMAGE" mix "$@"
+    "$IMAGE" "${cmd[@]}"
   ;;
 local)
   command -v mix >/dev/null 2>&1 || die "TELELEM_RUNNER=local but no mix on PATH"
@@ -68,6 +111,10 @@ local)
   export HEX_HOME="$ROOT/.cache/hex"
   [[ "$NETWORK" != bridge ]] && export HEX_OFFLINE=1
   cd "$ROOT"
+  if ((gate)); then
+    command -v escript >/dev/null 2>&1 || die "TELELEM_RUNNER=local but no escript on PATH"
+    escript "$ROOT/scripts/runtime/telemetry-patch" gate "$ROOT" || exit
+  fi
   exec mix "$@"
   ;;
 *)

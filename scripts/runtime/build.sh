@@ -18,6 +18,9 @@
 # image's Hex archive) unpacks each staged tarball and its checksums are compared with
 # hex-closure (which the host checked against the pinned mix.lock). Mix then compiles
 # the deps and the project with --no-deps-check (deps/ carries no Hex .hex manifest).
+# Between the unpack and deps.compile, /tools/telemetry-patch replaces the pinned
+# Bandit and Thousand Island telemetry emitters (README "Telemetry producer patch");
+# its check-ebin then runs on the compiled deps and on the assembled artifact.
 # Mix and the Elixir compiler run here, at build time only. The artifact under
 # /build/rt is started later with plain `erl -boot` (see scripts/runtime/verify).
 set -eu
@@ -34,9 +37,14 @@ mkdir /tmp/rtb
 erlc -Werror -o /tmp/rtb /tools/telelem_rt_build.erl
 erl -noshell -noinput -boot start_clean -pa /tmp/rtb -pa /opt/mix/archives/hex-2.7.0/hex-2.7.0/ebin \
   -run telelem_rt_build unpack /tools/hex-closure /build/tarballs /build/src/deps
+# Telemetry producer patch, on the fresh unpack and before anything compiles it: both
+# telemetry.ex files must be the pinned base; each becomes the pinned result.
+escript /tools/telemetry-patch fresh /build/src || fail telemetry_patch
 
 echo "rt-build: mix deps.compile"
 mix deps.compile
+escript /tools/telemetry-patch check-ebin /build/src/_build/prod/lib/bandit/ebin \
+  /build/src/_build/prod/lib/thousand_island/ebin || fail telemetry_patch_build
 echo "rt-build: mix compile --no-deps-check --warnings-as-errors"
 mix compile --no-deps-check --warnings-as-errors
 [ "$(ls _build/prod/lib | LC_ALL=C sort | tr '\n' ' ')" = \
@@ -48,5 +56,8 @@ mkdir -p /build/rtapp/telelem_runtime/ebin
 erlc -Werror -o /build/rtapp/telelem_runtime/ebin /tools/telelem_runtime_app.erl
 cp /tools/telelem_runtime.app /build/rtapp/telelem_runtime/ebin/
 
-exec erl -noshell -noinput -boot start_clean -pa /tmp/rtb -run telelem_rt_build assemble \
+erl -noshell -noinput -boot start_clean -pa /tmp/rtb -run telelem_rt_build assemble \
   /build/src/_build/prod/lib /build/rtapp /build/rt /tools/app-closure /tools/sys.config
+# The same static emitter check on the assembled artifact (verify repeats it on rt/).
+exec escript /tools/telemetry-patch check-ebin /build/rt/lib/bandit-1.14.1/ebin \
+  /build/rt/lib/thousand_island-1.6.0/ebin

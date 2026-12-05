@@ -32,14 +32,18 @@
 # Then, each container with --pull never, --network none, read-only rootfs, no
 # capabilities, no-new-privileges, caller's uid/gid, env -i with a fixed set:
 #   4. static: telelem_rt_build:check/1 re-derives the closure, .app/.rel/script/boot
-#      and sys.config claims from rt/ alone; probe_boot/1 writes the two
+#      and sys.config claims from rt/ alone; telemetry-patch check-ebin checks the
+#      Bandit and Thousand Island ebins (patched emitter modules present, telemetry
+#      imports exactly the pinned handler set); probe_boot/1 writes the two
 #      verification boots.
 #   5. treated boot (artifact + probe), the ONLY qualifying run: exit 0, stdout
 #      byte for byte the TREATED lines each ending in LF, zero-byte stderr. Every
 #      qualifying fact comes from that one VM: all .rel applications started with
-#      the hook running, the hook/containment/Diagnostics code equal to
-#      the artifact beams, primary none, no handler, no module level, and a fresh call
-#      of the unchanged Diagnostics.check/0 returning ok.
+#      the hook running, the hook/containment/Diagnostics code and both telemetry
+#      emitters equal to the artifact beams, the socket-free emitter probe silent with
+#      its positive control delivered and its handler detached, primary none, no
+#      handler, no module level, and a fresh call of the unchanged Diagnostics.check/0
+#      returning ok.
 #   6. untreated refusal control (hook loaded, not started; no containment): exit 0,
 #      stdout byte for byte the UNTREATED lines each ending in LF, zero-byte stderr,
 #      i.e. the ssl logger state and Diagnostics refusing.
@@ -129,6 +133,8 @@ env_=(-i PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 ERL_CR
     erlc -Werror -o /probe /tools/telelem_rt_probe.erl
     erl -noshell -noinput -boot start_clean -pa /tmp/rtb \
       -run telelem_rt_build check /rt /tools/app-closure /tools/sys.config
+    escript /tools/telemetry-patch check-ebin /rt/lib/bandit-1.14.1/ebin \
+      /rt/lib/thousand_island-1.6.0/ebin
     exec erl -noshell -noinput -boot start_clean -pa /tmp/rtb \
       -run telelem_rt_build probe_boot /rt /probe' ||
   fail "static_check (status $?)"
@@ -149,6 +155,8 @@ HOOK_RUNNING
 CODE_PATH_EXACTLY_ARTIFACT
 LOADED_FROM_ARTIFACT_OR_PRELOADED
 HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS
+EMITTER_CODE_IS_ARTIFACT_BEAMS
+EMITTERS_SILENT_CONTROL_DELIVERED_DETACHED
 MIX_IEX_EXUNIT_ABSENT
 KERNEL_ENV_LEVEL_NONE_ERROR_LOGGER_SILENT_NO_HANDLER_CONFIG
 ELIXIR_LOGGER_ENV_LEVEL_NONE_DEFAULT_HANDLER_FALSE
@@ -170,6 +178,8 @@ HOOK_NOT_RUNNING
 CODE_PATH_EXACTLY_ARTIFACT
 LOADED_FROM_ARTIFACT_OR_PRELOADED
 HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS
+EMITTER_CODE_IS_ARTIFACT_BEAMS
+EMITTERS_SILENT_CONTROL_DELIVERED_DETACHED
 MIX_IEX_EXUNIT_ABSENT
 KERNEL_ENV_LEVEL_NONE_ERROR_LOGGER_SILENT_NO_HANDLER_CONFIG
 ELIXIR_LOGGER_ENV_LEVEL_NONE_DEFAULT_HANDLER_FALSE

@@ -16,14 +16,22 @@
 %%
 %% What it observes is the state after start, in this one VM. It does not observe
 %% anything printed or logged before it runs, and it is not a silence guarantee.
+%%
+%% The one exception to "changes no telemetry state": emitter_probe/2 attaches one
+%% probe handler to the exercised Bandit/Thousand Island event names, calls the patched
+%% emitters directly (no socket) with a benign marker, executes the same names itself
+%% as the positive control, and detaches before Diagnostics is read. test/runtime runs
+%% the same function against stock-source copies of both emitters.
 -module(telelem_rt_probe).
--export([main/0]).
+-export([main/0, emitter_probe/2, handle_event/4]).
 
 -define(RT, "/rt").
 -define(BOOT_TREATED, "/probe/telelem_verify").
 -define(BOOT_UNTREATED, "/probe/telelem_untreated").
 -define(SYS_CONFIG, "/rt/releases/0.1.0/sys.config").
 -define(REL, "/rt/releases/0.1.0/telelem.rel").
+-define(BANDIT_TELEMETRY, 'Elixir.Bandit.Telemetry').
+-define(ISLAND_TELEMETRY, 'Elixir.ThousandIsland.Telemetry').
 
 main() ->
     _ = spawn(fun observer/0),
@@ -50,6 +58,8 @@ run_checks() ->
                   end,
                   [fun args/0, fun config_arg/0, fun mode/0, fun distribution/0, fun apps/0,
                    fun hook/0, fun code_path/0, fun loaded/0, fun step_code/0,
+                   fun emitter_code/0,
+                   fun() -> emitter_probe(?BANDIT_TELEMETRY, ?ISLAND_TELEMETRY) end,
                    fun dev_tools/0, fun kernel_env/0, fun elixir_logger_env/0,
                    fun primary_level/0, fun handlers/0, fun module_levels/0,
                    fun diagnostics/0, fun telemetry_registry/0, fun sockets/0]).
@@ -130,13 +140,100 @@ step_code() ->
     Mods = [{telelem_runtime_app, "telelem_runtime-0.1.0"},
             {'Elixir.Telelem.Serve.LoggerContainment', "telelem-0.1.0"},
             {'Elixir.Telelem.Serve.Diagnostics', "telelem-0.1.0"}],
-    Ok = lists:all(
-           fun({M, Dir}) ->
-                   F = ?RT ++ "/lib/" ++ Dir ++ "/ebin/" ++ atom_to_list(M) ++ ".beam",
-                   code:is_loaded(M) =:= {file, F} andalso
-                       beam_lib:md5(F) =:= {ok, {M, M:module_info(md5)}}
-           end, Mods),
-    pick(Ok, "HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS", "STEP_CODE_OTHER").
+    pick(artifact_beams(Mods), "HOOK_CONTAINMENT_DIAGNOSTICS_CODE_IS_ARTIFACT_BEAMS",
+         "STEP_CODE_OTHER").
+
+%% Each module is loaded from /rt/lib/DIR/ebin/M.beam and its loaded md5 equals
+%% beam_lib:md5/1 of that file now.
+artifact_beams(Mods) ->
+    lists:all(
+      fun({M, Dir}) ->
+              F = ?RT ++ "/lib/" ++ Dir ++ "/ebin/" ++ atom_to_list(M) ++ ".beam",
+              code:is_loaded(M) =:= {file, F} andalso
+                  beam_lib:md5(F) =:= {ok, {M, M:module_info(md5)}}
+      end, Mods).
+
+%% The two telemetry emitters loaded in this VM are exactly the artifact's beams, built
+%% from the patched sources (scripts/runtime/telemetry-patch; its check-ebin ran on these
+%% files in the static check).
+emitter_code() ->
+    pick(artifact_beams([{?BANDIT_TELEMETRY, "bandit-1.14.1"},
+                         {?ISLAND_TELEMETRY, "thousand_island-1.6.0"}]),
+         "EMITTER_CODE_IS_ARTIFACT_BEAMS", "EMITTER_CODE_OTHER").
+
+%% Socket-free behavioural probe of the emitters Bandit and Island (the patched modules
+%% here; stock-source copies in test/runtime). Events = every name the calls below make
+%% the stock emitters execute, including Thousand Island's raw I/O recv, send and
+%% async_recv. One handler (an external fun, so telemetry logs nothing) is attached to
+%% them for the duration of the probe and always detached:
+%%   1. the emitter calls, with a benign marker as metadata and data, deliver nothing;
+%%      their results are the published ones, and Thousand Island's exception marker is
+%%      set by exception_span/4 and removed by stop_span/3 as published;
+%%   2. positive control: telemetry:execute/3 of each name, here, delivers exactly those
+%%      names in order to the same handler;
+%%   3. after detach, no handler is attached under [bandit] or [thousand_island].
+-define(MARKER, <<"telelem-rt-probe-benign-marker">>).
+-define(PROBE_EVENTS,
+        [[bandit, request, start], [bandit, request, exception], [bandit, request, stop],
+         [thousand_island, connection, start], [thousand_island, connection, recv],
+         [thousand_island, connection, send], [thousand_island, connection, async_recv],
+         [thousand_island, connection, exception], [thousand_island, connection, stop]]).
+
+emitter_probe(Bandit, Island) ->
+    Id = {?MODULE, emitter_probe},
+    ok = telemetry:attach_many(Id, ?PROBE_EVENTS, fun ?MODULE:handle_event/4, self()),
+    {Published, Silent, Control} =
+        try
+            P = exercise(Bandit, Island),
+            S = drain() =:= [],
+            [telemetry:execute(E, #{probe => ?MARKER}, #{probe => ?MARKER}) || E <- ?PROBE_EVENTS],
+            {P, S, drain() =:= ?PROBE_EVENTS}
+        after
+            _ = telemetry:detach(Id),
+            _ = drain()
+        end,
+    Detached = telemetry:list_handlers([bandit]) =:= [] andalso
+        telemetry:list_handlers([thousand_island]) =:= [],
+    if
+        not Silent -> "EMITTER_EVENT_DELIVERED";
+        not Published -> "EMITTER_RESULT_OR_MARKER_OTHER";
+        not Control -> "EMITTER_CONTROL_NOT_DELIVERED";
+        not Detached -> "EMITTER_PROBE_NOT_DETACHED";
+        true -> "EMITTERS_SILENT_CONTROL_DELIVERED_DETACHED"
+    end.
+
+handle_event(Event, _Measurements, _Metadata, Pid) ->
+    Pid ! {?MODULE, telemetry_event, Event},
+    ok.
+
+drain() ->
+    receive {?MODULE, telemetry_event, E} -> [E | drain()]
+    after 0 -> []
+    end.
+
+exercise(Bandit, Island) ->
+    Meta = #{probe => ?MARKER},
+    B = Bandit:start_span(request, #{}, Meta),
+    BandOk = is_map(B) andalso maps:get('__struct__', B, none) =:= Bandit andalso
+        is_reference(maps:get(telemetry_span_context, B, none)) andalso
+        Bandit:span_exception(B, error, probe, []) =:= ok andalso
+        Bandit:stop_span(B, #{}, #{}) =:= ok,
+    T = Island:start_span(connection, #{}, Meta#{handler => ?MODULE}),
+    Key = {Island, exception_emitted, maps:get(telemetry_span_context, T, none)},
+    IslandOk = is_map(T) andalso maps:get('__struct__', T, none) =:= Island andalso
+        is_reference(element(3, Key)) andalso
+        Island:untimed_span_event(T, recv, #{data => ?MARKER}, #{}) =:= ok andalso
+        Island:untimed_span_event(T, send, #{data => ?MARKER}, #{}) =:= ok andalso
+        Island:untimed_span_event(T, async_recv, #{data => ?MARKER}, #{}) =:= ok andalso
+        get(Key) =:= undefined andalso
+        Island:exception_span(T, error, probe, []) =:= ok andalso
+        get(Key) =:= true andalso
+        Island:stop_span(T, #{}, #{}) =:= ok andalso
+        get(Key) =:= undefined,
+    _ = erase(Key),
+    T2 = Island:start_span(connection, #{}, Meta#{handler => ?MODULE}),
+    Island2Ok = Island:stop_span(T2, #{}, #{}) =:= ok,
+    BandOk andalso IslandOk andalso Island2Ok.
 
 %% The code path is exactly the artifact's lib/APP-VSN/ebin dirs, one per .rel app.
 code_path() ->

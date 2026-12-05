@@ -35,7 +35,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 # and is not part of the snapshot).
 TOOLS=(app-closure build build.sh hex-closure identity provenance sys.config
        telelem_rt_build.erl telelem_rt_probe.erl telelem_runtime.app
-       telelem_runtime_app.erl verify)
+       telelem_runtime_app.erl telemetry-patch verify)
 # Compiled into the artifact's telelem app as lib/route_store/NAME (build).
 ENTRY_SRC=(scripts/route-store/boot_check.ex scripts/route-store/store_lock.ex
            scripts/route-store/foreground.ex)
