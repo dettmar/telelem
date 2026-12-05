@@ -35,6 +35,20 @@
 #      the manifested ones); the PROVENANCE commit line is COMMIT.
 #   Every traversal, hash, listing and comparison status is checked (no pipeline
 #   stage's failure is ignored); none of it needs a writable file system.
+#   5. the stderr sink, last (boot_mounts.sh rs_stderr_sink): /dev/null must be a
+#      character device 1:3 and no symlink, then fd 2 is redirected to it. The check
+#      and the open run with the original fd 2 held aside and fd 2 closed, so a failed
+#      check or open (dash's own diagnostic included) writes nothing; fd 2 is then
+#      restored, and the refusal is the one entry_stderr_unexpected line.
+# Every refusal above, and a usage error, is written to the container's original
+# stderr. From step 5 on, fd 2 is /dev/null: nothing the lock wrapper, erl or the VM
+# writes to stderr leaves the container (the wrapper's "with-route-store-lock:" lines
+# and RouteStore.Foreground's fixed "route-store:" lines included). Exit statuses are
+# unchanged, and stdout (the VM's JSON events) is untouched. RouteStore.Foreground
+# re-checks its own open fd 2 by device and inode before it reads any key material
+# (stderr_unexpected, exit 5, on stdout only). This only stops stderr forwarding. It
+# changes nothing about stdout or its supervisor and serving authorization, core-dump
+# or host policy, or the lifetime observer policy; each remains a separate decision.
 # Then exec the lock wrapper on /sbx/store, which execs erl, which execs beam.smp: one
 # PID (the container's PID 1), holding the locked descriptor. erl boots the artifact in
 # embedded mode, so only the artifact's code runs; RouteStore.Foreground (in the
@@ -96,8 +110,11 @@ got=$(/usr/bin/sha256sum 2>/dev/null <"$ERL_INETRC") || boot_refuse entry_resolv
 # still starts with PWD=/ and no OLDPWD.
 A=/opt/artifact
 rs_artifact "$A" "$artifact_sha" "$commit" || boot_refuse "entry_$RS_ARTIFACT_CODE"
-
 R=$A/rt/releases/0.1.0
+
+# 5. The stderr sink, immediately before the final exec (see the header): after it,
+# fd 2 is /dev/null for the shell and everything it execs.
+rs_stderr_sink /dev/null || boot_refuse entry_stderr_unexpected
 exec /opt/lock/with-route-store-lock /sbx/store -- \
   /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM "$A/rt" -noinput \
   -boot "$R/telelem" -config "$R/sys.config" \

@@ -25,9 +25,11 @@
 #      code was loaded.                                                            -> 6
 #   5. trusted store directory                                                     -> 2
 #   6. L1: this OS process holds the store lock (RouteStore.StoreLock)             -> 4
-#   7. env, resolver, mounts (BootCheck profile :artifact), boot inputs
+#   7. env, resolver, mounts (BootCheck profile :artifact), then the stderr sink
+#      (stderr_sink/2: this VM's open fd 2 is the null device by stat, not by name;
+#      refusal stderr_unexpected on stdout only), then, at once, the boot inputs
 #      (BootCheck.inputs_with_material/1: summary, material and the validated
-#      Sandbox Bindings, below)                                                    -> 5
+#      Sandbox Bindings, below), the first read of key material                   -> 5
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -143,7 +145,10 @@
 # "ready" event means ready, and it does not authorize serving. A boot that never
 # reaches main/1 is not bounded here; the supervisor needs its own startup deadline.
 # Output is fixed: JSON events with closed-set codes and digests on stdout, fixed
-# "route-store:" lines on stderr.
+# "route-store:" lines on stderr. Under artifact_entry.sh stderr is /dev/null (its
+# step 5, checked again at step 7), so those lines are not forwarded: the usage,
+# store-directory and lock refusals (exit 2, 2, 4), which have no stdout event, are
+# then visible only as their exit status.
 
 defmodule RouteStore.Foreground.Signals do
   @moduledoc false
@@ -497,6 +502,14 @@ defmodule RouteStore.Foreground do
   @erts "16.4.0.7"
   @home "/nonexistent"
 
+  # The stderr sink (step 7): this VM's fd 2 must be the Linux null device, 1:3
+  # (st_rdev as the kernel encodes it: minor & 0xff | major << 8), a character device.
+  @stderr_fd "/proc/self/fd/2"
+  @null_dev "/dev/null"
+  @null_rdev 0x103
+  @s_ifmt 0o170000
+  @s_ifchr 0o020000
+
   @wait_polls 1000
   @wait_ms 10
 
@@ -837,6 +850,10 @@ defmodule RouteStore.Foreground do
   defp boot({:ok, %{} = summary, material, %Bindings{} = bindings}),
     do: {:ok, summary, material, bindings}
 
+  # A refused stderr sink writes nothing to that stderr: the event on stdout only.
+  defp boot({:error, :stderr_unexpected}),
+    do: {:exit, 5, [{:stdout, %{event: "error", op: "boot", reason: "stderr_unexpected"}}]}
+
   defp boot({:error, code}) when is_atom(code) do
     if code in BootCheck.codes() do
       text = Atom.to_string(code)
@@ -1056,7 +1073,7 @@ defmodule RouteStore.Foreground do
       artifact_ok: fn -> artifact_ok(opts, rel) end,
       trusted_dir: &trusted_dir/0,
       lock: fn -> StoreLock.held(@store_dir) end,
-      boot: fn -> boot_checks(opts) end,
+      boot: fn -> real_boot_checks(opts) end,
       pending_stop: &pending_stop/0,
       pending_down: &pending_down?/2,
       alive: &Process.alive?/1,
@@ -1189,22 +1206,70 @@ defmodule RouteStore.Foreground do
     if ok, do: :ok, else: :error
   end
 
-  defp boot_checks(opts) do
+  # Step 7 with the production checks (boot_checks/1 fixes their order).
+  defp real_boot_checks(opts) do
+    boot_checks(%{
+      pre: &pre_boot_checks/0,
+      stderr: fn -> stderr_sink(@stderr_fd, @null_dev) end,
+      inputs: fn ->
+        BootCheck.inputs_with_material(
+          sandbox_root: @sandbox_root,
+          boot_dir: @boot_dir,
+          store_dir: @store_dir,
+          tenant: opts.tenant,
+          manifest_sha256: opts.boot_sha256
+        )
+      end
+    })
+  end
+
+  @doc false
+  # Step 7's order: env, resolver and mounts (pre), then the stderr sink, then, only if
+  # both returned exactly :ok and with nothing in between, the boot inputs: the first
+  # read of key material. The first refusal is returned as is; inputs is then never
+  # called.
+  def boot_checks(%{pre: pre, stderr: stderr, inputs: inputs}) do
+    with :ok <- pre.(),
+         :ok <- stderr.() do
+      inputs.()
+    end
+  end
+
+  defp pre_boot_checks do
     env = System.get_env()
 
     with :ok <- BootCheck.env(env, :artifact, @otp_root),
          :ok <- BootCheck.resolver(env),
-         {:ok, mi} <- read_file("/proc/self/mountinfo", :mountinfo_unreadable),
-         :ok <- BootCheck.mounts(mi, :artifact) do
-      BootCheck.inputs_with_material(
-        sandbox_root: @sandbox_root,
-        boot_dir: @boot_dir,
-        store_dir: @store_dir,
-        tenant: opts.tenant,
-        manifest_sha256: opts.boot_sha256
-      )
+         {:ok, mi} <- read_file("/proc/self/mountinfo", :mountinfo_unreadable) do
+      BootCheck.mounts(mi, :artifact)
     end
   end
+
+  @doc false
+  # The stderr sink (step 7, header): :ok only if fd_path (in production
+  # /proc/self/fd/2, which stat follows to the file the descriptor has open, whatever
+  # its name) and null_path (/dev/null, lstat: not followed) are both the Linux null
+  # device by their stat (S_IFCHR in the mode, st_rdev 1:3) and the same node (device
+  # and inode). Anything else, including a stat failure (closed descriptor, no /proc),
+  # is {:error, :stderr_unexpected}. No name is compared, nothing is read or written
+  # and no path or value is returned.
+  def stderr_sink(fd_path, null_path) do
+    with {:ok, %File.Stat{} = fd} <- File.stat(fd_path),
+         {:ok, %File.Stat{} = null} <- File.lstat(null_path),
+         true <- null_device?(fd) and null_device?(null),
+         true <- {fd.major_device, fd.inode} == {null.major_device, null.inode} do
+      :ok
+    else
+      _ -> {:error, :stderr_unexpected}
+    end
+  end
+
+  # Erlang's file_info: mode is st_mode (type bits included), minor_device is st_rdev.
+  defp null_device?(%File.Stat{type: :device, mode: mode, minor_device: rdev})
+       when is_integer(mode),
+       do: Bitwise.band(mode, @s_ifmt) == @s_ifchr and rdev == @null_rdev
+
+  defp null_device?(_), do: false
 
   @doc false
   # The production close (io.store_stop, every explicit close; header, "Close and

@@ -1,7 +1,7 @@
 defmodule RouteStore.ArtifactEntryTest do
-  # The pre-BEAM checks of the compiled-artifact entry (boot_mounts.sh rs_env_exact and
-  # rs_artifact, used by scripts/route-store/artifact_entry.sh), run with the image's
-  # /bin/sh on synthetic inputs. Ordinary inputs only: a well-formed artifact layout,
+  # The pre-BEAM checks of the compiled-artifact entry (boot_mounts.sh rs_env_exact,
+  # rs_artifact and rs_stderr_sink, used by scripts/route-store/artifact_entry.sh), run
+  # with the image's /bin/sh on synthetic inputs. Ordinary inputs only: a well-formed artifact layout,
   # wrong independently supplied pins and missing or extra entries. No artifact is built
   # or booted, and nothing here runs artifact_entry.sh itself.
   use ExUnit.Case, async: true
@@ -145,5 +145,164 @@ defmodule RouteStore.ArtifactEntryTest do
 
     File.rename!(Path.join(a, "PROVENANCE"), Path.join(d, "PROVENANCE.moved"))
     assert rs_artifact(a, sha) == {:error, "artifact_listing"}
+  end
+
+  ## rs_stderr_sink (step 5, the last before the final exec)
+
+  test "artifact_entry.sh: the stderr sink is after every other refusal, right before the exec" do
+    text = File.read!(@artifact_entry_sh)
+    sink = "rs_stderr_sink /dev/null || boot_refuse entry_stderr_unexpected\n"
+    exec = "exec /opt/lock/with-route-store-lock /sbx/store -- \\\n"
+
+    [before, rest] = String.split(text, sink)
+    # Every other refusal comes before it; only the final exec follows.
+    assert before =~ ~s|rs_artifact "$A" "$artifact_sha" "$commit" \|\| boot_refuse|
+    refute rest =~ "boot_refuse"
+    refute rest =~ "usage_bad"
+    assert String.starts_with?(rest, exec)
+
+    # The final exec itself is unchanged: no redirection, the same erl argv.
+    assert rest ==
+             exec <>
+               """
+                 /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM "$A/rt" -noinput \\
+                 -boot "$R/telelem" -config "$R/sys.config" \\
+                 -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit"
+               """
+
+    # No other place in the script touches fd 2 permanently.
+    assert length(String.split(text, "exec 2>")) == 1
+  end
+
+  # The entry's own refusal function, taken from artifact_entry.sh.
+  defp entry_boot_refuse do
+    [line] = Regex.run(~r/^boot_refuse\(\) \{ [^\n]* \}$/m, File.read!(@artifact_entry_sh))
+    assert line == ~S|boot_refuse() { echo "route-store: boot refused: $1" >&2; exit 5; }|
+    line
+  end
+
+  # Run, with the image's /bin/sh: fd 2 -> ERR; source boot_mounts.sh; with seam:
+  # :open_only, replace only rs_null_dev (the stat check) by `return 0`, so the real
+  # rs_stderr_sink goes straight to its real open of TARGET. Then, as artifact_entry.sh
+  # does, `rs_stderr_sink TARGET || boot_refuse entry_stderr_unexpected` (the entry's
+  # boot_refuse). On success: write a marker to fd 2 and exec a shell whose stat child
+  # reports the device and node of its inherited fd 2 and of /dev/null. The shell's
+  # descriptor set (/proc/self/fd of an ls child) is recorded before and after the
+  # sink. Returns {status, stdout, the bytes that reached ERR, fds before, fds after}.
+  defp sink(d, target, seam \\ :none) do
+    err = Path.join(d, "err")
+    fds = Path.join(d, "fds")
+    File.write!(err, "")
+
+    script =
+      ~S"""
+      exec 2>"$1"
+      . "$2"
+      if [ "$4" = open_only ]; then rs_null_dev() { return 0; }; fi
+      """ <>
+        entry_boot_refuse() <>
+        ~S"""
+
+        /bin/ls /proc/self/fd >"$5.before"
+        if rs_stderr_sink "$3"; then
+          /bin/ls /proc/self/fd >"$5.after"
+          echo after-sink >&2
+          exec /bin/sh -c 'echo exec-child >&2
+          /usr/bin/stat -L -c "%t:%T %d:%i" /proc/self/fd/2 /dev/null'
+        fi
+        /bin/ls /proc/self/fd >"$5.after"
+        boot_refuse entry_stderr_unexpected
+        """
+
+    {out, status} =
+      System.cmd("/bin/sh", [
+        "-c",
+        script,
+        "sh",
+        err,
+        @boot_mounts_sh,
+        target,
+        Atom.to_string(seam),
+        fds
+      ])
+
+    {status, out, File.read!(err), File.read!(fds <> ".before"), File.read!(fds <> ".after")}
+  end
+
+  @refusal "route-store: boot refused: entry_stderr_unexpected\n"
+
+  test "rs_stderr_sink: /dev/null becomes fd 2 of the shell and of what it execs", %{tmp_dir: d} do
+    for seam <- [:none, :open_only] do
+      assert {0, out, "", before, before} = sink(d, "/dev/null", seam)
+      # The exec'd process's fd 2 is the null device, the same node as /dev/null.
+      assert [same, same] = String.split(out, "\n", trim: true)
+      assert same =~ ~r/\A1:3 \d+:\d+\z/
+      # No extra descriptor (no held copy of the original stderr) is left behind.
+      refute "9" in String.split(before)
+    end
+  end
+
+  test "rs_stderr_sink: anything but the null device refuses with one fixed line", %{
+    tmp_dir: d
+  } do
+    file = Path.join(d, "file")
+    File.write!(file, "keep")
+    link = Path.join(d, "null-link")
+    File.ln_s!("/dev/null", link)
+    missing = Path.join(d, "missing")
+
+    for t <- ["/dev/zero", file, d, link, missing] do
+      assert {5, "", @refusal, before, before} = sink(d, t), t
+    end
+
+    assert File.read!(file) == "keep"
+    refute File.exists?(missing)
+  end
+
+  test "rs_stderr_sink: an open that fails after a passing check refuses with one fixed line",
+       %{tmp_dir: d} do
+    no_dir = Path.join([d, "no-dir", "null"])
+
+    # Control: these targets make dash itself print a raw diagnostic for a failed
+    # `command exec 2>TARGET`, to whatever fd 2 is at that moment.
+    for t <- [no_dir, d] do
+      {out, 0} =
+        System.cmd("/bin/sh", ["-c", ~S{command exec 2>"$1" || :}, "sh", t],
+          stderr_to_stdout: true
+        )
+
+      assert out =~ "cannot create", t
+    end
+
+    # The real rs_stderr_sink, its check passed by the seam, reaches that failing open:
+    # only the entry's one fixed line on the original stderr, nothing on stdout, exit 5,
+    # the shell's descriptors as before (fd 2 restored, the held copy closed).
+    for t <- [no_dir, d] do
+      assert {5, "", @refusal, before, before} = sink(d, t, :open_only), t
+      refute "9" in String.split(before)
+    end
+
+    refute File.exists?(Path.dirname(no_dir))
+  end
+
+  test "boot_mounts.sh: rs_stderr_sink checks through rs_null_dev, with fd 2 held aside" do
+    text = File.read!(@boot_mounts_sh)
+    [body] = Regex.run(~r/^rs_stderr_sink\(\) \{\n.*?^\}\n/ms, text)
+
+    assert body == """
+           rs_stderr_sink() {
+             command exec 9>&2 2>&- || return 1
+             if rs_null_dev "$1" && command exec 2>"$1"; then
+               command exec 9>&-
+               return 0
+             fi
+             command exec 2>&9 9>&-
+             return 1
+           }
+           """
+
+    [null_dev] = Regex.run(~r/^rs_null_dev\(\) \{\n.*?^\}\n/ms, text)
+    refute null_dev =~ "/dev/null"
+    assert null_dev =~ ~s|/usr/bin/stat -c '%t:%T' -- "$1" 2>&- 9>&-)|
   end
 end
