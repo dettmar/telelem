@@ -127,23 +127,23 @@
 # each called exactly once whatever the other returned. The decision survives only if
 # both returned :ok; otherwise the fixed internal output, exit 1. On store_down the
 # composition is stopped the same way (its result does not change store_down) and the
-# store is not closed. At most 3 x 1000 + 5000 ms, within supervise's 10 s stop grace.
+# store is not closed. At most 3 x 1000 + 5000 ms.
 #
-# Nothing in this VM bounds the composition's starts, G3 or the bind step. Under
-# scripts/route-store/supervise (--startup-deadline-ms) the startup deadline covers
-# them and any close before "ready": if it passes before "ready" or a terminal event,
-# the supervisor's cleanup SIGKILLs the client and, only with a complete container ID
-# that inspect verified, attempts `docker container rm -f ID` (a SIGKILL); that
-# removal may fail or stay "unconfirmed" (launch header). Either way the close may not
-# run or finish, and the disk is the only truth. A direct (unsupervised) launch has
-# no startup deadline; its caller must apply its own.
+# Nothing in this VM bounds the composition's starts, G3 or the bind step, and the host
+# launcher (scripts/route-store/launch boot-artifact) has no startup deadline: it execs
+# the docker client and never stops or removes the container by itself. The caller must
+# apply its own deadline; if that passes before "ready" or a terminal event, or the
+# client dies, the outcome is unconfirmed (the container may still run and hold the
+# store lock) and recovery is manual (launch header). A stop that ends in SIGKILL may
+# keep a close from running or finishing, and nothing reports which; the disk is the
+# only truth.
 #
 # Exit status: 0 stopped; 2 usage or store-directory contract; 3 store refused; 4 lock
 # not held; 5 boot check refused (op "boot"); 6 runtime refused (op "runtime"); 1
 # internal. Exit 0 is never readiness: a SIGTERM before the handler swap goes to OTP's
 # default handler (init:stop) and the VM may exit 0 with no event at all. Only the
 # "ready" event means ready, and it does not authorize serving. A boot that never
-# reaches main/1 is not bounded here; the supervisor needs its own startup deadline.
+# reaches main/1 is not bounded here; the caller needs its own startup deadline.
 # Output is fixed: JSON events with closed-set codes and digests on stdout, fixed
 # "route-store:" lines on stderr. Under artifact_entry.sh stderr is /dev/null (its
 # step 5, checked again at step 7), so those lines are not forwarded: the usage,
@@ -218,15 +218,15 @@ defmodule RouteStore.Foreground.Composition do
   # (1000 ms; a timeout kills nothing). :ok only if every stop returned :ok and every
   # pinned pid is dead afterwards; a component that is already dead is not stopped and
   # makes the result :error. Every monitor is then removed with its DOWN flushed. At most
-  # 3 x 1000 ms, so with the store close (5000 ms) a stop fits the supervisor's 10 s
-  # stop grace.
+  # 3 x 1000 ms; the store close that follows has its own bound (5000 ms, file header).
+  # The stop timeout of a host-side `docker stop` is not coordinated with either.
   #
   # lost?/1: consumes a pending DOWN of any exact monitor, else checks liveness; true
   # if any pinned pid is gone. Never waits.
   #
   # Not bounded here: the component starts themselves (local, in-memory inits) and
-  # Primary.config/1's own bounded calls (5 s each); under supervise the startup
-  # deadline covers them.
+  # Primary.config/1's own bounded calls (5 s each). No startup deadline
+  # covers them (file header).
 
   alias Telelem.Instance
   alias Telelem.Ops.{Context, FileStore}
