@@ -46,10 +46,10 @@ Maintainers who change deps: edit `mix.exs`, run `scripts/setup --relock`, revie
 | Hex / rebar3 | 2.7.0 / 3.27.0 (from the image) |
 | TLS | OTP `ssl` 11.6.0.7, `public_key` 1.20.3.6, `crypto` 5.8.3.3 linked to OpenSSL 3.5.7 (Debian `libssl3t64` 3.5.7-1~deb13u3); TLS 1.3 and 1.2 enabled by default |
 | Trust store | OS store through `:public_key.cacerts_get/0` (Debian `ca-certificates` in the image, 148 certs). No `castore`. Local fixture tests should pass their own CA (`cacerts:`/`cacertfile:`) instead of using the OS store. |
-| Direct deps | `mint` 1.11.0, `bandit` 1.14.1, `plug` 1.20.4, `stream_data` 1.4.0 (`:dev`/`:test` only), all exact `==` pins |
-| Transitive (`mix.lock`) | `thousand_island` 1.6.0, `hpax` 1.1.0, `telemetry` 1.4.3, `websock` 0.5.3, `mime` 2.0.7, `plug_crypto` 2.2.1. That makes 10 Hex packages in total. |
+| Direct deps | `mint` 1.12.0, `bandit` 1.14.1, `plug` 1.20.4, `stream_data` 1.4.0 (`:dev`/`:test` only), all exact `==` pins |
+| Transitive (`mix.lock`) | `thousand_island` 1.6.0, `hpax` 1.1.1, `telemetry` 1.4.3, `websock` 0.5.3, `mime` 2.0.7, `plug_crypto` 2.2.1. That makes 10 Hex packages in total. |
 
-Dependency policy: we use the same supply-chain cooldown as the fixture (`exclude-newer = 2026-11-17T00:00:00Z`) and allow only Hex releases published before it, except for security fixes. The one exception is `plug` 1.20.4 (published 2026-11-17), because 1.20.3 is affected by EEF-CVE-2026-120287 (multipart length limit). `bandit` 1.15.0 is newer than the cutoff, so it is not used.
+Dependency policy: we use the same supply-chain cooldown as the fixture (`exclude-newer = 2026-11-17T00:00:00Z`) and allow only Hex releases published before it, except for security fixes. There are three exceptions. `plug` 1.20.4 (published 2026-11-17), because 1.20.3 is affected by EEF-CVE-2026-120287 (multipart length limit). `mint` 1.12.0 (published 2026-12-12), because 1.11.0 is affected by EEF-CVE-2026-134902, -140329, -142018, -143856, -144881 and -144982. `hpax` 1.1.1 (published 2026-12-11), because 1.1.0 is affected by EEF-CVE-2026-129527, -139970 and -144493. `bandit` 1.15.0 is newer than the cutoff, so it is not used.
 
 The image's `apt` packages are not upgraded at build time, so OS libraries change only when the base digest changes.
 
