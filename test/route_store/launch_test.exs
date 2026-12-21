@@ -56,9 +56,9 @@ defmodule RouteStore.LaunchTest do
     List.delete_at(List.delete_at(args, i), i)
   end
 
-  # Run the boot-artifact command with a fake docker first on PATH. Returns
+  # Run CMD (the boot-artifact command) with a fake docker first on PATH. Returns
   # {status, output, docker_called?}.
-  defp run(d, args, env) do
+  defp run(d, args, env, cmd) do
     fake = Path.join(d, "fakebin")
     File.mkdir_p!(fake)
     marker = Path.join(d, "docker-called")
@@ -67,7 +67,7 @@ defmodule RouteStore.LaunchTest do
     File.chmod!(Path.join(fake, "docker"), 0o755)
 
     {out, status} =
-      System.cmd(@command, args,
+      System.cmd(cmd, args,
         env:
           Map.merge(%{"PATH" => "#{fake}:/usr/bin:/bin", "TELELEM_IMAGE" => nil}, Map.new(env)),
         stderr_to_stdout: true
@@ -76,8 +76,8 @@ defmodule RouteStore.LaunchTest do
     {status, out, File.exists?(marker)}
   end
 
-  defp refused(d, args, text, env \\ []) do
-    {status, out, called} = run(d, args, env)
+  defp refused(d, args, text, env \\ [], cmd \\ @command) do
+    {status, out, called} = run(d, args, env, cmd)
     assert status == 2, out
     assert out =~ ~r/\Aroute-store: [^\n]*\n\z/, out
     assert out =~ text, out
@@ -154,59 +154,24 @@ defmodule RouteStore.LaunchTest do
     refused(d, a, "--out is group- or other-writable")
   end
 
-  ## opt-in supervised start: launcher argv only (the supervisor's own checks are
-  ## integration/m2a/route-store-supervise/selftest, a host-run no-daemon suite)
-
-  test "boot-artifact refuses a malformed --startup-deadline-ms before any docker call",
+  test "the removed startup deadline and internal preflight are refused before any docker call",
        %{tmp_dir: d} do
-    a = base("/nonexistent/s", "/nonexistent/b", "/nonexistent/o")
-    int = "--startup-deadline-ms must be an integer 1..3600000"
+    # Otherwise acceptable argv and host directories: if not refused here, docker is called.
+    {store, boot, out} = host_dirs(d)
+    a = base(store, boot, out)
+    removed = "--startup-deadline-ms was removed"
 
-    for {args, text} <- [
-          {a ++ ["--startup-deadline-ms", "0"], int},
-          {a ++ ["--startup-deadline-ms", "3600001"], int},
-          {a ++ ["--startup-deadline-ms", "1.5"], int},
-          {a ++ ["--startup-deadline-ms", "05"], int},
-          {a ++ ["--startup-deadline-ms", "-5"], int},
-          {a ++ ["--startup-deadline-ms", ""], "--startup-deadline-ms needs a non-empty value"},
-          {a ++ ["--startup-deadline-ms", "9", "--startup-deadline-ms", "9"],
-           "--startup-deadline-ms given twice"},
-          # No caller-supplied cidfile: each supervised run makes its own.
-          {a ++ ["--startup-deadline-ms", "9", "--cidfile", "/x/cid"], "boot-artifact takes only"}
+    for args <- [
+          a ++ ["--startup-deadline-ms", "60000"],
+          ["--startup-deadline-ms", "60000" | a],
+          a ++ ["--startup-deadline-ms"],
+          a ++ ["--startup-deadline-ms", ""],
+          a ++ ["--startup-deadline-ms=60000"]
         ] do
-      refused(d, args, text)
+      refused(d, args, removed)
     end
-  end
 
-  test "the internal preflight takes no deadline and keeps every refusal" do
-    args = ["boot-artifact-preflight" | base("/nonexistent/s", "/n/b", "/n/o")]
-    deadline = ["--startup-deadline-ms", "9"]
-
-    {out, status} =
-      System.cmd(@launch, args ++ deadline,
-        env: %{"TELELEM_IMAGE" => nil},
-        stderr_to_stdout: true
-      )
-
-    assert status == 2
-
-    assert out ==
-             "route-store: --startup-deadline-ms is not an option of the internal preflight\n"
-
-    {out, status} =
-      System.cmd(@launch, args, env: %{"TELELEM_IMAGE" => "x"}, stderr_to_stdout: true)
-
-    assert status == 2 and out =~ "TELELEM_IMAGE is not used by boot-artifact"
-  end
-
-  test "supervised: argv checks, then exec of the supervisor with the preflight argv" do
-    text = File.read!(@launch)
-
-    assert text =~
-             ~s|    exec python3 -I "$HERE/supervise" --t0-cs "$t0" --startup-ms "$sdl" -- \\\n      "$HERE/launch" boot-artifact-preflight "${fwd[@]}"\n|
-
-    # Every boot-artifact flag but the deadline is forwarded verbatim.
-    assert text =~ ~s|    [[ $v == sdl ]] \|\| fwd+=("$1" "$2")\n|
+    refused(d, ["boot-artifact-preflight" | a], "unknown mode", [], @launch)
   end
 
   ## static agreement with the pinned in-container side
@@ -238,13 +203,9 @@ defmodule RouteStore.LaunchTest do
     assert launch =~
              ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
 
-    # One argv: exec'd unsupervised, or handed (NUL-separated) to the supervisor by the
-    # internal preflight; the supervisor's only change is `--cidfile PATH` after `run`.
+    # One argv, exec'd directly.
     [run] = Regex.run(~r/^  drun=\(run .*?artifact_entry\.sh [^\n]*\)\n/ms, block)
     assert block =~ ~s|\n  exec docker "${drun[@]}"\nfi|
-
-    assert block =~
-             ~s|"$out" "$tenant" "$route" "$commit" "$asha" "$bsha" -- "${drun[@]}"\n    exit 0\n|
 
     refute run =~ "--cidfile"
 
