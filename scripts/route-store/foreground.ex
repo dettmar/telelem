@@ -28,8 +28,9 @@
 #   7. env, resolver, mounts (BootCheck profile :artifact), then the stderr sink
 #      (stderr_sink/2: this VM's open fd 2 is the null device by stat, not by name;
 #      refusal stderr_unexpected on stdout only), then, at once, the boot inputs
-#      (BootCheck.inputs_with_material/1: summary, material and the validated
-#      Sandbox Bindings, below), the first read of key material                   -> 5
+#      (BootCheck.inputs_with_auth/1: summary, material, the validated Sandbox
+#      Bindings and the manifest's authentication choice, below), the first read of
+#      key material                                                               -> 5
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -39,12 +40,13 @@
 #  13. pre-bind, only after a successful fetch:
 #        0. the listener-disabled composition, once (io.compose, production
 #           RouteStore.Foreground.Composition.start/1, above): the exact store pid,
-#           tenant, route and the step-7 Bindings (retained, not re-read) -> a
-#           spool-free Instance with its exact authority pin, a bounded receipts
-#           store, a Serve.Tree, the Ops.Context over that exact store, the Primary
-#           config and inert deny-all HTTP plug options. No socket, listener, dial or
-#           request. A composition that does not start has stopped what it started
-#           itself; then the store close and internal (exit 1), never "ready";
+#           tenant, route and the step-7 Bindings and authentication choice
+#           (retained, not re-read) -> a spool-free Instance with its exact authority
+#           pin, a bounded receipts store, a Serve.Tree, the Ops.Context over that
+#           exact store, the Primary config and inert HTTP plug options. No socket,
+#           listener, dial or request. A composition that does not start has stopped
+#           what it started itself; then the store close and internal (exit 1), never
+#           "ready";
 #        a. the lifecycle (the same check as 14 a-d): a pending DOWN of the store's
 #           exact monitor or a dead store pid -> the composition stop, then
 #           "store_down", exit 1, no store close; a lost component -> the teardown,
@@ -94,11 +96,17 @@
 # nothing here can make it one. G3 and the bind step run while the store is open,
 # the route record has been read and the composition runs; neither touches the store
 # or the composition. A G3 pass binds nothing and authorizes nothing. The composition
-# is not an authorization either: its HTTP options are held by no listener, and its
-# only authentication callback refuses every credential.
+# is not an authorization either: its HTTP options are held by no listener.
+#
+# Authentication. The boot manifest's version alone selects it: v1 refuses every
+# credential; v2 names the SHA-256 of one rehearsal client token (Composition header).
+# v2 selects nothing else: the bind step, "ready" and every other step are the same for
+# both, so no manifest makes this entry listen. The token itself is never a boot input.
+# Its digest goes only to the composition: not to the ctx beside it, the bind step, the
+# ready event or any output.
 #
 # Material. Step 7 also returns the validated downstream cert DER and key PEM entry
-# {tag, der} (BootCheck.inputs_with_material/1; never re-read by path). The runner
+# {tag, der} (BootCheck.inputs_with_auth/1; never re-read by path). The runner
 # keeps it as a separate argument from step 7 to the bind step 13c and passes it only
 # there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the
 # composition, the ready event, the foreground loop, any output or the store; a
@@ -200,9 +208,16 @@ defmodule RouteStore.Foreground.Composition do
   # start/1 (in the runner, after the locked FileStore fetch, before the fresh G3), in
   # this order; the first failure stops what was started (stop order, below) and returns
   # :error:
-  #   0. the spec: the exact FileStore pid, the tenant and route, and the Sandbox
+  #   0. the spec: the exact FileStore pid, the tenant and route, the Sandbox
   #      Bindings that BootCheck already validated (retained, never re-read: only the
-  #      pure Bindings.check/1 runs on them), with bindings.tenant_id == tenant;
+  #      pure Bindings.check/1 runs on them), with bindings.tenant_id == tenant, and
+  #      BootCheck's authentication choice, which gives the one callback:
+  #        :deny_all                  deny_all/1;
+  #        {:bearer_sha256, digest}   Telelem.Serve.Bearer over that one 32-byte digest
+  #                                   (constant-time comparison), as the tenant's
+  #                                   @client_subject with :dispatch only; a token
+  #                                   shorter than @min_token_chars is refused.
+  #      Any other choice is a failure. Nothing here logs a credential;
   #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
   #      spool_dir, max_restarts: 0, no worker is ever started);
   #   2. the exact authority pin: one which_children snapshot of that instance (5000
@@ -211,12 +226,12 @@ defmodule RouteStore.Foreground.Composition do
   #   4. a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings and the
-  #      deny-all authentication deny_all/1; Primary.config/1 over the exact authority,
+  #      step-0 callback; Primary.config/1 over the exact authority,
   #      receipts store and tree root (it resolves the tree pins once and the canonical
   #      producer); the result must name exactly those pids;
   #   6. Telelem.Serve.HTTP.init/1 over that config: plug options that no listener
-  #      holds and no request is run through (every request it could see would get
-  #      :unauthenticated before any route read).
+  #      holds and no request is run through (a request without an accepted credential
+  #      would get :unauthenticated before any route read).
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -248,7 +263,7 @@ defmodule RouteStore.Foreground.Composition do
   alias Telelem.Receipts.Store
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
-  alias Telelem.Serve.{HTTP, Ingress, Primary, Tree}
+  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Tree}
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.Limits
 
@@ -270,13 +285,24 @@ defmodule RouteStore.Foreground.Composition do
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
   @units 1
+  @client_subject "rehearsal-client"
+  # The shortest token68 (an alphabet of 68 characters) that can carry 128 bits. A
+  # length, not entropy.
+  @min_token_chars 22
 
   @doc false
   def stop_timeout_ms, do: @stop_timeout_ms
 
   @doc false
-  # The one authentication callback: every credential is refused, unread.
+  # The authentication callback for :deny_all: every credential is refused, unread.
   def deny_all(_auth_input), do: :denied
+
+  defp authenticate(:deny_all, _tenant), do: {:ok, &__MODULE__.deny_all/1}
+
+  defp authenticate({:bearer_sha256, digest}, tenant),
+    do: Bearer.new([{digest, tenant, @client_subject, [:dispatch]}], @min_token_chars)
+
+  defp authenticate(_auth, _tenant), do: :error
 
   @doc false
   # The production starters (each start_link/1); tests may substitute any of them.
@@ -305,18 +331,25 @@ defmodule RouteStore.Foreground.Composition do
   # {:ok, %Composition{}} or :error (after the bounded stop of whatever was started).
   def start(spec, starters \\ starters())
 
-  def start(%{store: store, tenant: tenant, route: route, bindings: b}, %{} = starters)
+  def start(
+        %{store: store, tenant: tenant, route: route, bindings: b, auth: auth},
+        %{} = starters
+      )
       when is_pid(store) and is_binary(tenant) and is_binary(route) do
-    if Bindings.check(b) == :ok and b.tenant_id == tenant and Revision.id?(route),
-      do: started(store, tenant, route, b, starters),
-      else: :error
+    with true <- Bindings.check(b) == :ok and b.tenant_id == tenant and Revision.id?(route),
+         {:ok, authenticate} <- authenticate(auth, tenant) do
+      started(store, tenant, route, {b, authenticate}, starters)
+    else
+      _ -> :error
+    end
   end
 
   def start(_spec, _starters), do: :error
 
-  defp started(store, tenant, route, b, starters) do
+  # b_auth: {bindings, authentication callback}, both only for Ingress.config/1.
+  defp started(store, tenant, route, b_auth, starters) do
     old = Process.flag(:trap_exit, true)
-    result = steps(store, tenant, route, b, starters, %{pids: [], monitors: %{}})
+    result = steps(store, tenant, route, b_auth, starters, %{pids: [], monitors: %{}})
     acc = elem(result, tuple_size(result) - 1)
     flush_exits(acc.pids)
     Process.flag(:trap_exit, old)
@@ -333,17 +366,17 @@ defmodule RouteStore.Foreground.Composition do
 
   # {:ok, comp, acc} or {:error, acc}. Every step is contained, so acc always holds every
   # pid started so far (most recent first: the stop order) and every monitor.
-  defp steps(store, tenant, route, b, starters, acc) do
+  defp steps(store, tenant, route, b_auth, starters, acc) do
     with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
          {:ok, auth, acc} <- authority(inst, acc),
          {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox], acc),
          {:ok, root, acc} <- launch(starters.tree, [], acc) do
-      configured(store, route, b, {inst, auth, rcpt, root}, acc)
+      configured(store, route, b_auth, {inst, auth, rcpt, root}, acc)
     end
   end
 
-  defp configured(store, route, b, {inst, auth, rcpt, root}, acc) do
-    with {:ok, cfg} <- primary(store, route, b, auth, rcpt, root),
+  defp configured(store, route, b_auth, {inst, auth, rcpt, root}, acc) do
+    with {:ok, cfg} <- primary(store, route, b_auth, auth, rcpt, root),
          {:ok, http} <- http(cfg) do
       acc = acc |> watch(cfg.tree.coordinators) |> watch(cfg.tree.guards)
 
@@ -388,9 +421,9 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp primary(store, route, b, auth, rcpt, root) do
+  defp primary(store, route, {b, authenticate}, auth, rcpt, root) do
     ingress = [
-      authenticate: &__MODULE__.deny_all/1,
+      authenticate: authenticate,
       context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
       bindings: b,
       route_id: route,
@@ -541,6 +574,7 @@ defmodule RouteStore.Foreground do
     {Telelem.Serve.Listener.SNI, "telelem-0.1.0"},
     {Telelem.Serve.OneShotSSL, "telelem-0.1.0"},
     {Telelem.Serve.OneShotSSL.Permit, "telelem-0.1.0"},
+    {Telelem.Serve.Bearer, "telelem-0.1.0"},
     {RouteStore.Foreground, "telelem-0.1.0"},
     {RouteStore.Foreground.Signals, "telelem-0.1.0"},
     {RouteStore.Foreground.Composition, "telelem-0.1.0"},
@@ -756,27 +790,36 @@ defmodule RouteStore.Foreground do
          :ok <- runtime(io.artifact_ok.()),
          :ok <- contract(io.trusted_dir.()),
          {:ok, l1} <- lock(io.lock.()),
-         {:ok, summary, material, bindings} <- boot(io.boot.()),
+         {:ok, summary, material, bindings, auth} <- boot(io.boot.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, l2} <- lock(io.lock.()),
          :ok <- if(StoreLock.same?(l1, l2), do: :ok, else: lock(:error)),
          :ok <- runtime(io.gate.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, pid} <- store(io.store_start.()) do
-      opened(io, opts, summary, pid, material, bindings)
+      opened(io, opts, summary, pid, material, {bindings, auth})
     end
   end
 
   # material (see the header) is a separate argument from here to the bind step only;
   # it is never put in ctx, the composition, the ready event or any output. bindings
-  # (the step-7 Sandbox Bindings, not re-read) go only to the composition.
-  defp opened(io, opts, summary, pid, material, bindings) do
+  # (the step-7 Sandbox Bindings, not re-read) and auth (the step-7 authentication
+  # choice) go only to the composition.
+  defp opened(io, opts, summary, pid, material, {bindings, auth}) do
     ref = io.monitor.(pid)
 
     case io.store_fetch.() do
       {:ok, %{revision: %Revision{} = rev, last_plan_digest: last}} ->
         ready = ready(opts, summary, rev, last, io.os_pid.())
-        spec = %{store: pid, tenant: opts.tenant, route: opts.route, bindings: bindings}
+
+        spec = %{
+          store: pid,
+          tenant: opts.tenant,
+          route: opts.route,
+          bindings: bindings,
+          auth: auth
+        }
+
         composed(io.compose.(spec), %{ready: ready, pid: pid, ref: ref}, io, material)
 
       _ ->
@@ -883,10 +926,15 @@ defmodule RouteStore.Foreground do
           "this process does not hold the store lock on #{@store_dir}; run it through scripts/route-store"}
        ]}
 
-  # BootCheck.inputs_with_material/1's result: summary, material and the validated
-  # Bindings. Any other success shape (summary only, no bindings) is internal.
-  defp boot({:ok, %{} = summary, material, %Bindings{} = bindings}),
-    do: {:ok, summary, material, bindings}
+  # BootCheck.inputs_with_auth/1's result: summary, material, the validated Bindings and
+  # the authentication choice. Any other success shape (summary only, no bindings, no or
+  # an unknown choice) is internal: nothing defaults to an authentication.
+  defp boot({:ok, %{} = summary, material, %Bindings{} = bindings, :deny_all}),
+    do: {:ok, summary, material, bindings, :deny_all}
+
+  defp boot({:ok, %{} = summary, material, %Bindings{} = bindings, {:bearer_sha256, d}})
+       when is_binary(d) and byte_size(d) == 32,
+       do: {:ok, summary, material, bindings, {:bearer_sha256, d}}
 
   # A refused stderr sink writes nothing to that stderr: the event on stdout only.
   defp boot({:error, :stderr_unexpected}),
@@ -1250,7 +1298,7 @@ defmodule RouteStore.Foreground do
       pre: &pre_boot_checks/0,
       stderr: fn -> stderr_sink(@stderr_fd, @null_dev) end,
       inputs: fn ->
-        BootCheck.inputs_with_material(
+        BootCheck.inputs_with_auth(
           sandbox_root: @sandbox_root,
           boot_dir: @boot_dir,
           store_dir: @store_dir,
@@ -1331,9 +1379,9 @@ defmodule RouteStore.Foreground do
   @doc false
   def store_stop_timeout_ms, do: @store_stop_timeout_ms
 
-  # The production bind step (io.bind): a constant that ignores the material and binds,
-  # opens and sends nothing. It stands where a future listener's bind will run, right
-  # after G3.
+  # The production bind step (io.bind), for every manifest version: a constant that
+  # ignores the material and binds, opens and sends nothing. It stands where a future
+  # listener's bind will run, right after G3.
   defp no_bind(_material), do: :ok
 
   defp read_file(path, code) do

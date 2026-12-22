@@ -40,12 +40,21 @@ def _parse_fault(s: str) -> tuple[str, dict[str, Any]]:
         raise argparse.ArgumentTypeError(str(e)) from e
 
 
+def _parse_port(s: str) -> tuple[str, int]:
+    """LANE=PORT"""
+    lane, _, port = s.partition("=")
+    if not (port.isascii() and port.isdigit()):
+        raise argparse.ArgumentTypeError(f"--port expects LANE=PORT, got {s!r}")
+    return lane, int(port)
+
+
 def cmd_serve(a: argparse.Namespace) -> int:
     from .control import ControlServer
 
     faults = dict(a.fault or [])
     fx = WireFixture(lanes=a.lanes.split(","), faults=faults, host=a.host, state_dir=a.state_dir,
-                     key_type=a.key_type, max_hold=a.max_hold).start()
+                     key_type=a.key_type, max_hold=a.max_hold, ports=dict(a.port or []),
+                     trust_dir=a.trust_dir).start()
     done = threading.Event()
     ctl = ControlServer(fx, host=a.host, port=a.control_port, on_shutdown=done.set).start()
     info = fx.info()
@@ -121,9 +130,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--fault", action="append", type=_parse_fault, metavar="LANE=KIND[:JSON]",
                    help=f"initial lane fault; kinds: {', '.join(FAULT_KINDS)}")
     s.add_argument("--host", default="127.0.0.1", help="loopback bind address (127.0.0.1 or ::1)")
+    s.add_argument("--port", action="append", type=_parse_port, metavar="LANE=PORT",
+                   help="fixed port for a lane; a taken port is an error (default: ephemeral)")
     s.add_argument("--control-port", type=int, default=0, help="control plane port (default: ephemeral)")
-    s.add_argument("--state-dir", default=None, help="where ca.pem/server.pem/server.key go (default: fresh temp dir)")
-    s.add_argument("--key-type", choices=("ec", "rsa"), default="ec")
+    trust = s.add_mutually_exclusive_group()
+    trust.add_argument("--state-dir", default=None,
+                       help="where the generated ca.pem/server.pem/server.key go (default: fresh temp dir)")
+    trust.add_argument("--trust-dir", default=None,
+                       help="use this directory's ca.pem/server.pem/server.key; read only, kept on stop")
+    s.add_argument("--key-type", choices=("ec", "rsa"), default="ec", help="for generated trust")
     s.add_argument("--max-hold", type=float, default=60.0, help="safety cap (s) for any held/stalled response")
     s.add_argument("--ready-file", default=None, help="also write the ready JSON here (atomic rename)")
     s.add_argument("--exit-on-stdin-eof", action="store_true",

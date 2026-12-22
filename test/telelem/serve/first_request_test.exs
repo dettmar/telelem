@@ -6,9 +6,9 @@ defmodule Telelem.Serve.FirstRequestTest do
                                        --TLS--> synthetic Bandit upstream (this VM)
 
   The child (`test/support/serve/first_request_child.exs`, see its header) runs the
-  production `RouteStore.Foreground.Composition` with only its deny-all
-  authentication replaced by a real `Telelem.Serve.Bearer` callback. The route has
-  `max_attempts: 1` and no fallback. The client is Elixir (Mint), not the OpenAI SDK.
+  production `RouteStore.Foreground.Composition`, unmodified, with the authentication
+  choice of a v2 boot manifest: the token's SHA-256. The route has `max_attempts: 1`
+  and no fallback. The client is Elixir (Mint), not the OpenAI SDK.
 
   The token, the request body and the response each carry their own random marker.
   The child is given only the token's SHA-256, so a marker can reach it only through
@@ -21,8 +21,8 @@ defmodule Telelem.Serve.FirstRequestTest do
   the store), and no marker in either output. A failure starts with `MARKER LEAK`,
   `REQUEST DID NOT COMPLETE` or `HARNESS FAILED`.
 
-  Not shown: ordinary serving (the production composition still denies every
-  credential and the production bind step still binds nothing), the artifact VM, the
+  Not shown: ordinary serving (a v1 manifest still denies every credential, and the
+  production bind step binds nothing for either version), the artifact VM, the
   stock SDK, concurrency, errors, aborts or load; core or crash dumps, memory, files,
   tracing or any output but this child's stdout and stderr; a marker that is
   hashed, compressed, Base64-encoded or otherwise transformed.

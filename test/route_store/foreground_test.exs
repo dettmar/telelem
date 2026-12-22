@@ -20,7 +20,7 @@ defmodule RouteStore.ForegroundTest do
   @opts %{tenant: "local", route: "chat", boot_sha256: @b, artifact_sha256: @a, commit: @c}
   @lock %{fd: 9, dev: 2049, ino: 42}
   @summary %{manifest_sha256: @b, tenant_id: "local"}
-  # Synthetic stand-in for BootCheck.inputs_with_material/1's material: not a key, only
+  # Synthetic stand-in for BootCheck.inputs_with_auth/1's material: not a key, only
   # a marker that must reach the bind step and nothing else.
   @marker "SYNTHETIC-KEY-MARKER-7f3a"
   @material %{cert: "synthetic-cert-der", key: {:PrivateKeyInfo, "pkcs8:" <> @marker}}
@@ -38,6 +38,10 @@ defmodule RouteStore.ForegroundTest do
     sandbox_store_root: "/sbx/store",
     sandbox_signer_ref: "sandbox:synthetic"
   }
+
+  # A v2 manifest's authentication choice: 32 bytes that are also a findable marker.
+  @digest "SYNTHETIC-DIGEST-MARKER-32-BYTES"
+  @bearer {:bearer_sha256, @digest}
 
   # A fake composition: no process behind it; monitors as given.
   defp comp(mons \\ %{}) do
@@ -86,7 +90,7 @@ defmodule RouteStore.ForegroundTest do
       artifact_ok: :ok,
       trusted_dir: :ok,
       lock: {:ok, @lock},
-      boot: {:ok, @summary, @material, @bindings},
+      boot: {:ok, @summary, @material, @bindings, :deny_all},
       pending_stop: nil,
       store_start: {:ok, me},
       store_fetch: {:ok, %{revision: revision(), last_plan_digest: nil}},
@@ -288,7 +292,7 @@ defmodule RouteStore.ForegroundTest do
     do: %{pre: step(:pre, pre), stderr: step(:stderr, stderr), inputs: step(:inputs, inputs)}
 
   test "boot_checks: env/resolver/mounts, then the stderr sink, then the inputs, once each" do
-    ok = {:ok, @summary, @material, @bindings}
+    ok = {:ok, @summary, @material, @bindings, :deny_all}
     assert F.boot_checks(boot_steps(:ok, :ok, ok)) == ok
     assert steps() == [:pre, :stderr, :inputs]
   end
@@ -324,11 +328,13 @@ defmodule RouteStore.ForegroundTest do
     assert prod =~ ~s|    boot_checks(%{\n|
     assert prod =~ ~s|pre: &pre_boot_checks/0,|
     assert prod =~ ~s|stderr: fn -> stderr_sink(@stderr_fd, @null_dev) end,|
-    assert prod =~ ~s|BootCheck.inputs_with_material(|
+    assert prod =~ ~s|BootCheck.inputs_with_auth(|
     assert src =~ ~s|@stderr_fd "/proc/self/fd/2"|
     assert src =~ ~s|@null_dev "/dev/null"|
     # The inputs are read nowhere else in this file.
-    assert length(String.split(src, "BootCheck.inputs_with_material(")) == 2
+    assert length(String.split(src, "BootCheck.inputs_with_auth(")) == 2
+    refute src =~ "BootCheck.inputs_with_material("
+    refute src =~ "BootCheck.inputs("
   end
 
   test "unknown or malformed refusals are internal, never passed through" do
@@ -726,7 +732,14 @@ defmodule RouteStore.ForegroundTest do
     refute_received {:compose_spec, _}
 
     # Exactly these keys; the bindings are the very term step 7 returned; no material.
-    assert spec == %{store: store, tenant: "local", route: "chat", bindings: @bindings}
+    assert spec == %{
+             store: store,
+             tenant: "local",
+             route: "chat",
+             bindings: @bindings,
+             auth: :deny_all
+           }
+
     assert spec.bindings === @bindings
     refute leaks?(spec)
 
@@ -735,6 +748,74 @@ defmodule RouteStore.ForegroundTest do
     assert {:publish, ready} = F.ready_decision(ctx, io)
     assert %{listener: "none", serving: "not_authorized"} = ready
     refute Map.has_key?(ready, :comp)
+  end
+
+  ## authentication choice (step 7 -> composition only; it selects no listener) ----------
+
+  test "auth: a v2 digest reaches only the composition; order and ready are as for v1" do
+    v1 = io()
+    assert {:opened, v1_ctx} = F.sequence(v1)
+    assert {:publish, v1_ready} = F.ready_decision(v1_ctx, v1)
+    _ = calls()
+
+    io =
+      io(%{
+        boot: {:ok, @summary, @material, @bindings, @bearer},
+        compose: compose_reporting({:ok, comp()}),
+        bind: bind_reporting(:ok)
+      })
+
+    assert {:opened, ctx} = F.sequence(io)
+    assert calls() == @full
+    assert_received {:compose_spec, %{auth: @bearer} = spec}
+    refute leaks?(spec)
+
+    # The bind step gets the material alone, as for v1, and the ctx holds no listener.
+    assert_received {:bind_material, m}
+    assert m === @material
+    assert ctx |> Map.keys() |> Enum.sort() == [:comp, :pid, :ready, :ref]
+
+    assert {:publish, ready} = F.ready_decision(ctx, io)
+    assert ready == v1_ready
+    assert %{listener: "none", serving: "not_authorized"} = ready
+    assert :binary.match(:erlang.term_to_binary({ctx, ready}), @digest) == :nomatch
+  end
+
+  test "auth: no choice, or an unknown or malformed one, is internal before the store" do
+    ok = {:ok, @summary, @material, @bindings}
+
+    for auth <- [
+          :allow_all,
+          nil,
+          @digest,
+          {:bearer_sha256, binary_part(@digest, 0, 31)},
+          {:bearer_sha256, @digest <> "x"},
+          {:bearer_sha256, Base.encode16(@digest, case: :lower)},
+          {:bearer_sha256, nil},
+          {:bearer, @digest}
+        ] do
+      {got, seen} = refused(%{boot: Tuple.insert_at(ok, 4, auth)})
+      assert got == {:exit, 1, @internal}, inspect(auth)
+      assert seen == upto(7)
+    end
+
+    assert {{:exit, 1, @internal}, seen} = refused(%{boot: ok})
+    assert seen == upto(7)
+  end
+
+  test "auth: a digest that the composition refuses closes the store, then internal" do
+    {got, seen} =
+      refused(%{boot: {:ok, @summary, @material, @bindings, @bearer}, compose: :error})
+
+    assert got == {:exit, 1, @internal}
+    assert seen == @fetched ++ [:store_stop]
+  end
+
+  test "auth: the production bind step is the constant no_bind, whatever the manifest" do
+    src = File.read!(Path.expand("../../scripts/route-store/foreground.ex", __DIR__))
+    assert length(String.split(src, "bind: &no_bind/1,\n")) == 2
+    assert src =~ "\n  defp no_bind(_material), do: :ok\n"
+    refute src =~ "Listener.start"
   end
 
   test "composition: a failed start closes the store, then internal; no G3, no bind" do
@@ -966,8 +1047,9 @@ defmodule RouteStore.ForegroundTest do
           {:ok, @material},
           {:ok, @summary, @material},
           {:ok, @summary, @material, :x},
-          {:ok, @summary, @material, Map.from_struct(@bindings)},
-          {:ok, @summary, @material, @bindings, :x}
+          {:ok, @summary, @material, Map.from_struct(@bindings), :deny_all},
+          {:ok, @summary, @material, @bindings, :x},
+          {:ok, @summary, @material, @bindings, :deny_all, :x}
         ] do
       {got, seen} = refused(%{boot: boot, bind: bind_reporting(:ok)})
       assert got == {:exit, 1, @internal}, inspect(boot)

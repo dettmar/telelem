@@ -1,5 +1,7 @@
 """Direct-wire tests: pinned openai SDK (max_retries=0) -> fixture lanes. No gateway, no external network."""
 
+import errno
+import hashlib
 import json
 import socket
 import ssl
@@ -9,7 +11,7 @@ import time
 import openai
 import pytest
 
-from telelem_wire import TOOL_ARGS, TOOL_FRAGMENT, WireFixture
+from telelem_wire import TOOL_ARGS, TOOL_FRAGMENT, WireFixture, certs
 from telelem_wire.client import CHAT_ARGS, run_stream, sdk_client
 
 
@@ -373,6 +375,109 @@ def test_trust_material_is_ephemeral():
     sd = f._state_dir
     f.stop()
     assert not sd.exists()
+
+
+# --- fixed ports and supplied trust -------------------------------------------------------------------
+
+def _free_ports(n):
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
+@pytest.fixture
+def supplied(tmp_path):
+    """A caller's trust directory the fixture cannot write to."""
+    d = tmp_path / "trust"
+    certs.generate(d)
+    d.chmod(0o500)
+    yield d
+    d.chmod(0o700)
+
+
+def _snapshot(d):
+    entries = {p.name: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in d.iterdir()}
+    return d.stat().st_mode, entries
+
+
+def test_lanes_use_requested_ports_and_keep_them():
+    pa, pb = _free_ports(2)
+    with WireFixture(ports={"a": pa, "b": pb}, faults={"b": "refuse"}) as f:
+        assert (f.lane("a").port, f.lane("b").port) == (pa, pb)
+        assert f.lane("a").base_url == f"https://127.0.0.1:{pa}/v1"
+        assert run_stream(client(f, "a"))["finish_reason"] == "stop"
+        assert "ConnectionRefusedError" in causes(run_stream(client(f, "b")))
+        f.set_fault("b", "valid")
+        assert f.lane("b").port == pb
+        assert run_stream(client(f, "b"))["finish_reason"] == "stop"
+
+
+def test_lane_without_requested_port_stays_ephemeral():
+    [pb] = _free_ports(1)
+    with WireFixture(ports={"b": pb}) as f:
+        assert f.lane("b").port == pb
+        assert f.lane("a").port not in (0, pb)
+
+
+def test_occupied_port_fails_start_and_undoes_it(supplied):
+    before = _snapshot(supplied)
+    with socket.create_server(("127.0.0.1", 0)) as occupant:
+        taken = occupant.getsockname()[1]
+        for trust in ({}, {"trust_dir": supplied}):
+            [free] = _free_ports(1)
+            f = WireFixture(ports={"a": free, "b": taken}, **trust)
+            with pytest.raises(OSError) as ei:
+                f.start()
+            assert ei.value.errno == errno.EADDRINUSE
+            assert str(taken) in " ".join(ei.value.__notes__)
+            assert f.lane("b").port == taken  # no move to another port
+            # Lane a was already up: it is closed again, and generated trust is gone.
+            assert not f.started and not f.lane("a").listening and f.lane("a")._lsock is None
+            assert f._state_dir is None if trust else not f._state_dir.exists()
+    assert _snapshot(supplied) == before
+
+
+def test_supplied_trust_is_served_and_left_untouched(supplied):
+    before = _snapshot(supplied)
+    assert set(before[1]) == {"ca.pem", "server.pem", "server.key"}
+    ca_der = ssl.PEM_cert_to_DER_cert((supplied / "ca.pem").read_text())
+    for _ in range(2):  # still usable after the first stop
+        with WireFixture(trust_dir=supplied) as f:
+            assert f.ca_file == str(supplied / "ca.pem")
+            info = f.info()
+            assert info["ca_sha256"] == hashlib.sha256(ca_der).hexdigest()
+            assert info["state_dir"] is None
+            assert run_stream(client(f))["finish_reason"] == "stop"  # verified against the supplied CA
+        assert _snapshot(supplied) == before
+
+
+def test_missing_supplied_file_fails_start(tmp_path):
+    certs.generate(tmp_path)
+    (tmp_path / "server.key").unlink()
+    f = WireFixture(trust_dir=tmp_path)
+    with pytest.raises(FileNotFoundError, match="server.key"):
+        f.start()
+    assert not f.started
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ca.pem", "server.pem"]  # nothing generated instead
+
+
+@pytest.mark.parametrize("kw", [
+    {"ports": {"c": 18443}},
+    {"ports": {"a": 0}},
+    {"ports": {"a": 65536}},
+    {"ports": {"a": True}},
+    {"ports": {"a": "18443"}},
+    {"ports": {"a": 18443, "b": 18443}},
+    {"state_dir": "x", "trust_dir": "y"},
+])
+def test_bad_ports_and_trust_rejected(kw):
+    with pytest.raises(ValueError):
+        WireFixture(**kw)
 
 
 # --- observation ordering (the TEL-004 gate race) --------------------------------------------------------

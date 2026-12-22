@@ -21,6 +21,8 @@ defmodule RouteStore.CompositionTest do
     * C4 partial start: a failure at every step stops exactly what was started,
       restores trap_exit and leaves no message or link.
     * C5 invalid spec: nothing is started.
+    * C6 a bearer digest: its token alone is accepted, as one dispatch-only
+      principal; anything else is refused before any store or body read.
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -34,7 +36,7 @@ defmodule RouteStore.CompositionTest do
   alias Telelem.Ops.{Context, FileStore}
   alias Telelem.Receipts.{Producer, Store}
   alias Telelem.Route.Revision
-  alias Telelem.Sandbox.Bootstrap
+  alias Telelem.Sandbox.{Bootstrap, Principal}
   alias Telelem.Serve.{HTTP, Ingress, Primary, Tree}
   alias Telelem.Serve.Tree.Pins
 
@@ -44,6 +46,7 @@ defmodule RouteStore.CompositionTest do
   @t 2_000
   @tenant "local"
   @route "chat"
+  @token "synthetic-rehearsal-token-0001"
 
   setup %{tmp_dir: dir} do
     sb = Path.join(dir, "sbx")
@@ -84,7 +87,18 @@ defmodule RouteStore.CompositionTest do
 
   defp spec(ctx, over \\ %{}),
     do:
-      Map.merge(%{store: ctx.store, tenant: @tenant, route: @route, bindings: ctx.bindings}, over)
+      Map.merge(
+        %{
+          store: ctx.store,
+          tenant: @tenant,
+          route: @route,
+          bindings: ctx.bindings,
+          auth: :deny_all
+        },
+        over
+      )
+
+  defp bearer(token), do: {:bearer_sha256, :crypto.hash(:sha256, token)}
 
   test "C1: exact pins, retained bindings, exact store, deny-all, no link, nothing left", ctx do
     before = io_counts()
@@ -324,6 +338,11 @@ defmodule RouteStore.CompositionTest do
           spec(ctx, %{route: "bad route"}),
           spec(ctx, %{tenant: :local}),
           Map.delete(spec(ctx), :bindings),
+          Map.delete(spec(ctx), :auth),
+          spec(ctx, %{auth: :allow_all}),
+          spec(ctx, %{auth: {:bearer_sha256, String.duplicate("a", 64)}}),
+          spec(ctx, %{auth: {:bearer_sha256, binary_part(elem(bearer(@token), 1), 0, 31)}}),
+          spec(ctx, %{auth: {:bearer_sha256, nil}}),
           :nope
         ] do
       assert C.start(s, spy) == :error
@@ -332,6 +351,86 @@ defmodule RouteStore.CompositionTest do
     refute_received {:called, _}
     assert C.stop(:nope) == :error
     assert C.lost?(:nope) == true
+  end
+
+  # A stand-in for the store: reports its first message (a fetch), then exits, so that
+  # the fetch fails at once.
+  defp store_spy do
+    me = self()
+
+    pid =
+      spawn(fn ->
+        receive do
+          _ -> send(me, :store_called)
+        end
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
+
+  test "C6: the digest's token is one dispatch-only principal of the tenant; no other is", ctx do
+    {:ok, c} = C.start(spec(ctx, %{auth: bearer(@token)}))
+    ingress = c.http.primary.ingress
+
+    {:ok, want} = Principal.new(@tenant, "rehearsal-client", :sandbox, [:dispatch])
+    assert Ingress.authenticate(ingress, "Bearer " <> @token) == {:ok, want}
+
+    # The digest is not a credential, and neither it nor the token is shown.
+    {:bearer_sha256, digest} = bearer(@token)
+    hex = Base.encode16(digest, case: :lower)
+    assert Ingress.authenticate(ingress, "Bearer " <> hex) == {:error, :unauthenticated}
+    shown = inspect(c, limit: :infinity, printable_limit: :infinity)
+    for x <- [hex, inspect(digest), @token], do: refute(shown =~ x)
+
+    assert C.stop(c) == :ok
+  end
+
+  test "C6b: a refused credential reads no store and no body; the right one gets that far",
+       ctx do
+    {:ok, c} = C.start(spec(ctx, %{store: store_spy(), auth: bearer(@token)}))
+    ingress = c.http.primary.ingress
+    me = self()
+    reader = fn _, _ -> send(me, :body_read) end
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        for input <- [
+              nil,
+              "",
+              "Bearer",
+              "Bearer ",
+              @token,
+              "Basic " <> @token,
+              "Bearer " <> @token <> "x",
+              "Bearer " <> String.upcase(@token),
+              "Bearer " <> @token <> " "
+            ] do
+          assert Ingress.prepare(ingress, input, reader) == {:error, :unauthenticated}
+        end
+      end)
+
+    assert log == ""
+    refute_received :store_called
+
+    # Positive control: past authentication, up to the stand-in store.
+    assert Ingress.prepare(ingress, "Bearer " <> @token, reader) == {:error, :store_unavailable}
+    assert_received :store_called
+    refute_received :body_read
+    assert C.stop(c) == :ok
+  end
+
+  test "C6c: an empty or short token is refused although its digest is the configured one",
+       ctx do
+    long = String.duplicate("a", 22)
+    short = String.duplicate("a", 21)
+
+    for {token, want} <- [{long, :ok}, {short, :error}, {short <> "==", :error}, {"", :error}] do
+      {:ok, c} = C.start(spec(ctx, %{auth: bearer(token)}))
+      got = Ingress.authenticate(c.http.primary.ingress, "Bearer " <> token)
+      assert elem(got, 0) == want, inspect(token)
+      assert C.stop(c) == :ok
+    end
   end
 
   ## helpers

@@ -34,21 +34,21 @@
 #               existing Sandbox.Bootstrap/VerifiedTarget path and pinned to the
 #               manifested CA bytes, and an in-memory downstream cert/key match
 #               (sign + verify; no TLS, no socket). Returns the summary only.
-#   inputs_with_material/1  the same checks, in the same function (the artifact
-#               foreground opts in). On success it also returns the validated downstream
-#               material: the exact certificate DER and the key file's single PEM entry as
-#               {tag, der}, with the DER exactly as decoded from the hashed bytes (for
-#               PKCS#8, tag :PrivateKeyInfo and the PKCS#8 DER; never re-encoded). Nothing
-#               is re-read by path for it. Only the caller's bind step may receive it.
+#   inputs_with_material/1  the same checks, in the same function. On success it also
+#               returns the validated downstream material: the exact certificate DER and
+#               the key file's single PEM entry as {tag, der}, with the DER exactly as
+#               decoded from the hashed bytes (for PKCS#8, tag :PrivateKeyInfo and the
+#               PKCS#8 DER; never re-encoded). Nothing is re-read by path for it. Only
+#               the caller's bind step may receive it.
 #               Separately, it returns the Sandbox Bindings this check accepted (the
 #               struct Bootstrap built, with the pinned CA certificates; no key
 #               material), for the caller's listener-disabled composition.
 #   inputs_with_auth/1  the same checks, and the only entry point that also accepts
 #               manifest v2: the four roles plus client_token_sha256, the SHA-256 of a
 #               client bearer token as 64 lowercase hex characters (never the token).
-#               It returns the authentication choice as a separate fifth value. Nothing
-#               calls it: no launcher, entry or foreground path reads v2, and inputs/1
-#               and inputs_with_material/1 refuse it.
+#               It returns the authentication choice as a separate fifth value. The
+#               artifact foreground calls it (RouteStore.Foreground, step 7); inputs/1
+#               (boot-validated) and inputs_with_material/1 refuse v2.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -388,7 +388,7 @@ defmodule RouteStore.BootCheck do
   `{:ok, summary, material, bindings, auth}`. `auth` is `:deny_all` for v1 and
   `{:bearer_sha256, digest}` for v2, where `digest` is the 32 raw bytes named by the
   `client_token_sha256` role. The digest is in neither the summary nor the material.
-  Errors are the same `{:error, code}`. Not called by any production path.
+  Errors are the same `{:error, code}`.
   """
   def inputs_with_auth(opts), do: verify(opts, [@manifest_version, @manifest_version_v2])
 

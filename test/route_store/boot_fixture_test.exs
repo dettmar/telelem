@@ -1,3 +1,5 @@
+Code.require_file("../../scripts/route-store/boot_check.ex", __DIR__)
+
 defmodule RouteStore.BootFixtureTest do
   # integration/m2a/route-store/boot_fixture.exs, run as the route-store suite runs it (a
   # fresh `elixir` VM), with its output checked here from the written files only. No TLS,
@@ -199,6 +201,43 @@ defmodule RouteStore.BootFixtureTest do
       "telelem.route_store.boot_manifest.v2",
       Map.put(@v1_roles, "client_token_sha256", "client-token.sha256")
     )
+  end
+
+  # The fixture writes the container's paths (/sbx/...). Only those, and the manifest
+  # entry of the one file that names them, are changed here; BootCheck needs real paths.
+  test "BootCheck.inputs_with_auth/1 accepts the v2 output and returns the token's digest",
+       %{tmp_dir: d} do
+    sb = dir(d, "sbx")
+    [boot, store] = for n <- ["boot", "store"], do: dir(sb, n)
+    raw = :crypto.hash(:sha256, "synthetic token")
+    generate(boot, ["--client-token-sha256", Base.encode16(raw, case: :lower)])
+
+    path = Path.join(boot, "bootstrap.json")
+    bin = path |> File.read!() |> String.replace("/sbx/", sb <> "/")
+    File.write!(path, bin)
+
+    man =
+      manifest(boot)
+      |> Map.put("store_root", store)
+      |> put_in(["files", "bootstrap"], %{"bytes" => byte_size(bin), "sha256" => hex(bin)})
+      |> JSON.encode!()
+
+    File.write!(Path.join(boot, "manifest.json"), man)
+
+    assert {:ok, summary, material, bindings, {:bearer_sha256, ^raw}} =
+             RouteStore.BootCheck.inputs_with_auth(
+               sandbox_root: sb,
+               boot_dir: boot,
+               store_dir: store,
+               tenant: "local",
+               manifest_sha256: hex(man)
+             )
+
+    assert summary.deployments == ["a", "b"]
+    assert material.cert == cert(Path.join(boot, "downstream-cert.pem"))
+    assert material.key == entry(Path.join(boot, "downstream-key.pem"))
+    ca = cert(Path.join(boot, "fixture-ca.pem"))
+    assert Enum.all?(bindings.fixture_targets, fn {_, t} -> t.cacerts == [ca] end)
   end
 
   test "bad arguments: exit 2 and nothing written", %{tmp_dir: d} do
