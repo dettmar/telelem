@@ -215,8 +215,9 @@ defmodule RouteStore.Foreground.Composition do
   #        :deny_all                  deny_all/1;
   #        {:bearer_sha256, digest}   Telelem.Serve.Bearer over that one 32-byte digest
   #                                   (constant-time comparison), as the tenant's
-  #                                   @client_subject with :dispatch only; a token
-  #                                   shorter than @min_token_chars is refused.
+  #                                   @client_subject with @client_permissions only
+  #                                   (:dispatch and :receipt_read); a token shorter
+  #                                   than @min_token_chars is refused.
   #      Any other choice is a failure. Nothing here logs a credential;
   #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
   #      spool_dir, max_restarts: 0, no worker is ever started);
@@ -233,8 +234,8 @@ defmodule RouteStore.Foreground.Composition do
   #      @receipts_path (it pins the same receipts store): plug options that no
   #      listener holds and no request is run through (a request without an accepted
   #      credential would get :unauthenticated before any route or receipt read). The
-  #      route needs :receipt_read, which no step-0 principal has: it would refuse
-  #      the @client_subject principal as :forbidden.
+  #      @client_subject principal could read the receipts of its own tenant there; the
+  #      store answers another tenant's request as it does a missing one.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -290,6 +291,7 @@ defmodule RouteStore.Foreground.Composition do
   @call_timeout_ms 5_000
   @units 1
   @client_subject "rehearsal-client"
+  @client_permissions [:dispatch, :receipt_read]
   # The shortest token68 (an alphabet of 68 characters) that can carry 128 bits. A
   # length, not entropy.
   @min_token_chars 22
@@ -304,7 +306,7 @@ defmodule RouteStore.Foreground.Composition do
   defp authenticate(:deny_all, _tenant), do: {:ok, &__MODULE__.deny_all/1}
 
   defp authenticate({:bearer_sha256, digest}, tenant),
-    do: Bearer.new([{digest, tenant, @client_subject, [:dispatch]}], @min_token_chars)
+    do: Bearer.new([{digest, tenant, @client_subject, @client_permissions}], @min_token_chars)
 
   defp authenticate(_auth, _tenant), do: :error
 

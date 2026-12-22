@@ -22,12 +22,14 @@ defmodule RouteStore.CompositionTest do
     * C4 partial start: a failure at every step stops exactly what was started,
       restores trap_exit and leaves no message or link.
     * C5 invalid spec: nothing is started.
-    * C6 a bearer digest: its token alone is accepted, as one dispatch-only
-      principal; anything else is refused before any store or body read.
-    * C7 the receipt route: on, over the composition's own receipts store, and
-      closed to both authentication choices (401, and 403 for the dispatch-only
-      principal); a `:receipt_read` principal, which only the test makes, reads
-      its own tenant's receipt, and a foreign one is the same 404 as a missing one.
+    * C6 a bearer digest: its token alone is accepted, as one principal with
+      exactly `:dispatch` and `:receipt_read`; anything else is refused before any
+      store or body read.
+    * C7 the receipt route: on, over the composition's own receipts store. Deny-all
+      refuses it (401). The digest's token reads its own tenant's receipt, and
+      another tenant's is the same 404 as a missing one. Two principals that only
+      the test makes are the controls: the other tenant's reader does read that
+      receipt, and a dispatch-only one is refused (403).
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -376,11 +378,13 @@ defmodule RouteStore.CompositionTest do
     pid
   end
 
-  test "C6: the digest's token is one dispatch-only principal of the tenant; no other is", ctx do
+  test "C6: the digest's token is one principal, dispatch and receipt read only; no other is",
+       ctx do
     {:ok, c} = C.start(spec(ctx, %{auth: bearer(@token)}))
     ingress = c.http.primary.ingress
 
-    {:ok, want} = Principal.new(@tenant, "rehearsal-client", :sandbox, [:dispatch])
+    perms = [:dispatch, :receipt_read]
+    {:ok, want} = Principal.new(@tenant, "rehearsal-client", :sandbox, perms)
     assert Ingress.authenticate(ingress, "Bearer " <> @token) == {:ok, want}
 
     # The digest is not a credential, and neither it nor the token is shown.
@@ -440,34 +444,41 @@ defmodule RouteStore.CompositionTest do
     end
   end
 
-  test "C7: the receipt route is on, refuses both authentication choices and reads only its tenant",
+  test "C7: the receipt route is on, deny-all is refused, the token reads only its own tenant",
        ctx do
     id = "rq-composition"
+    foreign = "rq-foreign"
 
     {:ok, denied} = C.start(spec(ctx))
-    seed!(denied, id)
+    seed!(denied, @tenant, id)
     assert {401, _} = get_receipt(denied.http, id, @token)
     assert C.stop(denied) == :ok
 
     {:ok, c} = C.start(spec(ctx, %{auth: bearer(@token)}))
-    seed!(c, id)
+    seed!(c, @tenant, id)
+    seed!(c, "other", foreign)
     assert {401, _} = get_receipt(c.http, id, @token <> "x")
-    assert {403, _} = get_receipt(c.http, id, @token)
 
-    # Controls: the same options with the test's own readers. No composition makes these.
-    {:ok, readers} =
-      Bearer.new([
-        {:crypto.hash(:sha256, "own"), @tenant, "reader", [:receipt_read]},
-        {:crypto.hash(:sha256, "foreign"), "other", "reader", [:receipt_read]}
-      ])
-
-    %{http: http} = put_in(c.http.primary.ingress.authenticate, readers)
-
-    assert {200, body} = get_receipt(http, id, "own")
+    assert {200, body} = get_receipt(c.http, id, @token)
     assert %{"request_id" => ^id, "events" => [%{"kind" => "ingress"}]} = JSON.decode!(body)
 
-    assert {404, missing} = get_receipt(http, "rq-missing", "own")
-    assert get_receipt(http, id, "foreign") == {404, missing}
+    assert {404, missing} = get_receipt(c.http, "rq-missing", @token)
+    assert get_receipt(c.http, foreign, @token) == {404, missing}
+
+    # Controls: the same options with the test's own principals. No composition makes these.
+    {:ok, others} =
+      Bearer.new([
+        {:crypto.hash(:sha256, "other"), "other", "reader", [:receipt_read]},
+        {:crypto.hash(:sha256, "dispatch"), @tenant, "dispatcher", [:dispatch]}
+      ])
+
+    %{http: http} = put_in(c.http.primary.ingress.authenticate, others)
+
+    # The foreign receipt exists: its own tenant reads it.
+    assert {200, body} = get_receipt(http, foreign, "other")
+    assert %{"request_id" => ^foreign} = JSON.decode!(body)
+    assert get_receipt(http, id, "other") == {404, missing}
+    assert {403, _} = get_receipt(http, id, "dispatch")
 
     assert C.stop(c) == :ok
   end
@@ -475,11 +486,11 @@ defmodule RouteStore.CompositionTest do
   ## helpers
 
   # One ingress event of the tenant, through the composition's canonical producer.
-  defp seed!(c, id) do
-    {:ok, w} = Writer.open(c.http.primary.producer, @tenant, id)
+  defp seed!(c, tenant, id) do
+    {:ok, w} = Writer.open(c.http.primary.producer, tenant, id)
 
     event = %Event{
-      tenant_id: @tenant,
+      tenant_id: tenant,
       request_id: id,
       route_rev: 1,
       attempt: 0,
