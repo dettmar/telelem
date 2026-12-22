@@ -18,6 +18,12 @@ Read the capability status before recommending an API or command. Do not treat a
 - [Wire fixture](fixtures/wire/README.md): local fault scenarios and SDK pin.
 - [Engineering roadmap](docs/roadmap.md): proposed work; not a list of shipped features.
 
+## Sandbox rehearsal
+
+- [Sandbox run guide](docs/sandbox.md): build, start and use the gateway with synthetic data, and what has not been tried yet.
+- [M2a contracts](docs/m2a-contracts.md): route revision, receipt, sandbox binding and route operation formats.
+- [Fault process](integration/m2a/faults/README.md): test-only process for faults and internal state that the built gateway cannot expose.
+
 ## Release and security
 
 - [Release process](docs/releasing.md): what GitHub checks and what a source release contains.

@@ -89,6 +89,20 @@ node grants; tail -n 1 "$LOG"
 
 For the file and network audit, put the tracer that `integration/m2a/isolation/run` sets up in front of `erl`, with its positive control. The trace then also shows this process compiling `node.exs` and three files of `scripts/route-store`, which the gateway does not do.
 
+That script runs a copy of the host's `strace` through its own loader, with this prefix before the traced command:
+
+```sh
+/opt/strace/LOADER --library-path /opt/strace /opt/strace/strace \
+  -f -ff -qq -yy -s 256 -e trace=%file,%network -e signal=none -o TRACE
+```
+
+- `/opt/strace` is a read-only mount of the bundle that the script leaves in `integration/m2a/isolation/_run/STAMP/strace`. `LOADER` is the `ld-linux` file in it.
+- `TRACE` is a path in a writable mount. Each traced process gets its own file, `TRACE.PID`.
+- In the command above, the prefix goes between `timeout -s KILL 1800` and `erl`, and `docker run` needs those two mounts as well.
+- The positive control is the script's `fs-control` step: known accesses, traced with the same options in the same container before the subject starts.
+
+**What the node checks.** It checks the boot inputs as the gateway does, but not its own mounts or environment, which the gateway does check. So extra mounts outside `/sbx/boot` and extra environment values are not refused, and a missing `ERL_INETRC` is not noticed. The boot directory must hold exactly the files that its manifest names, and the manifest itself. An edited copy, made as in `docs/sandbox.md` §6, can take its place: mount the copy at `/sbx/boot` and pass the SHA-256 of its `manifest.json`.
+
 ## Limits
 
 - It runs this checkout's code, not the artifact's bytes. Pin the commit in the report.

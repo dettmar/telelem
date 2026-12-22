@@ -2,6 +2,8 @@
 
 Start with the [README](README.md) for current capabilities. Agents can use [llms.txt](llms.txt) as a short documentation index and [AGENTS.md](AGENTS.md) for instructions when editing the repo. If the roadmap and the code disagree, report the difference; don't promise an unimplemented command or endpoint.
 
+To run the built gateway with synthetic data, follow the [sandbox run guide](docs/sandbox.md). The [M2a contracts](docs/m2a-contracts.md) define its formats, and the [fault process](integration/m2a/faults/README.md) covers tests that must kill a part or read internal state.
+
 ## From a fresh Linux checkout
 
 Install Docker and `uv` with Python 3.13 support. No provider credentials are needed. The setup commands can fetch the pinned runner and locked dependencies; subsequent test commands use the pinned tools and do not call inference providers.

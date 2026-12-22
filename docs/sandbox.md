@@ -123,7 +123,15 @@ web "$DIR/keys/client-token" /v1/chat/completions --include --no-buffer \
 
 Send the request only after the lanes have printed their `telelem-wire/1` line. Stop them with `kill %N`, where `N` is their number in `jobs`.
 
-You can use your own upstream too. It must listen on those two addresses with the files in `$RUN/peer`.
+**With your own client,** send `POST /v1/chat/completions` over HTTP/1.1 with one `Authorization` and one `Content-Length` header, and no `Transfer-Encoding` or `Expect`. The gateway does not parse the body: it passes the bytes on unchanged, and no field in it, `model` included, affects the route or the tenant. The client's headers, its key included, are not passed on. The upstream must answer with a stream, so set `"stream": true` if yours needs it.
+
+**With your own upstream,** listen on those two addresses with the files in `$RUN/peer`. For a complete stream, send:
+
+1. Status 200 over HTTP/1.1 with `Content-Type: text/event-stream` and `Transfer-Encoding: chunked`, without `Content-Length`.
+2. Events of one `data:` line with a JSON object, the last of them with the `finish_reason` `stop` or `tool_calls`.
+3. `data: [DONE]`, then the final empty chunk.
+
+For other answers, see "Truthful termination rules" in `docs/transport-experiment.md`: the gateway uses the same upstream reader as the M1 test gateway.
 
 ### Receipt
 
@@ -133,6 +141,8 @@ call "$WORK/receipt.json" web "$DIR/keys/client-token" "/v1/receipts/$RID" && jq
 ```
 
 A streamed response carries its request ID in the `x-telelem-rid` header.
+
+**An error answer to an SDK request has no request ID,** in its headers or its body. An example is the 502 with `{"error":"bad_gateway"}` when both lanes refuse. The request may still have left a receipt, but the gateway has no way to look up its ID. Only the test process in `integration/m2a/faults/README.md` can list the IDs, and only for its own requests.
 
 ### Change the route
 
