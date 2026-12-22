@@ -176,8 +176,10 @@ stock SDK (no retries, no redirects), waits for the fixture to settle and prints
 `sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`) and `lanes` (the counters, plus how many
 requests carried an `authorization` header). Exit 0 means every check passed, 1 a failed check or a failed start
 (no JSON line), 2 bad arguments. `--base-url` takes only the address `127.0.0.1`, so no name is resolved. The
-gateway's certificate must list that address and chain to `DIR/ca.pem`. The peer ignores proxy variables,
-`SSLKEYLOGFILE` and `OPENAI_*`. `tests/test_peer.py` runs it against a stand-in, not telelem.
+TLS name is always `localhost`: the peer sends it as SNI, because the telelem listener serves no other name and
+refuses a handshake without SNI, and the gateway's certificate must list `localhost` (the address is not enough) and
+chain to `DIR/ca.pem`. The `Host` header keeps the address. The peer ignores proxy variables, `SSLKEYLOGFILE` and
+`OPENAI_*`. `tests/test_peer.py` runs it against a stand-in, not telelem; the stand-in also refuses absent or other SNI.
 
 * The token is read from the file and is never an argument. The run fails (`token_not_echoed`) if a verbatim copy is
   in what the SDK surfaced, in any response header, or in the head or body of any request a lane received. The whole

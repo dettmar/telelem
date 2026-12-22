@@ -30,6 +30,9 @@ _TOKEN = re.compile(rb"([A-Za-z0-9._~+/-]{22,1000}=*)\n?")
 _RID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # Numeric, so that no resolver decides where the token goes.
 _BASE_URL = re.compile(r"https://127\.0\.0\.1:([0-9]{1,5})(?:/[A-Za-z0-9._~/-]*)?")
+# TLS only: the SNI, and the name the certificate is checked for. The gateway serves only this name,
+# and for a numeric host Python would send no SNI at all.
+_SERVER_NAME = "localhost"
 
 
 def _loopback_url(s: str) -> str:
@@ -57,11 +60,17 @@ class _Lanes(WireFixture):
 
 
 def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int]) -> dict[str, Any]:
-    """One request, never retried or redirected. The gateway's certificate must be valid for the
-    host in ``base_url`` and chain to ``trust_dir``'s ca.pem."""
+    """One request, never retried or redirected. It connects to the host in ``base_url`` with SNI
+    ``localhost``; the gateway's certificate must be valid for ``localhost`` and chain to
+    ``trust_dir``'s ca.pem."""
     sends: list[str] = []
     responses: list[Any] = []
-    hooks = {"request": [lambda r: sends.append(r.method)], "response": [responses.append]}
+
+    def on_request(request: Any) -> None:
+        sends.append(request.method)
+        request.extensions["sni_hostname"] = _SERVER_NAME  # becomes wrap_socket's server_hostname
+
+    hooks = {"request": [on_request], "response": [responses.append]}
     # Library warnings and logging can quote what the gateway sent. pydantic also shortens it, and a
     # shortened token is not recognised below. So this text is caught and only its presence is reported;
     # "always" keeps an ambient "error" filter from turning it into a reported exception.
