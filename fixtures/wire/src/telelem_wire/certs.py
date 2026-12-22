@@ -8,9 +8,12 @@ stops. ``load`` instead reads the same three files from a directory the caller o
 
 from __future__ import annotations
 
+import base64
 import datetime as _dt
+import hashlib
 import ipaddress
 import os
+import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,8 +48,12 @@ def load(trust_dir: Path) -> TrustFiles:
     ca_file, cert_file, key_file = (trust_dir / n for n in ("ca.pem", "server.pem", "server.key"))
     for p in (cert_file, key_file):  # load_cert_chain does not name a file it cannot open
         p.open("rb").close()
-    ca_cert = x509.load_pem_x509_certificate(ca_file.read_bytes())
-    fp = ca_cert.fingerprint(hashes.SHA256()).hex()
+    # Only the first certificate's fingerprint is needed, so do not parse it: cryptography refuses the NULL that
+    # OTP's test certificates have after ecdsa-with-SHA256. TLS clients still verify against the file itself.
+    pem = re.search(rb"-----BEGIN ((?:X509 )?CERTIFICATE)-----(.*?)-----END \1-----", ca_file.read_bytes(), re.DOTALL)
+    if pem is None:
+        raise ValueError(f"no complete PEM certificate in {ca_file}")
+    fp = hashlib.sha256(base64.b64decode(b"".join(pem[2].split()), validate=True)).hexdigest()
     return TrustFiles(ca_file=ca_file, cert_file=cert_file, key_file=key_file, ca_fingerprint_sha256=fp)
 
 
