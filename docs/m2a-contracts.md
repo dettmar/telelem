@@ -37,6 +37,8 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `observed_outcome` (`done`, `incomplete`, `failed`, or `not_observed`). A retained terminal and completeness are separate facts; an observed `done` in incomplete evidence is not a verified success. Exposure is `unknown` when evidence is incomplete; usage is always `unknown` in M2a. Serving receipt identity must be authenticated and have `receipt_read`; an authorized reader in another tenant cannot distinguish a foreign receipt from a missing one. Return only a gateway-generated opaque request ID, never a caller-supplied correlation value as evidence identity.
 
+The HTTP receipt read (opt-in, off by default) returns `request_id`, `completeness`, `gaps`, `observed_outcome`, `exposure`, `usage` and `events`. `events` lists the retained events in sequence order, each with exactly `route_rev`, `attempt`, `deployment_id` (`null` for `none`), `at_ms`, `kind`, `outcome` and `exposure`. The two remaining `Event` fields are not repeated: `request_id` is the receipt's, and `tenant_id` is the authenticated reader's own. With those two, a reader can rebuild each event's canonical encoding and check its size. `at_ms` is monotonic, so only differences within one gateway VM life mean anything.
+
 ## 3. Principal and sandbox binding
 
 ```text

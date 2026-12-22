@@ -177,8 +177,16 @@ defmodule Telelem.Serve.HTTP do
   content-type, `cache-control: no-store, no-transform` and `connection:
   close` as every fixed response) and `receipt_json/1`: compact JSON of
   exactly `request_id`, `completeness`, `gaps`, `observed_outcome`,
-  `exposure` and `usage`, in that order. No tenant, subject, event, payload
-  or any id but the requested `request_id`. Every 404 of either route is
+  `exposure`, `usage` and `events`, in that order. `events` holds the
+  receipt's retained events in the order the store reports them (sequence
+  order), each an object of exactly the contract `Event` fields `route_rev`,
+  `attempt`, `deployment_id` (`null` for `none`), `at_ms`, `kind`, `outcome`
+  and `exposure`, in that order. An event's other two fields are left out:
+  its `request_id` is the receipt's own, and its tenant is the reader's own.
+  Its length is bounded by the store's retained-event ceiling. A missing
+  event is shown only by `completeness` and `gaps`, never inferred. No
+  tenant, subject, sequence number, payload or any id but the requested
+  `request_id` and the events' deployment ids. Every 404 of either route is
   byte-identical apart from the server's `date`.
 
   ## Before `Requester.run/5` (no read, no start; a fixed response)
@@ -323,7 +331,7 @@ defmodule Telelem.Serve.HTTP do
 
   @behaviour Plug
 
-  alias Telelem.Receipts.{Producer, Receipt, Store}
+  alias Telelem.Receipts.{Event, Producer, Receipt, Store}
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
   alias Telelem.Serve.{Ingress, Primary, Requester}
@@ -336,6 +344,11 @@ defmodule Telelem.Serve.HTTP do
   @completeness [:complete, :incomplete]
   @outcomes [:done, :incomplete, :failed, :not_observed]
   @exposures [:none, :possible, :unknown]
+
+  # The contract `Event` fields a receipt read reports, in contract order:
+  # all but `tenant_id` and `request_id`. Listed here, not derived from
+  # `Event.fields/0`, so a new event field is never sent by default.
+  @event_fields [:route_rev, :attempt, :deployment_id, :at_ms, :kind, :outcome, :exposure]
 
   @responses %{
     bad_request: {400, ~s({"error":"bad_request"})},
@@ -677,26 +690,31 @@ defmodule Telelem.Serve.HTTP do
   end
 
   @doc false
-  # The receipt read body: compact JSON of exactly these six fields, in this
+  # The receipt read body: compact JSON of exactly these seven fields, in this
   # order, each key and value encoded by `JSON.encode!/1`. Only the closed
   # values (and the `Receipt` invariants: complete iff no gap, gaps distinct
-  # and in report order, exposure unknown unless complete, usage unknown);
-  # anything else is `:error`. No tenant, subject, events or payload.
+  # and in report order, exposure unknown unless complete, usage unknown) and
+  # only valid contract events of exactly this tenant and request id; anything
+  # else is `:error`. No tenant, subject or payload.
   def receipt_json(%Receipt{
+        tenant_id: tenant,
         request_id: id,
+        events: events,
         completeness: c,
         gaps: gaps,
         observed_outcome: o,
         exposure: e,
         usage: :unknown
       })
-      when c in @completeness and o in @outcomes and e in @exposures and is_list(gaps) do
+      when c in @completeness and o in @outcomes and e in @exposures and is_list(gaps) and
+             is_list(events) do
     complete? = c == :complete
     no_gaps? = gaps == []
 
     ok =
       Id.valid?(id) and gaps == Enum.filter(Receipt.gaps(), &(&1 in gaps)) and
-        complete? == no_gaps? and (complete? or e == :unknown)
+        complete? == no_gaps? and (complete? or e == :unknown) and
+        Enum.all?(events, &event_of?(&1, tenant, id))
 
     if ok do
       fields = [
@@ -708,14 +726,35 @@ defmodule Telelem.Serve.HTTP do
         usage: :unknown
       ]
 
-      pairs = for {k, v} <- fields, do: [JSON.encode!(Atom.to_string(k)), ?:, JSON.encode!(v)]
-      {:ok, IO.iodata_to_binary([?{, Enum.intersperse(pairs, ?,), ?}])}
+      list = [?[, events |> Enum.map(&event_json/1) |> Enum.intersperse(?,), ?]]
+      pairs = Enum.map(fields, &pair/1) ++ [[~s("events":), list]]
+      {:ok, IO.iodata_to_binary(object(pairs))}
     else
       :error
     end
   end
 
   def receipt_json(_), do: :error
+
+  # `Event.new/1` accepts exactly the contract fields and closed values.
+  defp event_of?(%Event{tenant_id: tenant, request_id: id} = e, tenant, id),
+    do: Event.new(e) === {:ok, e}
+
+  defp event_of?(_event, _tenant, _id), do: false
+
+  # `deployment_id: :none` is `null`, as in `Event.encode/1`: a deployment may
+  # legally be named "none".
+  defp event_json(%Event{} = e) do
+    @event_fields
+    |> Enum.map(fn
+      :deployment_id when e.deployment_id == :none -> pair({:deployment_id, nil})
+      k -> pair({k, Map.fetch!(e, k)})
+    end)
+    |> object()
+  end
+
+  defp pair({k, v}), do: [JSON.encode!(Atom.to_string(k)), ?:, JSON.encode!(v)]
+  defp object(pairs), do: [?{, Enum.intersperse(pairs, ?,), ?}]
 
   # ── One Requester.run ───────────────────────────────────────────────────
 
