@@ -164,6 +164,34 @@ Control plane: plain HTTP with JSON bodies, bound to loopback only, no auth. Any
 
 `telelem-wire probe --control URL --lane a` (or `--base-url … --ca-file …`) runs one SDK stream and prints the observation.
 
+## SDK peer: one request through a gateway
+
+```sh
+python -m telelem_wire.peer --trust-dir DIR --port a=18443 --port b=18444 \
+    --base-url https://127.0.0.1:PORT/v1 --token-file FILE
+```
+
+One process serves both lanes with the supplied trust, makes one streaming request to the gateway with the
+stock SDK (no retries, no redirects), waits for the fixture to settle and prints one JSON line: `ok`, `checks`,
+`sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`) and `lanes` (the counters, plus how many
+requests carried an `authorization` header). Exit 0 means every check passed, 1 a failed check or a failed start
+(no JSON line), 2 bad arguments. `--base-url` takes only the address `127.0.0.1`, so no name is resolved. The
+gateway's certificate must list that address and chain to `DIR/ca.pem`. The peer ignores proxy variables,
+`SSLKEYLOGFILE` and `OPENAI_*`. `tests/test_peer.py` runs it against a stand-in, not telelem.
+
+* The token is read from the file and is never an argument. The run fails (`token_not_echoed`) if a verbatim copy is
+  in what the SDK surfaced, in any response header, or in the head or body of any request a lane received. The whole
+  report is printed with `<token>` in its place. A transformed copy is not recognised, and response content the SDK
+  drops, chunk extensions and trailers are not searched.
+* Python-level stderr output during the run (warnings, logging, thread errors) may quote the gateway, even a shortened
+  token. It is not printed: any such output fails `no_stderr`. Native code writing directly to descriptor 2 is not
+  caught. A failed start still prints its traceback.
+* `one_rid` means exactly one `x-telelem-rid`, matching `[A-Za-z0-9_-]{1,64}`.
+* The SDK and the lane counters share a process, so this is not an independent observation of the upstream.
+* The SDK stops at `[DONE]`, and a clean end without `[DONE]` looks the same to it. A pass therefore says nothing
+  about `[DONE]` or the final `0`-chunk.
+* `lane_b_untouched` holds up to the moment the counters are read. A later dispatch would not be seen.
+
 ## Observed SDK behaviour worth knowing (openai 3.52.0, sync)
 
 * Errors raised mid-stream are wrapped: a reset after a fragment surfaces as `openai.APIConnectionError`, not as a raw httpx exception.

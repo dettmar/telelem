@@ -9,13 +9,15 @@ import ssl
 from typing import Any
 
 
-def sdk_client(base_url: str, ca_file: str, *, timeout: float = 10.0, api_key: str = "telelem-wire-test-key") -> Any:
+def sdk_client(base_url: str, ca_file: str, *, timeout: float = 10.0, api_key: str = "telelem-wire-test-key",
+               **http_options: Any) -> Any:
     """An ``openai.OpenAI`` client that trusts only the fixture CA, never retries and ignores
-    proxy/env settings (``trust_env=False``) so nothing leaves loopback."""
+    proxy/env settings (``trust_env=False``) so nothing leaves loopback. ``http_options`` go to
+    the SDK's own HTTP client."""
     import openai
 
     ctx = ssl.create_default_context(cafile=ca_file)  # default CA store NOT loaded: cafile only
-    http = openai.DefaultHttpx2Client(verify=ctx, trust_env=False)
+    http = openai.DefaultHttpx2Client(verify=ctx, trust_env=False, **http_options)
     return openai.OpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=timeout, http_client=http)
 
 
