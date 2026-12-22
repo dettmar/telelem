@@ -296,7 +296,10 @@ defmodule Telelem.Serve.HTTP do
       chunk; returning the chunked conn lets the server end it (Bandit's
       `commit_response!` writes the terminator).
     * `{:no_write, why, ...}` with no writer call invoked: one fixed
-      response chosen from the log-safe `why` only.
+      response chosen from the log-safe `why` only. A backup launch that ran
+      out of time (`{:fallback, :expired | :deadline_exceeded}`) is
+      `:gateway_timeout`, like every other expired deadline after the start;
+      any other failed launch is `:bad_gateway`.
     * `{:aborted, ...}`, an inconsistent `:complete`, a `:no_write` after a
       writer call, an unknown result or a raise/throw/exit from `run/5`
       after a writer call, or a fixed response whose send raises, throws or
@@ -398,6 +401,8 @@ defmodule Telelem.Serve.HTTP do
 
   @forbidden [:permission_denied, :mode_mismatch, :target_denied]
   @timeouts [:terminal_deadline, :dispatch_deadline, :receive_timeout, :deadline]
+  # A backup launch that ran out of time (`Primary.launch_backup/1`).
+  @launch_timeouts [:expired, :deadline_exceeded]
 
   @doc "The closed status/body table of fixed responses."
   @spec responses() :: %{atom() => {100..599, binary()}}
@@ -828,6 +833,7 @@ defmodule Telelem.Serve.HTTP do
   defp code({:outcome, {_, :admission_refused}}), do: :unavailable
   defp code({:outcome, {_, r}}) when r in @timeouts, do: :gateway_timeout
   defp code(:receive_timeout), do: :gateway_timeout
+  defp code({:fallback, r}) when r in @launch_timeouts, do: :gateway_timeout
   defp code({stage, :deadline}) when stage in [:data, :terminal], do: :gateway_timeout
   defp code(_), do: :bad_gateway
 

@@ -315,8 +315,10 @@ defmodule RouteStore.Foreground.Composition do
   #   3. a bounded Telelem.Receipts.Store (mode :sandbox, the contract defaults);
   #   4. a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
-  #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings and the
-  #      step-0 callback; Primary.config/1 over the exact authority,
+  #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
+  #      step-0 callback and max_attempts: 2 (a route revision with two attempts and
+  #      fallback_on_refusal gets one backup, only after a proved connect refusal; a
+  #      one-attempt revision gets none); Primary.config/1 over the exact authority,
   #      receipts store and tree root (it resolves the tree pins once and the canonical
   #      producer); the result must name exactly those pids;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
@@ -378,6 +380,8 @@ defmodule RouteStore.Foreground.Composition do
   @receipts_path "/v1/receipts"
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
+  # One unit per attempt and one in all. A refused primary gives its unit back, so its
+  # backup fits; a dispatched attempt keeps it, so this VM dispatches at most once.
   @units 1
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]
@@ -522,7 +526,7 @@ defmodule RouteStore.Foreground.Composition do
       context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
       bindings: b,
       route_id: route,
-      max_attempts: 1,
+      max_attempts: 2,
       deadline_ceiling_ms: 60_000,
       max_body_bytes: Limits.new().max_request_body,
       clock: {Telelem.Instance.SystemClock, nil}
