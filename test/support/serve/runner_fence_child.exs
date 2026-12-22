@@ -4,17 +4,19 @@
 #   timeout -s KILL 40 scripts/with-route-store-lock STORE -- erl ... -extra THIS MODE STORE
 #
 # so this OS process holds the real store lock. A spawned runner process takes the entry's
-# own RouteStore.Foreground.sequence/1 and ready_decision/2 over a real FileStore, with a
-# bind step that this test selects (production selects none): the real
+# own RouteStore.Foreground.sequence/1 and publish/2 over a real FileStore, as for a
+# v2 boot manifest, with the entry's own bind step, rehearsal_bind/4: the real
 # Telelem.Serve.Listener.start/4 on 127.0.0.1 port 0. Constant here: every check that needs
-# the artifact, the in-VM lock check (the test probes the lock from outside), the
-# composition (an empty one) and the plug's primary configuration (inert). The final check
-# is Diagnostics.check/0. The main process only relays; it does not link to the runner.
+# the artifact or its container (the network check included), the boot inputs, the in-VM
+# lock check (the test probes the lock from outside), the composition (an empty one) and
+# the plug's primary configuration (inert). The final check is Diagnostics.check/0. The
+# main process only relays; it does not link to the runner.
 #
 # MODE (the runner after "ready PORT"):
 #   await  runs the entry's own loop decision, RouteStore.Foreground.await/2, reports it
 #          and stays alive;
 #   idle   acts on nothing; ends normally on `return`;
+#   gate   as idle, but the "ready" write is held ("writing PORT") until `write`;
 #   start  never gets there: the listener process parks in the final check ("in check"),
 #          right before the delegated listen, and is never released, so nothing listens.
 #
@@ -23,6 +25,9 @@
 #   return   (idle) lets the runner function return;
 #   fence    (await) kills the fence, stop (await) sends the entry's SIGTERM request: each
 #            prints "decided STATUS KIND fence up|down", then `end` halts with STATUS;
+#   sigterm  (gate) the entry's own signal handler takes a SIGTERM event, in the main
+#            process; the runner does not act on its stop: prints "signalled", then `end`
+#            halts 0;
 #   unfence  (idle) kills the fence, then the runner: prints "unfenced", then `end` halts 0.
 # After kill and return nothing here halts the VM: only the fence can end it with
 # status 1. EOF halts with status 5, a failed step with 2, no ready in time with 3.
@@ -34,7 +39,7 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
   @moduledoc false
 
   alias RouteStore.Foreground, as: F
-  alias RouteStore.Foreground.Composition
+  alias RouteStore.Foreground.{Admission, Composition, Signals}
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
@@ -48,7 +53,7 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
   @ready_ms 15_000
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost"]}
 
-  def main(mode, store) when mode in ["await", "idle", "start"] do
+  def main(mode, store) when mode in ["await", "idle", "gate", "start"] do
     main = self()
     spawn(fn -> read_stdin(main) end)
 
@@ -70,7 +75,8 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
     material = material()
     provision(store)
     main = self()
-    runner = spawn(fn -> runner(mode, main, io(mode, main, store, material)) end)
+    cell = Admission.new()
+    runner = spawn(fn -> runner(mode, main, io(mode, main, store, material, cell)) end)
 
     receive do
       :checking ->
@@ -79,12 +85,32 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
         Process.exit(runner, :kill)
         Process.sleep(:infinity)
 
+      {:writing, port} ->
+        line("writing #{port}")
+        "write" = next_line()
+        send(runner, :write)
+        ready(runner, cell)
+
       {:ready, %Listener{} = l} ->
         line("ready #{l.port}")
         command(next_line(), runner, l)
     after
       @ready_ms -> 3
     end
+  end
+
+  # gate mode, after the write was let go.
+  defp ready(runner, cell) do
+    receive do
+      {:ready, %Listener{} = l} -> line("ready #{l.port}")
+    end
+
+    "sigterm" = next_line()
+    state = {runner, cell}
+    {:ok, ^state} = Signals.handle_event(:sigterm, state)
+    line("signalled")
+    "end" = next_line()
+    0
   end
 
   defp command("kill", runner, _l) do
@@ -143,7 +169,7 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
 
   defp runner(mode, main, io) do
     {:opened, ctx} = F.sequence(io)
-    {:publish, %{listener: "bound"}} = F.ready_decision(ctx, io)
+    :published = F.publish(ctx, io)
     send(main, {:ready, ctx.listener})
 
     case mode do
@@ -151,16 +177,29 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
         send(main, {:decided, F.await(ctx, io)})
         Process.sleep(:infinity)
 
-      "idle" ->
+      _idle_or_gate ->
         receive do
           :return -> :ok
         end
     end
   end
 
+  # The "ready" write, in the runner; nothing is written anywhere here.
+  defp write([{:stdout, %{event: "ready", listener: "bound"} = ready}], mode, main) do
+    if mode == "gate" do
+      send(main, {:writing, ready.listener_port})
+
+      receive do
+        :write -> :ok
+      end
+    else
+      :ok
+    end
+  end
+
   # Called in the runner. The final check runs in the listener process; in `start` mode it
   # never returns, so the listen after it is never reached.
-  defp bind(mode, main, material) do
+  defp bind(mode, main, material, cell) do
     check = fn ->
       if mode == "start" do
         send(main, :checking)
@@ -171,10 +210,10 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
     end
 
     init = [primary: HTTPSLoopbackChild.inert_config(), path: HTTPSLoopbackChild.path()]
-    Listener.start(material, {HTTP, init}, 0, check)
+    F.rehearsal_bind(material, HTTP.init(init), cell, check)
   end
 
-  defp io(mode, main, store, material) do
+  defp io(mode, main, store, material, cell) do
     ok = fn -> :ok end
     h = String.duplicate("0", 64)
     opts = %{tenant: @tenant, route: @route, boot_sha256: h, artifact_sha256: h, commit: h}
@@ -187,8 +226,14 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
       artifact_ok: ok,
       trusted_dir: ok,
       lock: fn -> {:ok, %{fd: 9, dev: 1, ino: 1}} end,
-      boot: fn -> {:ok, %{}, material, struct(Bindings), :deny_all} end,
-      bind: &bind(mode, main, &1),
+      boot: fn ->
+        {:ok, %{}, material, struct(Bindings), {:bearer_sha256, :binary.copy(<<0>>, 32)}}
+      end,
+      loopback_only: ok,
+      rehearsal_bind: fn material, _http -> bind(mode, main, material, cell) end,
+      write: &write(&1, mode, main),
+      open_serving: fn -> Admission.open(cell) end,
+      close_serving: fn -> Admission.close(cell) end,
       pending_stop: &F.pending_stop/0,
       pending_down: &F.pending_down?/2,
       alive: &Process.alive?/1,

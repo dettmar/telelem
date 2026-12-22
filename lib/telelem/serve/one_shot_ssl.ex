@@ -2,8 +2,8 @@ defmodule Telelem.Serve.OneShotSSL do
   @moduledoc """
   Thousand Island transport: `ThousandIsland.Transports.SSL` (pinned 1.6.0) with
   a one-shot listen permit and an injected final check in front of
-  `listen/2`. Not a listener owner (`Telelem.Serve.Listener` is), and production
-  startup selects neither.
+  `listen/2`. Not a listener owner: `Telelem.Serve.Listener` is, and only a v2 boot
+  manifest's rehearsal selects it.
 
   `listen/2` first claims the launch permit (`__MODULE__.Permit.claim/0`), then
   runs the final check the permit was armed with (`Permit.final_check/0`; in a

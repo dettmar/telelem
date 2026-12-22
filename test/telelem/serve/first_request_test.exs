@@ -7,7 +7,8 @@ defmodule Telelem.Serve.FirstRequestTest do
 
   The child (`test/support/serve/first_request_child.exs`, see its header) runs the
   production `RouteStore.Foreground.Composition`, unmodified, with the authentication
-  choice of a v2 boot manifest: the token's SHA-256. The route has `max_attempts: 1`
+  choice of a v2 boot manifest (the token's SHA-256), behind the entry's own v2 bind
+  step, `RouteStore.Foreground.rehearsal_bind/4`. The route has `max_attempts: 1`
   and no fallback. The client is Elixir (Mint), not the OpenAI SDK.
 
   The token, the request body and the response each carry their own random marker.
@@ -21,10 +22,11 @@ defmodule Telelem.Serve.FirstRequestTest do
   the store), and no marker in either output. A failure starts with `MARKER LEAK`,
   `REQUEST DID NOT COMPLETE` or `HARNESS FAILED`.
 
-  Not shown: ordinary serving (a v1 manifest still denies every credential, and the
-  production bind step binds nothing for either version), the artifact VM, the
-  stock SDK, concurrency, errors, aborts or load; core or crash dumps, memory, files,
-  tracing or any output but this child's stdout and stderr; a marker that is
+  Not shown: ordinary serving (a v1 manifest still denies every credential and binds
+  nothing), the entry's order around the bind step, the artifact VM and its full
+  `RuntimeGate` (the final check here is `Diagnostics.check/0`), the stock SDK,
+  concurrency, errors, aborts or load; core or crash dumps, memory, files, tracing or
+  any output but this child's stdout and stderr; a marker that is
   hashed, compressed, Base64-encoded or otherwise transformed.
 
       scripts/mix test test/telelem/serve/first_request_test.exs --seed 0

@@ -16,8 +16,8 @@ defmodule Telelem.Serve.RunnerFenceTest do
   The control shows that these observations detect a missing fence: with the fence killed
   first, the same runner loss leaves the child accepting and holding the lock.
 
-  Not shown: the artifact VM, `main/1` and its halt, a real composition, a request in
-  flight, a runner that is alive but stuck, or any production bind (none is selected).
+  Not shown: the artifact VM, `main/1` and its halt, the full `RuntimeGate` as the final
+  check, a real composition, a request in flight, or a runner that is alive but stuck.
 
       scripts/mix test test/telelem/serve/runner_fence_test.exs --seed 0
   """
@@ -124,6 +124,29 @@ defmodule Telelem.Serve.RunnerFenceTest do
     assert exit_status(child, now() + @io_ms) == 0
   end
 
+  test "requests are refused until ready is written, and again once SIGTERM arrived", %{
+    tmp_dir: tmp
+  } do
+    {child, _store} = start_child("gate", tmp)
+    "writing " <> port = line(child, now() + @boot_ms)
+    port = String.to_integer(port)
+
+    # Bound and accepting, with the "ready" write still held. 401 is the plug's own answer
+    # to a request without a credential, so it shows that the request was let through.
+    assert status(port) == "503"
+    tell(child, "write")
+    assert line(child, now() + @io_ms) == "ready #{port}"
+    assert status(port) == "401"
+
+    # The listener is still up, so this 503 is the admission's.
+    tell(child, "sigterm")
+    assert line(child, now() + @io_ms) == "signalled"
+    assert status(port) == "503"
+
+    tell(child, "end")
+    assert exit_status(child, now() + @io_ms) == 0
+  end
+
   # ── Observers ───────────────────────────────────────────────────────────
 
   # The wrapper's own status: 75 if another process holds the lock, else `true`'s 0.
@@ -146,6 +169,21 @@ defmodule Telelem.Serve.RunnerFenceTest do
           false
         end
     end
+  end
+
+  # The status of one request without a credential, on its own connection.
+  defp status(port) do
+    {:ok, sock} = connect(port)
+
+    :ok =
+      :ssl.send(sock, [
+        "POST /v1/chat/completions HTTP/1.1\r\n",
+        "host: localhost\r\ncontent-length: 0\r\n\r\n"
+      ])
+
+    {:ok, <<"HTTP/1.1 ", status::binary-size(3), _::binary>>} = :ssl.recv(sock, 0, @io_ms)
+    :ssl.close(sock)
+    status
   end
 
   # A complete TLS handshake with the child. The peer's identity is not the claim here.

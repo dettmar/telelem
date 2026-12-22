@@ -495,6 +495,12 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def call(conn, opts), do: serve(conn, opts, &Requester.run/5)
 
+  @doc """
+  Answers with the fixed `:unavailable` response (503) and checks, authenticates and reads
+  nothing of the request. For a listener that must not serve yet, or no longer.
+  """
+  def unavailable(%Plug.Conn{} = conn), do: respond(conn, :unavailable)
+
   @doc false
   # `call/2` with the requester entry point as an argument, so listener-free
   # tests can drive the real `Requester.serve/3` protocol (or a scripted

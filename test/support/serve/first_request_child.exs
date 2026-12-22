@@ -5,11 +5,12 @@
 # pinned Bandit over TLS on 127.0.0.1 port 0. Nothing of it is replaced: the
 # authentication (a v2 manifest's choice, given in the spec), FileStore, Instance and
 # authority, receipts store, tree, Primary, HTTP, Requester and guarded Upstream are
-# what Composition.start/1 built. The product Telelem.Serve.Listener owns the listener
-# and the SNI credential holder: start/4 starts both (one-shot permit, and a second
-# Diagnostics check inside the listen callback; this VM is not the artifact, so the full
-# RuntimeGate cannot pass here) and stop/1 stops both. The production bind step still
-# selects no listener.
+# what Composition.start/1 built. The entry's own v2 bind step, RouteStore.Foreground's
+# rehearsal_bind/4, starts the listener over exactly those options. This VM opens the
+# admission itself, right before "ready"; runner_fence_test.exs covers its order. The product
+# Telelem.Serve.Listener owns it and the SNI credential holder: start/4 starts both
+# (one-shot permit, and a second Diagnostics check inside the listen callback; this VM is
+# not the artifact, so the full RuntimeGate cannot pass here) and stop/1 stops both.
 #
 # Stdin: line 1 is Base64 of the term {token_sha256, upstream_port, upstream_ca_pem,
 # listener_cert_der, listener_key}; line 2 is `receipt <request id>`. The raw token and
@@ -26,12 +27,13 @@ for f <- ~w(store_lock boot_check foreground),
 defmodule Telelem.Test.Serve.FirstRequestChild do
   @moduledoc false
 
-  alias RouteStore.Foreground.Composition
+  alias RouteStore.Foreground
+  alias RouteStore.Foreground.{Admission, Composition}
   alias Telelem.Ops.FileStore
   alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{Diagnostics, HTTP, Listener, LoggerContainment}
+  alias Telelem.Serve.{Diagnostics, Listener, LoggerContainment}
 
   @prefix "telelem-first-request "
   @tenant "local"
@@ -70,20 +72,15 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     bindings = bindings(tmp, store_dir, upstream_port, upstream_ca)
     auth = {:bearer_sha256, digest}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-    {:ok, %{http: http} = comp} = Composition.start(spec)
-
-    # Bandit runs HTTP.init/1 again, so these must name everything the composition chose.
-    plug_init = [
-      primary: http.primary,
-      path: http.path,
-      requester: http.requester,
-      receipts: http.receipts.prefix
-    ]
+    {:ok, comp} = Composition.start(spec)
 
     :ok = Diagnostics.check()
     material = %{cert: cert, key: key}
-    {:ok, listener} = Listener.start(material, {HTTP, plug_init}, 0, &Diagnostics.check/0)
+    cell = Admission.new()
+    {:ok, listener} = Foreground.rehearsal_bind(material, comp.http, cell, &Diagnostics.check/0)
     {:ok, {{127, 0, 0, 1}, port}} = ThousandIsland.listener_info(listener.server)
+    ^port = listener.port
+    :ok = Admission.open(cell)
     line("ready #{port}")
 
     "receipt " <> id = next_line()

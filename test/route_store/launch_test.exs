@@ -226,6 +226,10 @@ defmodule RouteStore.LaunchTest do
     # docker's own options: everything before the image (the -i after it is env's).
     [opts, _] = String.split(run, ~s|"$IMAGE"|, parts: 2)
     refute opts =~ "--tmpfs"
+    # The only network mode is none and no port is published, for either manifest version
+    # (the launcher does not read it): the v2 rehearsal listener stays on container loopback.
+    assert Regex.scan(~r/--net\S*(?: |=)\S+/, opts) == [["--network none"]]
+    refute opts =~ ~r/(^|\s)(-p\S*|-P|--publish\S*|--expose\S*|--link\S*)(\s|=)/
     refute opts =~ ~r/(^|\s)-v\s/
 
     refute opts =~

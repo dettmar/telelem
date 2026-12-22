@@ -2,8 +2,9 @@ defmodule Telelem.Serve.RuntimeGate do
   @moduledoc """
   Same-VM runtime gate for the compiled, listener-free runtime artifact
   (scripts/runtime). The foreground store entry (`RouteStore.Foreground`)
-  runs it before its first `Telelem.Ops.FileStore` call. A future listener
-  must run it again in the same VM immediately before it binds.
+  runs it before its first `Telelem.Ops.FileStore` call. The rehearsal listener
+  (`Telelem.Serve.Listener`) runs it again, in the same VM, inside its listen
+  callback immediately before it listens.
 
   `observe/0` reads a snapshot of this VM. `check/2` is a pure decision over
   a snapshot and the expected application set. `run/1` is
