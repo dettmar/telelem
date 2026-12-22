@@ -153,7 +153,7 @@
 # boot-artifact readiness and limits:
 #   - The only readiness signal is the JSON "ready" event on stdout. With v1 it means
 #     "store open under the lock" and nothing more: listener "none" and serving
-#     "not_authorized". With v2 it also means that the rehearsal listener is bound:
+#     "not_authorized". With v2 or v3 it also means that the rehearsal listener is bound:
 #     listener "bound", listener_port (on the container's 127.0.0.1; the kernel assigns
 #     it) and serving "synthetic_rehearsal". Neither authorizes serving. Exit 0 is never
 #     readiness (see foreground.ex). Exit statuses as above, plus 6 runtime refused and

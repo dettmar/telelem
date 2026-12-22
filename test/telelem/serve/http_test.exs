@@ -2126,6 +2126,11 @@ defmodule Telelem.Serve.HTTPTest do
     assert %{"error" => %{"code" => -32020}} = JSON.decode!(reply)
     assert {400, reply} = mcp!(o, mopts, "nope", mcp_body("nope", "{}"))
     assert %{"error" => %{"code" => -32602}} = JSON.decode!(reply)
+
+    # The headers name the tool, but its argument is there twice.
+    twice = ~s({"route_id":"chat","route_id":"other"})
+    assert {400, reply} = mcp!(o, mopts, "read_route", mcp_body("read_route", twice))
+    assert %{"error" => %{"code" => -32600}} = JSON.decode!(reply)
     assert traced(tr, o) == []
     assert store_calls() == []
   end
@@ -2200,7 +2205,7 @@ defmodule Telelem.Serve.HTTPTest do
              JSON.decode!(tool!(o, mopts, "read_route", @read_chat))
   end
 
-  test "an MCP apply whose handler fails after its write, or whose answer cannot be sent, aborts: no status, no byte, no second call",
+  test "an MCP apply whose handler fails, even after its write, aborts: no status, no byte, no second call",
        ctx do
     mopts = mcp_opts(ctx)
     {:ok, %{plan_digest: d}} = plan_b!(ctx)
@@ -2208,8 +2213,8 @@ defmodule Telelem.Serve.HTTPTest do
     body = mcp_body("apply_route", apply_b(d))
     req = mcp_head("apply_route", cl: byte_size(body))
 
-    run = fn handler, sends ->
-      sock = Transport.new([body], sends)
+    run = fn handler ->
+      sock = Transport.new([body])
 
       counted = fn argv, principal, context ->
         send(test, :handler_called)
@@ -2229,7 +2234,7 @@ defmodule Telelem.Serve.HTTPTest do
           fn _, _, _ -> {99, ~s({"ok":false})} end,
           fn _, _, _ -> {0, "{}"} end
         ] do
-      assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(handler, [])
+      assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(handler)
     end
 
     late = fn argv, principal, context ->
@@ -2237,19 +2242,33 @@ defmodule Telelem.Serve.HTTPTest do
       raise "after the write"
     end
 
-    assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(late, [])
+    assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(late)
 
     assert {:ok, %{revision: %{rev: 2}, last_plan_digest: ^d}} =
              MemoryStore.fetch(ctx.routes, @tenant, "chat")
 
-    assert {{:error, %Aborted{}}, log} = run.(&CLI.run/3, [{:error, :closed}])
-    assert [{{:error, :closed}, _}] = log.sends
-    assert log.out == ""
-
-    # Control: the same path answers when the handler and the send work.
-    assert {{:ok, _}, log} = run.(&CLI.run/3, [])
+    # Control: the same path answers when the handler works. That plan is now stale.
+    assert {{:ok, _}, log} = run.(&CLI.run/3)
     assert {200, reply} = ops_reply!(log.out)
     assert %{"result" => %{"isError" => true}} = JSON.decode!(reply)
+  end
+
+  test "an MCP apply that succeeds but whose answer cannot be sent aborts after one send attempt; the write stands and is not repeated",
+       ctx do
+    mopts = mcp_opts(ctx, watched(ctx))
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+    body = mcp_body("apply_route", apply_b(d))
+    sock = Transport.new([body], [{:error, :closed}])
+    res = pipeline(sock, mcp_head("apply_route", cl: byte_size(body)), {HTTP, mopts})
+    assert {:error, %Aborted{message: "telelem response aborted"}} = res
+    log = Transport.log(sock)
+    assert [{{:error, :closed}, _}] = log.sends
+    assert log.out == ""
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+
+    # Revision 2 with this digest: the lost answer was a success, not a conflict.
+    assert %{"last_plan_digest" => ^d, "effective_revision" => %{"rev" => 2}} =
+             JSON.decode!(tool!(owner!(), mopts, "read_route", @read_chat))
   end
 
   # ── Operator page: opt-in GET route ─────────────────────────────────────

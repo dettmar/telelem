@@ -4,9 +4,14 @@
 
 **Scope.** Use throwaway credentials and synthetic data only. The gateway listens on the loopback of its own container. That container has no other network and publishes no port, so clients must join its network, as shown below. `up` checks neither the data nor whether you may run it: each run needs its own authorization. A native crash may hand the gateway's memory to this host's crash handler, and trusted host users could observe the process.
 
-**Status.** The command is tested with a stand-in for Docker. This guide has not yet been followed from start to finish on a real gateway.
+**Status: not yet run live.** Nobody has followed this guide from start to finish.
 
-You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). Run every command in one Bash shell, from a clean checkout.
+- `up` is tested only with a stand-in for Docker. It has not started a real gateway.
+- The operator key, the route operations, the MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
+- No MCP client or SDK has been tried. The `mcp` helper below is plain `curl`.
+- The web page's script has not run against a gateway, and the browser command below has not been tried.
+
+You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). The web page also needs `openssl` and a container image with Chromium. Run every command in one Bash shell, from a clean checkout.
 
 ## 1. Build once
 
@@ -80,8 +85,20 @@ ops() { join --mount "type=bind,source=$PWD/scripts/telelem-ops,target=/telelem-
 web() { local key=$1 path=$2; shift 2
   { printf 'Authorization: Bearer '; cat -- "$key"; echo; } |
     join -i --entrypoint curl "$IMG" --disable --silent --show-error --http1.1 --noproxy '*' --max-time 30 \
-      --cacert /ca.pem --resolve "localhost:$PORT:127.0.0.1" --header @- "$@" "https://localhost:$PORT$path"; }
+      --cacert /ca.pem --capath /dev/null --resolve "localhost:$PORT:127.0.0.1" --header @- "$@" \
+      "https://localhost:$PORT$path"; }
+
+# call FILE COMMAND...: run it once and keep its answer in FILE only if the transfer was complete
+call() { local file=$1 rc=0; shift
+  rm -f -- "$file"
+  "$@" >"$file" || rc=$?
+  if ((rc == 0)) && [[ -s $file ]]; then return 0; fi
+  rm -f -- "$file"
+  echo "no usable answer (exit $rc); if this was an apply, do not repeat it: read back" >&2
+  return 1; }
 ```
+
+Do not pipe `ops`, `web` or `mcp` straight into `jq`. Part of an answer can look like a whole one, and a pipeline reports only the exit status of `jq`. `call` checks the transfer first and throws an unusable answer away.
 
 Clients must use the server name `localhost`; the gateway refuses the TLS handshake for any other name.
 
@@ -89,10 +106,11 @@ Clients must use the server name `localhost`; the gateway refuses the TLS handsh
 
 ```sh
 wire -m telelem_wire.peer --trust-dir /peer --port a=18443 --port b=18444 \
-  --base-url "https://127.0.0.1:$PORT/v1" --token-file /client-token | tee "$WORK/peer.json" | jq .
+  --base-url "https://127.0.0.1:$PORT/v1" --token-file /client-token >"$WORK/peer.json"; echo "exit $?"
+jq . "$WORK/peer.json"
 ```
 
-This starts both lanes, sends one streamed request with the OpenAI SDK, and stops the lanes. `"ok": true` means that lane `a` answered. While `b` is preferred, the command exits 1 and `lanes` shows one request on `b`: its checks are written for `a`.
+This starts both lanes, sends one streamed request with the OpenAI SDK, and stops the lanes. Exit 0 with `"ok": true` means that lane `a` answered. While `b` is preferred, the command exits 1 and `lanes` shows one request on `b`: its checks are written for `a`.
 
 To script a fault such as a refused lane `a`, or to use another client, keep the lanes up in the background instead (`fixtures/wire/README.md` lists the faults):
 
@@ -110,22 +128,59 @@ You can use your own upstream too. It must listen on those two addresses with th
 ### Receipt
 
 ```sh
-web "$DIR/keys/client-token" "/v1/receipts/$(jq -r '.sdk.x_telelem_rid[0]' "$WORK/peer.json")" | jq .
+RID=$(jq -r '.sdk.x_telelem_rid[0]' "$WORK/peer.json")
+call "$WORK/receipt.json" web "$DIR/keys/client-token" "/v1/receipts/$RID" && jq . "$WORK/receipt.json"
 ```
 
 A streamed response carries its request ID in the `x-telelem-rid` header.
 
+### Change the route
+
+The CLI, MCP and the web page change the same route with the same operator key, so a change made in one shows in the others. In each one:
+
+1. **Read** the route. Note its revision (`rev`).
+2. **Plan** the change against that revision. This writes nothing and returns a `plan_digest`.
+3. **Apply** the same change with that digest, once. The revision goes up by one, and requests that arrive later use it.
+
+`preferred` is the only setting that can change, to `a` or `b`. If the route changed after you read it, plan and apply give `conflict` and write nothing: start again from the read.
+
+**If an apply ends without a clear answer, do not repeat it.** That is so if `call` finds no usable answer, or if the answer's `error` is `apply_outcome_unknown`. Read the route and compare `last_plan_digest` with the digest you sent. If they are equal, the change was made. If not, it may still have been made and then replaced by a later one.
+
+The client key gets `denied` for all three operations. `docs/m2a-contracts.md` §4 has the digest format and every result.
+
 ### Route, from the CLI
 
+Read, then plan. Each answer is shown only after its transfer was checked:
+
 ```sh
-ops read '{"route_id":"chat"}'
-ops plan '{"route_id":"chat","expected_rev":1,"preferred":"b"}'
-ops apply '{"route_id":"chat","expected_rev":1,"preferred":"b","plan_digest":"..."}'   # from the plan
+A=$WORK/answer.json
+call "$A" ops read '{"route_id":"chat"}' && jq . "$A"
+REV=$(jq -er 'select(.ok).effective_revision.rev' "$A")
+
+CHANGE=$(jq -cn --argjson rev "$REV" '{route_id: "chat", expected_rev: $rev, preferred: "b"}')
+call "$A" ops plan "$CHANGE" && jq . "$A"
+DIGEST=$(jq -er 'select(.ok).plan_digest' "$A") || echo "no plan: do not apply" >&2
 ```
 
-`preferred` is the only setting that can change. A stale `expected_rev` gives `conflict`. If an apply ends without a clear answer, do not repeat it: read, then compare `last_plan_digest` with the digest you sent. `docs/m2a-contracts.md` §4 has the digest format and every result.
+If the plan is what you want, apply it once:
+
+```sh
+[[ -n $DIGEST ]] && APPLY=$(jq -ce --arg digest "$DIGEST" '. + {plan_digest: $digest}' <<<"$CHANGE") &&
+  call "$A" ops apply "$APPLY" && jq . "$A"
+```
+
+`"ok":true` means that the change was made. Without a clear answer, read back. This works for an apply over MCP too:
+
+```sh
+call "$A" ops read '{"route_id":"chat"}' && jq --arg sent "$DIGEST" \
+  'if .ok then {rev: .effective_revision.rev, sent_plan_is_last: (.last_plan_digest == $sent)} else . end' "$A"
+```
+
+The answer has `"ok":true`, or `"ok":false` with an `error`. `ops` prints the HTTP status on standard error. Its exit status is only about the transfer: a `conflict` or `denied` is also exit 0. Exit 2 or 69 means that nothing was sent, and exit 5 that the transfer was incomplete or its outcome is unknown.
 
 ### Route, over MCP
+
+The endpoint is `POST /v1/mcp`. It has three tools, `read_route`, `plan_route` and `apply_route`, which take the same fields as the CLI.
 
 ```sh
 mcp() { local message
@@ -136,12 +191,76 @@ mcp() { local message
     --header 'Accept: application/json, text/event-stream' --header 'MCP-Protocol-Version: 2026-07-28' \
     --header 'Mcp-Method: tools/call' --header "Mcp-Name: $1" --data-raw "$message"; }
 
-mcp read_route '{"route_id":"chat"}'
-mcp plan_route '{"route_id":"chat","expected_rev":1,"preferred":"b"}'
-KEY=$DIR/keys/client-token mcp read_route '{"route_id":"chat"}'   # denied
+A=$WORK/answer.json
+SHOW='.result.structuredContent // .'
+call "$A" mcp read_route '{"route_id":"chat"}' && jq "$SHOW" "$A"
+REV=$(jq -er '.result.structuredContent | select(.ok).effective_revision.rev' "$A")
+
+CHANGE=$(jq -cn --argjson rev "$REV" '{route_id: "chat", expected_rev: $rev, preferred: "a"}')
+call "$A" mcp plan_route "$CHANGE" && jq "$SHOW" "$A"
+DIGEST=$(jq -er '.result.structuredContent | select(.ok).plan_digest' "$A") || echo "no plan: do not apply" >&2
 ```
 
-`apply_route` takes the same fields as `ops apply`. There is no UI in this version.
+Then apply it once. If there is no clear answer, read back as for the CLI.
+
+```sh
+[[ -n $DIGEST ]] && APPLY=$(jq -ce --arg digest "$DIGEST" '. + {plan_digest: $digest}' <<<"$CHANGE") &&
+  call "$A" mcp apply_route "$APPLY" && jq "$SHOW" "$A"
+```
+
+The client key is denied:
+
+```sh
+KEY=$DIR/keys/client-token call "$A" mcp read_route '{"route_id":"chat"}' && jq "$SHOW" "$A"
+```
+
+`structuredContent` is the same JSON that the CLI prints. Without it, these commands show the whole answer: a message that is not a valid tool call has a JSON-RPC `error` instead of a `result`, and a refused key has only `{"error":"unauthenticated"}`.
+
+To use your own MCP client, run it in the gateway's network, as `join` does. It must speak protocol revision `2026-07-28`, trust only `$RUN/boot/fixture-ca.pem`, connect to `https://localhost:$PORT/v1/mcp` and send the operator key as a bearer token. The endpoint refuses a client that starts with `initialize` (an earlier revision), any request with an `Origin` header, and a message in which an object repeats a member name. `docs/m2a-contracts.md` §4 has a complete request.
+
+### Route, in a browser
+
+The page is `https://localhost:$PORT/v1/ui`, inside the gateway's network. To use it, you need a browser inside the gateway container's network. Do not publish a port or relay one to the host: other processes on the host could then reach the gateway. **This guide does not provide a driver for that browser yet,** so it does not show how to type and click in the page.
+
+**Do not type the operator key into a browser yet.** A browser that gets the key should trust only this run's CA, and this guide does not yet say how to set one up. The two checks below send no key.
+
+The first compares the page with its source in this checkout:
+
+```sh
+call "$WORK/ui.html" web /dev/null /v1/ui && cmp "$WORK/ui.html" lib/telelem/ops/ui.html && echo "same page"
+```
+
+The second loads it in Chromium, which does not know this run's CA. The option in `EXCEPTION` makes Chromium ignore certificate errors for this run's server key. It only adds that exception: Chromium still trusts all its usual CAs, so this is not a way to trust this run's certificate alone. It works only together with `--user-data-dir`.
+
+```sh
+SPKI=$(openssl x509 -in "$RUN/boot/downstream-cert.pem" -noout -pubkey |
+  openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
+EXCEPTION=--ignore-certificate-errors-spki-list=$SPKI
+```
+
+This loads the page in a container and prints it, nothing more:
+
+```sh
+BROWSER_IMG=mcr.microsoft.com/playwright:v1.52.0-noble   # pull it beforehand
+docker run --rm --init --pull never --log-driver none --network "container:$ID" --read-only \
+  --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --workdir /tmp \
+  --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env HOME=/tmp --entrypoint /bin/bash "$BROWSER_IMG" \
+  -c 'exec /ms-playwright/chromium-*/chrome-linux/chrome "$@"' chrome --headless --no-sandbox \
+  --disable-dev-shm-usage --user-data-dir=/tmp/profile "$EXCEPTION" --dump-dom "https://localhost:$PORT/v1/ui"
+```
+
+`--no-sandbox` is there because Chromium's own sandbox usually cannot start in such a container. Open nothing but this page with it.
+
+**What the page does,** for when there is a driver and a browser that trusts only this run's CA:
+
+1. Type `chat` as **Route ID** and the content of `$DIR/keys/operator-token` as **Key**. Do not let the browser save the key.
+2. Click **Open**. **Result** says `ok`, and the route's settings appear as text. **Effective revision**, **Revision digest** and **Last plan digest** are `rev`, `digest` and `last_plan_digest` in the CLI's answer.
+3. Choose a deployment under **Prefer** and click **Plan**. The page shows the proposed revision and the plan digest. Nothing is written yet.
+4. Click **Apply**. It sends exactly the plan shown, once. **Result** says `ok` and `Applied.`, and the page shows the new revision.
+
+The page never refreshes, plans again or retries by itself. After a `conflict` or another refusal of an apply, click **Open** again. With the client key, **Result** says `denied`. If the page says that the outcome is unknown, follow the rule above: open the route again and compare the digests.
+
+Close the browser before you stop the gateway.
 
 ## 4. Stop, and start again
 

@@ -94,7 +94,7 @@ A request refused before the handler gets the fixed `{"error":"..."}` body inste
 It speaks one protocol revision, [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), and of that only this subset:
 
 - One JSON-RPC request per `POST`, answered with one `application/json` object. Methods: `server/discover`, `tools/list`, `tools/call`. No handshake, session, SSE stream, notification or batch.
-- Each request carries `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method` and, for `tools/call`, `Mcp-Name`. They must equal the body's `params._meta["io.modelcontextprotocol/protocolVersion"]`, `method` and `params.name`. `_meta` also needs an `io.modelcontextprotocol/clientCapabilities` object.
+- Each request carries `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method` and, for `tools/call`, `Mcp-Name`. They must equal the body's `params._meta["io.modelcontextprotocol/protocolVersion"]`, `method` and `params.name`. A body in which any object repeats a member name is refused before that comparison. `_meta` also needs an `io.modelcontextprotocol/clientCapabilities` object.
 - Any `Origin` header is refused with 403, before authentication. Browser pages are not clients of this endpoint.
 
 ```http

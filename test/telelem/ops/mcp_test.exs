@@ -106,6 +106,40 @@ defmodule Telelem.Ops.MCPTest do
     end
   end
 
+  test "a repeated member name at any depth is refused before the headers are compared" do
+    call = %{"name" => "read_route", "arguments" => @read}
+    good = JSON.encode!(message("tools/call", call))
+    ok = headers("tools/call", "read_route")
+    version = ~s("io.modelcontextprotocol/protocolVersion":"#{@version}")
+
+    for {member, other} <- [
+          {~s("jsonrpc":"2.0"), ~s("jsonrpc":"2.0")},
+          {~s("id":1), ~s("id":2)},
+          {~s("method":"tools/call"), ~s("method":"tools/list")},
+          {~s("name":"read_route"), ~s("name":"apply_route")},
+          # The same name, written with an escape.
+          {~s("name":"read_route"), ~S("n\u0061me":"apply_route")},
+          {version, version},
+          {~s("route_id":"chat"), ~s("route_id":"other")}
+        ],
+        pair <- [member <> "," <> other, other <> "," <> member],
+        # Headers that match one reading of the body, and headers that match none.
+        headers <- [ok, headers("tools/list"), []] do
+      assert [before, rest] = String.split(good, member)
+      assert {400, reply} = handle(headers, before <> pair <> rest)
+      assert %{"error" => %{"code" => -32600, "message" => message}} = reply, pair
+      assert message =~ "repeats a member name"
+      refute Map.has_key?(reply, "id")
+    end
+
+    refute_received {:run, _}
+
+    # Control: the unchanged message, where two different objects each have a "name".
+    assert length(String.split(good, ~s("name":))) == 3
+    assert {200, _} = handle(ok, good)
+    assert_received {:run, ["read", ~s({"route_id":"chat"})]}
+  end
+
   test "version, metadata, headers, method and tool are checked before the handler" do
     call = %{"name" => "read_route", "arguments" => @read}
     ok = headers("tools/call", "read_route")

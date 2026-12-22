@@ -35,7 +35,7 @@
 #      (BootCheck.inputs_with_auth/1: summary, material, the validated Sandbox
 #      Bindings and the manifest's authentication choice, below), the first read of
 #      key material                                                               -> 5
-#      v2 only, next: this network namespace is loopback-only (loopback_only/2,
+#      v2 and v3, next: this network namespace is loopback-only (loopback_only/2,
 #      below), else network_not_loopback                                          -> 6
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
@@ -63,7 +63,8 @@
 #           step that the manifest's version selected in step 7:
 #             v1  io.bind.(material): in production a constant that ignores the
 #                 material, returns :ok and binds nothing. Only :ok is accepted;
-#             v2  io.rehearsal_bind.(material, composition's HTTP options): in production
+#             v2 and v3
+#                 io.rehearsal_bind.(material, composition's HTTP options): in production
 #                 rehearsal_bind/4, which is Telelem.Serve.Listener.start/4 with this same
 #                 gate (b) as the final check, behind a closed admission (below). That
 #                 gate runs again, in full, in the listen callback, right before the
@@ -88,10 +89,11 @@
 #      do not affect the decision. A stop, store exit or component exit that arrives
 #      during a G3 and bind step that both succeeded is caught here.
 #  15. "ready": the store is open under the lock and composed. v1: listener "none",
-#      serving "not_authorized". v2: listener "bound", listener_port (the port read back
-#      from the listener), serving "synthetic_rehearsal" (below). That write may block for
-#      any time ("Output", below), so v2 then makes the checks 14a to 14d again, with the
-#      same outcomes, and opens the admission only if all still pass. Then the
+#      serving "not_authorized". v2 and v3: listener "bound", listener_port (the port
+#      read back from the listener), serving "synthetic_rehearsal" (below). That write may
+#      block for any time ("Output", below), so with these two the checks 14a to 14d are
+#      made again, with the same outcomes, and only if all still pass does the admission
+#      open. Then the
 #      foreground loop (await/2): a stop -> the teardown -> "stopped"/"closed" -> exit
 #      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
 #      composition stop -> "store_down" -> exit 1; the DOWN of one of the
@@ -129,13 +131,13 @@
 # (step 15): the VM ends, with any open stream. An apply whose reply was lost, by that or
 # by a stop, may have been written: read back after the next start.
 #
-# Synthetic rehearsal. "synthetic_rehearsal" names what v2 is for: throwaway credentials
-# and synthetic data on container loopback. It grants nothing, it is not a serving
+# Synthetic rehearsal. "synthetic_rehearsal" names what v2 and v3 are for: throwaway
+# credentials and synthetic data on container loopback. It grants nothing, it is not a serving
 # authorization, and this VM cannot tell whether the data really is synthetic: that is
 # the operator's duty, and each run needs its own authorization.
 #
-# Admission (v2). The listener is bound before "ready", so its plug asks one cell first
-# (RouteStore.Foreground.Admission): closed until "ready" was written and everything was
+# Admission (v2 and v3). The listener is bound before "ready", so its plug asks one cell
+# first (RouteStore.Foreground.Admission): closed until "ready" was written and everything was
 # checked once more (step 15), then open, then ended for good by the SIGTERM handler
 # itself, before it queues the stop, or by any teardown, before the listener's stop. A
 # SIGTERM that comes first wins: the cell then never opens. While it is not open every
@@ -144,9 +146,9 @@
 # listener's bounded stop is its only limit. TLS handshakes and Bandit's own replies to
 # malformed HTTP are not requests here and are not gated.
 #
-# Network. launch runs this container with --network none and publishes no port. v2 checks
-# what this VM can see of that, before the store opens (loopback_only/2): `lo` is up and
-# every other interface is down. A bridged or host-network container has another
+# Network. launch runs this container with --network none and publishes no port. v2 and v3
+# check what this VM can see of that, before the store opens (loopback_only/2): `lo` is up
+# and every other interface is down. A bridged or host-network container has another
 # interface up, so it is refused, and without one a published port has nothing to forward
 # to. It is a check at one moment. It cannot see docker's own settings, or another
 # container that joined this network namespace: that one reaches the listener, as the
@@ -158,7 +160,7 @@
 # there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the
 # composition, the ready event, the foreground loop, any output or the store; a
 # refusal or skip before 13c never passes it on, and a refused bind result is
-# discarded for the fixed internal output. With v2 the listener's SNI holder process
+# discarded for the fixed internal output. With v2 or v3 the listener's SNI holder process
 # keeps it until the listener stops. This is scoping only: the bytes stay in
 # this VM's memory until garbage collected; nothing here zeroizes them or defeats VM
 # introspection. The step-7 Sandbox Bindings (deployment targets with the pinned
@@ -187,7 +189,7 @@
 # composition is stopped the same way (its result does not change store_down) and the
 # store is not closed. At most 3 x 1000 + 5000 ms.
 #
-# A listener in the ctx (step 13c; v2 only) is stopped before the
+# A listener in the ctx (step 13c; v2 and v3) is stopped before the
 # composition on each of these paths (Listener.stop/1, at most 1000 + 250 ms more, so
 # 9250 ms in all, under a 10 s host stop budget), with the same rule: its failure is
 # internal, except on store_down. A connection still draining after the 1000 ms (Thousand
@@ -200,7 +202,7 @@
 # close, the listen socket and the store lock released with the process. The runner
 # monitors that fence as one of the listener's exact monitors, as it does the process that
 # owns the listen socket, so the loss of either is the listener's loss above. There is no
-# fence without a listener, so none with v1: a runner lost there, or with v2 before the
+# fence without a listener, so none with v1: a runner lost there, or with v2 or v3 before the
 # bind step, leaves a VM that listens on nothing and still holds the store lock, and
 # recovery is manual (below).
 #
@@ -340,7 +342,7 @@ defmodule RouteStore.Foreground.Composition do
   #      canonical producer); the result must name exactly those;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
   #      @receipts_path (it pins the same receipts store): plug options that nothing
-  #      here runs a request through. Only the v2 bind step gives them to a listener (a
+  #      here runs a request through. Only the v2 and v3 bind step gives them to a listener (a
   #      request without an accepted credential gets :unauthenticated before any route or
   #      receipt read). The @client_subject principal can read its own tenant's receipts; the
   #      store answers another tenant's request as it does a missing one. Only with an
@@ -721,7 +723,7 @@ defmodule RouteStore.Foreground do
   @s_ifmt 0o170000
   @s_ifchr 0o020000
 
-  # The network check (v2 only): interface names, and each one's flags in hex.
+  # The network check (v2 and v3): interface names, and each one's flags in hex.
   @net_dev "/proc/self/net/dev"
   @net_class "/sys/class/net"
   @iff_up 0x1
@@ -848,7 +850,7 @@ defmodule RouteStore.Foreground do
   @doc false
   # The readiness decision and the "ready" write are adjacent: nothing runs between
   # ready_decision/2 returning {:publish, event} and the write. Returns :published only if
-  # the line was written (v2: and admit/2 found everything still live), else
+  # the line was written (v2 and v3: and admit/2 found everything still live), else
   # {:exit, status, outputs}.
   def publish(ctx, io) do
     case ready_decision(ctx, io) do
@@ -863,7 +865,7 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # v2 only: the write may have blocked for any time, so the whole lifecycle is checked
+  # v2 and v3: the write may have blocked for any time, so the whole lifecycle is checked
   # again, and only if everything still lives does admission open. A SIGTERM after this
   # check has ended the admission itself, so that it cannot open; its stop is queued for
   # the loop, as is the DOWN of anything lost after it.
@@ -1248,8 +1250,8 @@ defmodule RouteStore.Foreground do
     }
   end
 
-  # v2's "ready" (header, "Synthetic rehearsal"): the facts of the bound listener, and
-  # what it is for. Nothing in it says that serving is authorized.
+  # The "ready" of v2 and v3 (header, "Synthetic rehearsal"): the facts of the bound
+  # listener, and what it is for. Nothing in it says that serving is authorized.
   defp rehearsal_ready(ready, port) do
     Map.merge(ready, %{
       listener: "bound",
@@ -1654,7 +1656,7 @@ defmodule RouteStore.Foreground do
   defp no_bind(_material), do: :ok
 
   @doc false
-  # The v2 bind step (io.rehearsal_bind): the one-shot listener on 127.0.0.1 over exactly
+  # The v2 and v3 bind step (io.rehearsal_bind): the one-shot listener on 127.0.0.1 over exactly
   # the HTTP options that the composition built, served only while admission is open, with
   # gate as the final check that runs in the listen callback. Public for tests, whose VM is
   # not the artifact and cannot pass the full gate; real_io/4 passes io.gate itself.
