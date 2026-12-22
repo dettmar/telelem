@@ -173,11 +173,11 @@ class _Conn:
 
 
 class Lane:
-    def __init__(self, fixture: "WireFixture", name: str, host: str, fault: dict[str, Any]):
+    def __init__(self, fixture: "WireFixture", name: str, host: str, fault: dict[str, Any], port: int = 0):
         self.fx = fixture
         self.name = name
         self.host = host
-        self.port: int = 0
+        self.port = port  # 0: the first bind picks an ephemeral port, kept from then on
         self.default_fault = fault
         self.queue: list[dict[str, Any]] = []
         self.counters = _Counters()
@@ -194,7 +194,12 @@ class Lane:
         fam = socket.AF_INET6 if ":" in self.host else socket.AF_INET
         s = socket.socket(fam, socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((self.host, self.port))
+        try:
+            s.bind((self.host, self.port))
+        except OSError as e:
+            s.close()
+            e.add_note(f"telelem-wire: lane {self.name!r} could not bind {self.host} port {self.port}")
+            raise
         self.port = s.getsockname()[1]
         return s
 
@@ -204,18 +209,14 @@ class Lane:
         if listen == self.listening and self._lsock is not None:
             return
         self._close_listener()
-        s = self._bind()
+        s = self._lsock = self._bind()
         if listen:
             s.listen(128)
-            self._lsock = s
             self.listening = True
             self._stop_r, self._stop_w = os.pipe()
             self._acceptor = threading.Thread(target=self._accept_loop, args=(s, self._stop_r),
                                               name=f"wire-{self.name}-accept", daemon=True)
             self._acceptor.start()
-        else:
-            self._lsock = s
-            self.listening = False
 
     def _close_listener(self) -> None:
         if self._acceptor is not None:
@@ -272,7 +273,12 @@ class Lane:
 
 
 class WireFixture:
-    """In-process fixture. Use as a context manager or call start()/stop().
+    """In-process fixture. Use as a context manager or call start()/stop(). Make a new one
+    after stop() or a failed start().
+
+    ``ports`` maps lane names to fixed ports; other lanes get an ephemeral one. A port that is
+    taken makes start() raise. ``trust_dir`` holds a caller-owned ca.pem, server.pem and
+    server.key: they are only read, never changed or deleted, and ``key_type`` is unused.
 
     >>> with WireFixture(faults={"a": "refuse"}) as fx:
     ...     fx.lane("b").base_url, fx.ca_file
@@ -287,6 +293,8 @@ class WireFixture:
         key_type: str = "ec",
         max_hold: float = 60.0,
         request_timeout: float = 30.0,
+        ports: dict[str, int] | None = None,
+        trust_dir: str | os.PathLike[str] | None = None,
     ):
         names = list(lanes)
         if len(set(names)) != len(names) or not names:
@@ -295,6 +303,16 @@ class WireFixture:
         unknown = set(faults) - set(names)
         if unknown:
             raise ValueError(f"faults for unknown lanes: {sorted(unknown)}")
+        ports = ports or {}
+        unknown = set(ports) - set(names)
+        if unknown:
+            raise ValueError(f"ports for unknown lanes: {sorted(unknown)}")
+        if any(type(p) is not int or not 1 <= p <= 65535 for p in ports.values()):
+            raise ValueError("lane ports must be integers from 1 to 65535")
+        if len(set(ports.values())) != len(ports):  # bind() alone would let two "refuse" lanes share one
+            raise ValueError("lane ports must be distinct")
+        if state_dir is not None and trust_dir is not None:
+            raise ValueError("state_dir (generated trust) and trust_dir (supplied trust) are exclusive")
         if not (host.startswith("127.") or host in ("::1", "localhost")):
             raise ValueError("wire fixture binds loopback only")
         self.host = "127.0.0.1" if host == "localhost" else host
@@ -310,10 +328,11 @@ class WireFixture:
         self._shutdown = False
         self._own_state_dir = state_dir is None
         self._state_dir = Path(state_dir) if state_dir else None
+        self._trust_dir = Path(trust_dir) if trust_dir is not None else None
         self.trust: certs.TrustFiles | None = None
         self._ssl: ssl.SSLContext | None = None
         self.lanes: dict[str, Lane] = {
-            n: Lane(self, n, self.host, _coerce_spec(faults.get(n, "valid"))) for n in names
+            n: Lane(self, n, self.host, _coerce_spec(faults.get(n, "valid")), ports.get(n, 0)) for n in names
         }
         self.started = False
 
@@ -321,18 +340,26 @@ class WireFixture:
     def start(self) -> "WireFixture":
         if self.started:
             return self
-        if self._state_dir is None:
-            self._state_dir = Path(tempfile.mkdtemp(prefix="telelem-wire-"))
-        os.chmod(self._state_dir, 0o700)
-        self.trust = certs.generate(self._state_dir, self.key_type)
+        if self._trust_dir is not None:
+            self.trust = certs.load(self._trust_dir)
+        else:
+            if self._state_dir is None:
+                self._state_dir = Path(tempfile.mkdtemp(prefix="telelem-wire-"))
+            os.chmod(self._state_dir, 0o700)
+            self.trust = certs.generate(self._state_dir, self.key_type)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(self.trust.cert_file, self.trust.key_file)
         ctx.set_alpn_protocols(["http/1.1"])
         self._ssl = ctx
-        for lane in self.lanes.values():
-            lane.apply_listener(lane.default_fault["kind"] != "refuse")
-        self.started = True
+        self.started = True  # from here on stop() has something to undo
+        try:
+            # Fixed ports first, so that no ephemeral lane can be given one of them.
+            for lane in sorted(self.lanes.values(), key=lambda ln: ln.port == 0):
+                lane.apply_listener(lane.default_fault["kind"] != "refuse")
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def stop(self) -> None:
@@ -354,7 +381,7 @@ class WireFixture:
                 c.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        if self.trust is not None:
+        if self.trust is not None and self._trust_dir is None:  # supplied trust is the caller's
             if self._own_state_dir:
                 shutil.rmtree(self._state_dir, ignore_errors=True)
             else:
@@ -384,7 +411,7 @@ class WireFixture:
                 "pid": os.getpid(),
                 "ca_file": self.ca_file,
                 "ca_sha256": self.trust.ca_fingerprint_sha256 if self.trust else None,
-                "state_dir": str(self._state_dir),
+                "state_dir": None if self._state_dir is None else str(self._state_dir),
                 "lanes": {n: l.info() for n, l in self.lanes.items()},
                 "fault_kinds": list(FAULT_KINDS),
             }
