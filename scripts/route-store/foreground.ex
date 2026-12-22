@@ -388,10 +388,14 @@ defmodule RouteStore.Foreground.Composition do
   @receipts_path "/v1/receipts"
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
-  # One unit per attempt and one in all. A refused primary gives its unit back, so its
-  # backup fits; a dispatched attempt keeps it, also across an authority restart, so this
-  # VM dispatches at most once.
-  @units 1
+  # The fixed dispatch budget: @units in all for this VM's life, @request_units for each
+  # attempt. A refused primary gives its unit back, so its backup fits. A dispatched
+  # attempt keeps it whatever its outcome, also across an authority restart: nothing here
+  # settles, reconciles or refunds it. So this VM dispatches at most @units times; then
+  # every request is refused at admission (503), with nothing sent upstream. Volatile: a
+  # new VM starts with all of it and knows nothing of an earlier one's exposure.
+  @units 512
+  @request_units 1
   # Telelem.Instance's own defaults, stated because the foreground relies on them.
   @authority_restarts 3
   @authority_restart_s 5
@@ -545,7 +549,7 @@ defmodule RouteStore.Foreground.Composition do
       authority: handle,
       store: rcpt,
       tree: root,
-      units: @units,
+      units: @request_units,
       limits: Limits.new(),
       coordinator_ms: 5_000,
       grace_ms: 5_000,
