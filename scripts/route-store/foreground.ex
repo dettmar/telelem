@@ -25,9 +25,10 @@
 #      code was loaded.                                                            -> 6
 #   5. trusted store directory                                                     -> 2
 #   6. L1: this OS process holds the store lock (RouteStore.StoreLock)             -> 4
-#   7. env, resolver, mounts (BootCheck profile :artifact), then the stderr sink
-#      (stderr_sink/2: this VM's open fd 2 is the null device by stat, not by name;
-#      refusal stderr_unexpected on stdout only), then, at once, the boot inputs
+#   7. env, resolver, mounts (BootCheck profile :artifact), then the output sinks: this
+#      VM's open fd 2 (stderr_sink/2), then fd 1 (stdout_sink/3), are the null device by
+#      stat, not by name, and the event channel ("Output", below) is open (refusals
+#      stderr_unexpected and stdout_unexpected, as events only), then the boot inputs
 #      (BootCheck.inputs_with_auth/1: summary, material, the validated Sandbox
 #      Bindings and the manifest's authentication choice, below), the first read of
 #      key material                                                               -> 5
@@ -74,7 +75,8 @@
 #           or a pinned pid not alive) -> the teardown, then internal, exit 1;
 #        d. a stop pending -> no "ready"; the teardown, and only if it returned :ok
 #           "stopped" with store "closed", exit 0 (else exit 1, no "stopped");
-#        e. otherwise "ready" is written next.
+#        e. otherwise "ready" is written next. If that write fails: the teardown, then
+#           internal, exit 1.
 #      Other messages, including DOWNs of other monitors, are left in the mailbox and
 #      do not affect the decision. A stop, store exit or component exit that arrives
 #      during a G3 and bind step that both returned :ok is caught here.
@@ -167,16 +169,31 @@
 #
 # Exit status: 0 stopped; 2 usage or store-directory contract; 3 store refused; 4 lock
 # not held; 5 boot check refused (op "boot"); 6 runtime refused (op "runtime"); 1
-# internal, or, only with a listener, runner loss (above; no event). Exit 0 is never
-# readiness: a SIGTERM before the handler swap goes to OTP's default handler
-# (init:stop) and the VM may exit 0 with no event at all. Only the
+# internal, or, only with a listener, runner loss (above; no event). A stop whose
+# "stopped" could not be written is exit 1, not 0; any other status is kept without its
+# event. Exit 0 is never readiness: a SIGTERM before the handler swap goes to OTP's
+# default handler (init:stop) and the VM may exit 0 with no event at all. Only the
 # "ready" event means ready, and it does not authorize serving. A boot that never
 # reaches main/1 is not bounded here; the caller needs its own startup deadline.
-# Output is fixed: JSON events with closed-set codes and digests on stdout, fixed
-# "route-store:" lines on stderr. Under artifact_entry.sh stderr is /dev/null (its
-# step 5, checked again at step 7), so those lines are not forwarded: the usage,
-# store-directory and lock refusals (exit 2, 2, 4), which have no stdout event, are
-# then visible only as their exit status.
+#
+# Output. Fixed: JSON events with closed-set codes and digests, and fixed "route-store:"
+# lines on stderr. artifact_entry.sh (its step 5) makes fds 1 and 2 /dev/null before this
+# VM starts and keeps the container's stdout, a pipe, only as fd 3: the event channel. So
+# what writes to standard output or error stays in the container: IO, Logger,
+# erlang:display, the emulator's own messages, a NIF's printf. "stdout" elsewhere in this
+# file means that channel. The runner opens it once (open_events/1) and is its only
+# writer (write/2): one synchronous raw :file.write per event, of one complete line of at
+# most PIPE_BUF bytes including its newline. The kernel puts such a line into the pipe
+# whole or not at all. There is no queued delivery, and no retry after a reported failure.
+# So :ok means that the whole line is in the pipe (not that anyone read it), and an error
+# means that none of it is or will be; the channel is then closed for good, so no later
+# event follows a failed one.
+# Limits: a full pipe whose reader is alive but does not read blocks the runner in that
+# write, with no deadline, and a stop waits with it. (This entry writes at most two events,
+# and a pipe normally holds 64 KiB.) Not covered: code in this VM that writes to fd 3 on
+# purpose, or a native fault that does. The stderr lines are not forwarded: the usage,
+# store-directory and lock refusals (exit 2, 2, 4), which have no event, are visible only
+# as their exit status.
 
 defmodule RouteStore.Foreground.Signals do
   @moduledoc false
@@ -563,8 +580,15 @@ defmodule RouteStore.Foreground do
   @erts "16.4.0.7"
   @home "/nonexistent"
 
-  # The stderr sink (step 7): this VM's fd 2 must be the Linux null device, 1:3
+  # The event channel (header, "Output"): the container's stdout, as artifact_entry.sh
+  # hands it over. A line of at most @max_line bytes (Linux PIPE_BUF) is atomic in a pipe.
+  @events_path "/proc/self/fd/3"
+  @max_line 4096
+  @s_ififo 0o010000
+
+  # The output sinks (step 7): this VM's fds 1 and 2 must be the Linux null device, 1:3
   # (st_rdev as the kernel encodes it: minor & 0xff | major << 8), a character device.
+  @stdout_fd "/proc/self/fd/1"
   @stderr_fd "/proc/self/fd/2"
   @null_dev "/dev/null"
   @null_rdev 0x103
@@ -618,18 +642,21 @@ defmodule RouteStore.Foreground do
   end
 
   defp runner(args) do
+    events = open_events(@events_path)
+    write = &write(events, &1)
+
     try do
       case wait_started(@wait_polls) do
         :ok ->
           install_signals(self())
-          io = real_io(args)
+          io = real_io(args, events, write)
           finish(sequence(io), io)
 
         :timeout ->
-          finish({:exit, 6, runtime_refusal([:boot_not_started])}, nil)
+          finish({:exit, 6, runtime_refusal([:boot_not_started])}, %{write: write})
       end
     catch
-      _, _ -> finish({:exit, 1, internal()}, nil)
+      _, _ -> finish({:exit, 1, internal()}, %{write: write})
     end
   end
 
@@ -662,21 +689,35 @@ defmodule RouteStore.Foreground do
     :ok
   end
 
-  defp finish({:exit, status, out}, _io) do
-    write(out)
-    halt(status)
+  # write never raises, so the halt always follows.
+  defp finish({:exit, status, out}, io), do: status |> exit_status(io.write.(out)) |> halt()
+
+  defp finish({:opened, ctx}, io) do
+    case publish(ctx, io) do
+      :published -> loop(ctx, io)
+      other -> finish(other, io)
+    end
   end
 
+  @doc false
+  # Exit 0 is only for a "stopped" that was written.
+  def exit_status(0, written) when written != :ok, do: 1
+  def exit_status(status, _written), do: status
+
+  @doc false
   # The readiness decision and the "ready" write are adjacent: nothing runs between
-  # ready_decision/2 returning {:publish, event} and the write.
-  defp finish({:opened, ctx}, io) do
+  # ready_decision/2 returning {:publish, event} and the write. Returns :published only if
+  # the line was written, else {:exit, status, outputs}.
+  def publish(ctx, io) do
     case ready_decision(ctx, io) do
       {:publish, event} ->
-        write([{:stdout, event}])
-        loop(ctx, io)
+        case io.write.([{:stdout, event}]) do
+          :ok -> :published
+          _ -> torn_then(io, ctx, {:exit, 1, internal()})
+        end
 
-      other ->
-        finish(other, io)
+      decided ->
+        decided
     end
   end
 
@@ -949,9 +990,9 @@ defmodule RouteStore.Foreground do
        when is_binary(d) and byte_size(d) == 32,
        do: {:ok, summary, material, bindings, {:bearer_sha256, d}}
 
-  # A refused stderr sink writes nothing to that stderr: the event on stdout only.
-  defp boot({:error, :stderr_unexpected}),
-    do: {:exit, 5, [{:stdout, %{event: "error", op: "boot", reason: "stderr_unexpected"}}]}
+  # A refused output sink writes nothing to stderr: the event only.
+  defp boot({:error, code}) when code in [:stderr_unexpected, :stdout_unexpected],
+    do: {:exit, 5, [{:stdout, %{event: "error", op: "boot", reason: Atom.to_string(code)}}]}
 
   defp boot({:error, code}) when is_atom(code) do
     if code in BootCheck.codes() do
@@ -1153,7 +1194,7 @@ defmodule RouteStore.Foreground do
 
   ## the real VM (not exercised by unit tests) -----------------------------------------------
 
-  defp real_io(args) do
+  defp real_io(args, events, write) do
     parsed = parse_args(args)
 
     opts =
@@ -1172,7 +1213,8 @@ defmodule RouteStore.Foreground do
       artifact_ok: fn -> artifact_ok(opts, rel) end,
       trusted_dir: &trusted_dir/0,
       lock: fn -> StoreLock.held(@store_dir) end,
-      boot: fn -> real_boot_checks(opts) end,
+      boot: fn -> real_boot_checks(opts, events) end,
+      write: write,
       pending_stop: &pending_stop/0,
       pending_down: &pending_down?/2,
       alive: &Process.alive?/1,
@@ -1306,10 +1348,11 @@ defmodule RouteStore.Foreground do
   end
 
   # Step 7 with the production checks (boot_checks/1 fixes their order).
-  defp real_boot_checks(opts) do
+  defp real_boot_checks(opts, events) do
     boot_checks(%{
       pre: &pre_boot_checks/0,
       stderr: fn -> stderr_sink(@stderr_fd, @null_dev) end,
+      stdout: fn -> stdout_sink(@stdout_fd, @null_dev, events) end,
       inputs: fn ->
         BootCheck.inputs_with_auth(
           sandbox_root: @sandbox_root,
@@ -1323,13 +1366,14 @@ defmodule RouteStore.Foreground do
   end
 
   @doc false
-  # Step 7's order: env, resolver and mounts (pre), then the stderr sink, then, only if
-  # both returned exactly :ok and with nothing in between, the boot inputs: the first
+  # Step 7's order: env, resolver and mounts (pre), then the stderr and stdout sinks, then,
+  # only if all returned exactly :ok and with nothing in between, the boot inputs: the first
   # read of key material. The first refusal is returned as is; inputs is then never
   # called.
-  def boot_checks(%{pre: pre, stderr: stderr, inputs: inputs}) do
+  def boot_checks(%{pre: pre, stderr: stderr, stdout: stdout, inputs: inputs}) do
     with :ok <- pre.(),
-         :ok <- stderr.() do
+         :ok <- stderr.(),
+         :ok <- stdout.() do
       inputs.()
     end
   end
@@ -1361,6 +1405,16 @@ defmodule RouteStore.Foreground do
     else
       _ -> {:error, :stderr_unexpected}
     end
+  end
+
+  @doc false
+  # The stdout sink (step 7, header): :ok only if fd_path (in production /proc/self/fd/1)
+  # passes the same check as stderr's and the event channel is open (open_events/1: a
+  # pipe). Else {:error, :stdout_unexpected}.
+  def stdout_sink(fd_path, null_path, events) do
+    if events != nil and stderr_sink(fd_path, null_path) == :ok,
+      do: :ok,
+      else: {:error, :stdout_unexpected}
   end
 
   # Erlang's file_info: mode is st_mode (type bits included), minor_device is st_rdev.
@@ -1415,11 +1469,74 @@ defmodule RouteStore.Foreground do
   defp expect(true, _), do: :ok
   defp expect(_, code), do: {:error, code}
 
-  defp write(out) do
-    Enum.each(out, fn
-      {:stdout, map} -> IO.puts(JSON.encode!(map))
-      {:stderr, text} -> IO.puts(:stderr, "route-store: " <> text)
-    end)
+  @doc false
+  # Opens the event channel (header, "Output") for appending, in the process that will
+  # write to it. The open file itself, not its name, must be a pipe. Else nil.
+  def open_events(path) do
+    case :file.open(path, [:raw, :binary, :append]) do
+      {:ok, events} -> pipe_or_close(events)
+      _ -> nil
+    end
+  catch
+    _, _ -> nil
+  end
+
+  defp pipe_or_close(events) do
+    with {:ok, info} <- :file.read_file_info(events, time: :posix),
+         %File.Stat{mode: mode} when is_integer(mode) <- File.Stat.from_record(info),
+         true <- Bitwise.band(mode, @s_ifmt) == @s_ififo do
+      events
+    else
+      _ ->
+        close_events(events)
+        nil
+    end
+  end
+
+  defp close_events(nil), do: :ok
+
+  defp close_events(events) do
+    _ = :file.close(events)
+    :ok
+  end
+
+  @doc false
+  def max_line, do: @max_line
+
+  @doc false
+  # Writes the fixed outputs in order: events to the channel, one line each, and
+  # "route-store:" lines to stderr. :ok only if every event was written. After the first
+  # event that was not, the channel is closed and nothing more goes to it, now or in a
+  # later call. Never raises.
+  def write(events, out) do
+    for {:stderr, text} <- out, do: stderr_line(text)
+    lines = for {:stdout, map} <- out, do: JSON.encode!(map) <> "\n"
+    if Enum.all?(lines, &(event(events, &1) == :ok)), do: :ok, else: :error
+  catch
+    _, _ ->
+      close_events(events)
+      :error
+  end
+
+  defp event(nil, _line), do: :error
+
+  # One synchronous raw :file.write of the complete line: no queued delivery, and no retry
+  # after a reported failure. A closed channel answers with an error.
+  defp event(events, line) do
+    with true <- byte_size(line) <= @max_line,
+         :ok <- :file.write(events, line) do
+      :ok
+    else
+      _ ->
+        close_events(events)
+        :error
+    end
+  end
+
+  defp stderr_line(text) do
+    IO.puts(:stderr, "route-store: " <> text)
+  catch
+    _, _ -> :error
   end
 
   defp halt(status), do: System.halt(status)

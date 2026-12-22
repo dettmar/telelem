@@ -76,7 +76,8 @@ defmodule RouteStore.ForegroundTest do
     store_stop: 1,
     compose: 1,
     comp_stop: 1,
-    comp_lost: 1
+    comp_lost: 1,
+    write: 1
   }
 
   defp io(over \\ %{}) do
@@ -98,6 +99,7 @@ defmodule RouteStore.ForegroundTest do
       compose: {:ok, comp()},
       comp_stop: :ok,
       comp_lost: false,
+      write: :ok,
       os_pid: "1",
       pending_down: &F.pending_down?/2,
       alive: true
@@ -267,9 +269,11 @@ defmodule RouteStore.ForegroundTest do
     # A refused stderr sink: the fixed event on stdout only, nothing for that stderr.
     {{:exit, 5, out}, _} = refused(%{boot: {:error, :stderr_unexpected}})
     assert out == [{:stdout, %{event: "error", op: "boot", reason: "stderr_unexpected"}}]
+    {{:exit, 5, out}, _} = refused(%{boot: {:error, :stdout_unexpected}})
+    assert out == [{:stdout, %{event: "error", op: "boot", reason: "stdout_unexpected"}}]
   end
 
-  ## step 7's order: the stderr sink last, immediately before the key material ---------
+  ## step 7's order: the output sinks last, immediately before the key material --------
 
   defp step(name, result) do
     me = self()
@@ -288,13 +292,26 @@ defmodule RouteStore.ForegroundTest do
     end
   end
 
-  defp boot_steps(pre, stderr, inputs),
-    do: %{pre: step(:pre, pre), stderr: step(:stderr, stderr), inputs: step(:inputs, inputs)}
+  defp boot_steps(pre, stderr, inputs, stdout \\ :ok) do
+    %{
+      pre: step(:pre, pre),
+      stderr: step(:stderr, stderr),
+      stdout: step(:stdout, stdout),
+      inputs: step(:inputs, inputs)
+    }
+  end
 
-  test "boot_checks: env/resolver/mounts, then the stderr sink, then the inputs, once each" do
+  test "boot_checks: env/resolver/mounts, then both output sinks, then the inputs, once each" do
     ok = {:ok, @summary, @material, @bindings, :deny_all}
     assert F.boot_checks(boot_steps(:ok, :ok, ok)) == ok
-    assert steps() == [:pre, :stderr, :inputs]
+    assert steps() == [:pre, :stderr, :stdout, :inputs]
+  end
+
+  test "boot_checks: only exactly :ok from the stdout sink reaches the inputs" do
+    for other <- [{:error, :stdout_unexpected}, nil, true, {:ok, :x}, :error] do
+      assert F.boot_checks(boot_steps(:ok, :ok, :never, other)) == other
+      assert steps() == [:pre, :stderr, :stdout]
+    end
   end
 
   test "boot_checks: a refused stderr sink never reaches the inputs (no material read)" do
@@ -318,17 +335,19 @@ defmodule RouteStore.ForegroundTest do
     end
   end
 
-  test "the production step 7 wires the sink between the mounts and the inputs" do
+  test "the production step 7 wires both sinks between the mounts and the inputs" do
     src = File.read!(Path.expand("../../scripts/route-store/foreground.ex", __DIR__))
 
     [prod] =
-      Regex.run(~r/^  defp real_boot_checks\(opts\) do\n.*?^  end\n/ms, src)
+      Regex.run(~r/^  defp real_boot_checks\(opts, events\) do\n.*?^  end\n/ms, src)
 
-    assert src =~ ~s|      boot: fn -> real_boot_checks(opts) end,\n|
+    assert src =~ ~s|      boot: fn -> real_boot_checks(opts, events) end,\n      write: write,\n|
     assert prod =~ ~s|    boot_checks(%{\n|
     assert prod =~ ~s|pre: &pre_boot_checks/0,|
     assert prod =~ ~s|stderr: fn -> stderr_sink(@stderr_fd, @null_dev) end,|
+    assert prod =~ ~s|stdout: fn -> stdout_sink(@stdout_fd, @null_dev, events) end,|
     assert prod =~ ~s|BootCheck.inputs_with_auth(|
+    assert src =~ ~s|@stdout_fd "/proc/self/fd/1"|
     assert src =~ ~s|@stderr_fd "/proc/self/fd/2"|
     assert src =~ ~s|@null_dev "/dev/null"|
     # The inputs are read nowhere else in this file.
@@ -428,6 +447,71 @@ defmodule RouteStore.ForegroundTest do
     send(self(), {:stop, :sigterm})
     assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.ready_decision(ctx, io)
     assert calls() == [:pending_down, :alive, :comp_stop]
+  end
+
+  ## the "ready" write -------------------------------------------------------------------
+
+  test "publish: the decision, then the one write; published only if it was written" do
+    {ctx, io} = opened(%{})
+    assert F.publish(ctx, io) == :published
+    assert calls() == @publish ++ [:write]
+
+    # Not written: the teardown, then internal, whatever the closes returned.
+    for failed <- [:error, nil], over <- [%{}, %{comp_stop: :error}, %{store_stop: :error}] do
+      {ctx, io} = opened(Map.put(over, :write, failed))
+      assert F.publish(ctx, io) == {:exit, 1, @internal}
+      assert calls() == @publish ++ [:write | @teardown]
+    end
+
+    # Decided otherwise: nothing is written as "ready".
+    {ctx, io} = opened(%{pending_stop: &F.pending_stop/0})
+    send(self(), {:stop, :sigterm})
+    assert {:exit, 0, [{:stdout, %{event: "stopped"}}]} = F.publish(ctx, io)
+    assert calls() == @publish ++ @teardown
+  end
+
+  test "exit 0 needs its written event; other statuses keep theirs" do
+    assert F.exit_status(0, :ok) == 0
+    assert F.exit_status(0, :error) == 1
+    for s <- 1..6, w <- [:ok, :error], do: assert(F.exit_status(s, w) == s)
+  end
+
+  # 64-byte IDs and 16 targets are the most that Sandbox.Id and Sandbox.Bindings accept.
+  test "the longest events fit in one atomic line" do
+    id = fn n -> String.pad_leading("#{n}", 64, "x") end
+    [a, b | _] = targets = Enum.map(1..16, id)
+
+    summary = %{
+      manifest_sha256: @b,
+      tenant_id: id.(0),
+      deployments: targets,
+      fixture_ca_sha256: @b,
+      downstream_cert_sha256: @b
+    }
+
+    revision =
+      Revision.new!(%{
+        route_id: id.(0),
+        rev: 9_007_199_254_740_991,
+        deployments: [a, b],
+        preferred: a,
+        fallback_on_refusal: false,
+        deadline_ms: 5000,
+        max_attempts: 2
+      })
+
+    io =
+      io(%{
+        args: {:ok, %{@opts | tenant: id.(0), route: id.(0)}},
+        boot: {:ok, summary, @material, @bindings, :deny_all},
+        store_fetch: {:ok, %{revision: revision, last_plan_digest: @b}}
+      })
+
+    {:opened, %{ready: ready}} = F.sequence(io)
+    codes = Enum.map(F.runtime_codes(), &Atom.to_string/1)
+    refusal = %{event: "error", op: "runtime", reason: hd(codes), codes: codes}
+
+    for event <- [ready, refusal], do: assert(byte_size(JSON.encode!(event)) + 1 <= F.max_line())
   end
 
   test "unrelated monitor events neither block nor change the decision and stay queued" do

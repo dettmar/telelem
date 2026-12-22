@@ -131,13 +131,15 @@
 # The container command is `/bin/sh /opt/route-store/artifact_entry.sh TENANT ROUTE
 # BOOT_SHA256 ARTIFACT_SHA256 COMMIT`, which repeats the mount, env, resolver and
 # artifact checks before erl (refusal: exit 5, "route-store: boot refused: entry_*").
-# Its last step points the container's stderr at /dev/null before it execs the lock
-# wrapper: from then on the wrapper's "with-route-store-lock:" lines and the VM's
+# Its last step points fds 1 and 2 at /dev/null before it execs the lock wrapper and
+# keeps the container's stdout only as fd 3, to which the VM writes its fixed JSON events
+# and nothing else. From then on the wrapper's "with-route-store-lock:" lines and the VM's
 # "route-store:" lines are not forwarded, so this mode's wrapper and VM refusals show
-# only as their exit status and stdout event (if any). The VM re-checks that its fd 2
-# is the null device before it reads key material (else exit 5, stdout reason
-# stderr_unexpected). Stdout, the exit statuses and serving authorization are unchanged
-# by this.
+# only as their exit status and stdout event (if any). The VM re-checks that its fds 1
+# and 2 are the null device, and that fd 3 is a pipe, before it reads key material (else
+# exit 5, stdout reason stdout_unexpected or stderr_unexpected; without a usable fd 3, the
+# exit status only). If the reader of stdout is gone, an event cannot be written: a failed
+# "ready" ends the run with exit 1, and so does a failed "stopped".
 #
 # boot-artifact readiness and limits:
 #   - The only readiness signal is the JSON "ready" event on stdout. It means "store

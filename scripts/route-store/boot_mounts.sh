@@ -17,7 +17,8 @@
 #
 # rs_mounts runs only shell builtins (read, case, set, [, printf), so no program from
 # the container's filesystem runs before the mount boundary is known. rs_env_exact,
-# rs_artifact, rs_null_dev and rs_stderr_sink (end of file; artifact_entry.sh only)
+# rs_artifact, rs_null_dev, rs_stdout_sink and rs_stderr_sink (end of file;
+# artifact_entry.sh only)
 # run fixed /usr/bin programs and may be called only after rs_mounts passed. Mounts
 # cannot change
 # after the check: the container has no capabilities, and every mount must show no
@@ -258,6 +259,24 @@ rs_null_dev() {
   { [ -c "$1" ] && [ ! -L "$1" ]; } || return 1
   _rs_r=$(LC_ALL=C /usr/bin/stat -c '%t:%T' -- "$1" 2>&- 9>&-) || return 1
   [ "$_rs_r" = "1:3" ]
+}
+
+# rs_stdout_sink NULL: move this shell's fd 1, which must be a pipe, to fd 3 and point fd 1
+# at NULL (artifact_entry.sh: /dev/null, just before rs_stderr_sink), so that only what
+# writes to fd 3 on purpose reaches the original stdout. 0 once both hold; 1 if fd 1 is
+# not a pipe, NULL fails rs_null_dev or a redirection fails. As in rs_stderr_sink, fd 2 is
+# held on fd 9 and closed meanwhile, so no diagnostic of a failed step is written, and is
+# restored in both cases. On 1, fd 3 is closed and the caller's one fixed refusal line, on
+# fd 2, is the only output.
+rs_stdout_sink() {
+  command exec 9>&2 2>&- || return 1
+  if [ -p /proc/self/fd/1 ] && rs_null_dev "$1" && command exec 3>&1 &&
+    command exec 1>"$1"; then
+    command exec 2>&9 9>&-
+    return 0
+  fi
+  command exec 2>&9 9>&- 3>&-
+  return 1
 }
 
 # rs_stderr_sink NULL: point this shell's fd 2 at NULL (artifact_entry.sh: /dev/null,
