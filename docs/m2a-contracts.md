@@ -89,7 +89,31 @@ Hash the compact UTF-8 JSON array `["telelem.ops.route_plan/1",tenant_id,route_i
 
 A request refused before the handler gets the fixed `{"error":"..."}` body instead, including 401 for a missing or refused credential. If the handler fails in any undocumented way, or its answer cannot be sent, the connection is aborted without a status, because an apply may already have committed. The gateway never retries. After a 504, or any missing or incomplete response to an apply, read back and compare `last_plan_digest` as above.
 
-The one editable field is `preferred`; other controls remain fixed in this slice. CLI/JSON first. MCP and the single-field UI wait for day two and may not be dropped to hit the timebox.
+**MCP endpoint (opt-in, off by default).** `Telelem.Serve.HTTP` with `mcp: "/v1/mcp"` accepts `POST /v1/mcp` on the same listener, with the same bearer check, store context, 4096-byte body bound (here the whole message) and abort rules. The v3 composition enables it together with `/v1/ops`. It offers three tools, `plan_route`, `apply_route` and `read_route`, whose arguments are the CLI request fields; each call runs the JSON CLI adapter once.
+
+It speaks one protocol revision, [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), and of that only this subset:
+
+- One JSON-RPC request per `POST`, answered with one `application/json` object. Methods: `server/discover`, `tools/list`, `tools/call`. No handshake, session, SSE stream, notification or batch.
+- Each request carries `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method` and, for `tools/call`, `Mcp-Name`. They must equal the body's `params._meta["io.modelcontextprotocol/protocolVersion"]`, `method` and `params.name`. `_meta` also needs an `io.modelcontextprotocol/clientCapabilities` object.
+- Any `Origin` header is refused with 403, before authentication. Browser pages are not clients of this endpoint.
+
+```http
+POST /v1/mcp HTTP/1.1
+Host: localhost
+Authorization: Bearer <operator token>
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: read_route
+Content-Length: <n>
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_route","arguments":{"route_id":"chat"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+Every tool call that reaches the handler is answered with 200, whatever its outcome. The result holds the CLI adapter's JSON unchanged as its one text item, the same object as `structuredContent`, and `isError: true` unless that JSON has `"ok":true`. So a denial is `"error":"denied"` in a tool result, not a 403, and an unknown apply outcome is `"error":"apply_outcome_unknown"`, not a 504. A malformed message, another protocol version or an unknown tool is a JSON-RPC error with 400, and an unknown method one with 404; none of them reached the handler. As with `/v1/ops`, read back after an unknown outcome or a missing or incomplete reply to an apply. Two parts of the MCP revision are deliberately absent: its OAuth framework, which is optional, and the rate limit it requires for tool calls.
+
+The one editable field is `preferred`; other controls remain fixed in this slice. The single-field UI is still to come and may not be dropped to hit the timebox.
 
 ## First assignments and ownership
 

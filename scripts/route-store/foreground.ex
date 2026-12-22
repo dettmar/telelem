@@ -115,11 +115,12 @@
 # Manifest version. It alone selects these things, together: v1 refuses every credential
 # and binds nothing; v2 names the SHA-256 of one rehearsal client token (Composition
 # header) and selects the listener; v3 also names that of a second, different token, the
-# operator's, and switches on the route operations, POST /v1/ops/{plan,apply,read}. No
-# argument, flag or environment variable does, and anything but these three versions is
-# refused in step 7. A token itself is never a boot input. Its digest goes only to the
-# composition: not to the ctx beside it, the bind step, the ready event or any output.
-# So "ready" does not tell v3 from v2, except by the manifest's digest.
+# operator's, and switches on the route operations, POST /v1/ops/{plan,apply,read}, and
+# the same three as MCP tools, POST /v1/mcp. No argument, flag or environment variable
+# does, and anything but these three versions is refused in step 7. A token itself is
+# never a boot input. Its digest goes only to the composition: not to the ctx beside it,
+# the bind step, the ready event or any output. So "ready" does not tell v3 from v2,
+# except by the manifest's digest.
 #
 # Route changes (v3). An operator's apply is this VM's one way to write the route record:
 # one compare-and-write of `preferred` in the store of step 11, which serving reads for
@@ -342,8 +343,9 @@ defmodule RouteStore.Foreground.Composition do
   #      request without an accepted credential gets :unauthenticated before any route or
   #      receipt read). The @client_subject principal can read its own tenant's receipts; the
   #      store answers another tenant's request as it does a missing one. Only with an
-  #      operator are the route operations on, under @ops_path, over the step-5 context;
-  #      otherwise their paths are a 404 like any unknown one.
+  #      operator are the route operations on, under @ops_path and as MCP tools at
+  #      @mcp_path, over the step-5 context; otherwise their paths are a 404 like any
+  #      unknown one.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -419,6 +421,7 @@ defmodule RouteStore.Foreground.Composition do
   @operator_subject "rehearsal-operator"
   @operator_permissions [:route_read, :route_write]
   @ops_path "/v1/ops"
+  @mcp_path "/v1/mcp"
   # The shortest token68 (an alphabet of 68 characters) that can carry 128 bits. A
   # length, not entropy.
   @min_token_chars 22
@@ -452,8 +455,8 @@ defmodule RouteStore.Foreground.Composition do
 
   defp client(digest, tenant), do: {digest, tenant, @client_subject, @client_permissions}
 
-  # The route operations' HTTP option: only for an authentication with an operator.
-  defp ops({:bearer_sha256, _client, _operator}), do: [ops: @ops_path]
+  # The route operations' HTTP options: only for an authentication with an operator.
+  defp ops({:bearer_sha256, _client, _operator}), do: [ops: @ops_path, mcp: @mcp_path]
   defp ops(_auth), do: []
 
   @doc false

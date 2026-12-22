@@ -22,10 +22,13 @@ defmodule Telelem.Serve.HTTP.Opts do
   `ops` is `nil` (the default: no route operations) or, when opted in at
   `init/1`, the path prefix of the three operations. It names no store and no
   credential: both are the `Primary.Config`'s own ingress.
+
+  `mcp` is `nil` (the default: no MCP endpoint) or, when opted in at `init/1`,
+  the endpoint's exact path. It names no store or credential either.
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys ++ [receipts: nil, ops: nil]
+  defstruct @enforce_keys ++ [receipts: nil, ops: nil, mcp: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
@@ -33,7 +36,8 @@ defmodule Telelem.Serve.HTTP.Opts do
           requester: keyword(),
           max_body: pos_integer(),
           receipts: nil | %{prefix: String.t(), store: pid()},
-          ops: nil | String.t()
+          ops: nil | String.t(),
+          mcp: nil | String.t()
         }
 end
 
@@ -135,6 +139,7 @@ defmodule Telelem.Serve.HTTP do
       init(primary: %Primary.Config{}, path: "/v1/chat/completions", requester: [])
       init(..., receipts: "/v1/receipts")   # opt-in receipt read; see below
       init(..., ops: "/v1/ops")             # opt-in route operations; see below
+      init(..., mcp: "/v1/mcp")             # opt-in MCP endpoint; see below
       call(conn, opts) -> conn   # or raises Telelem.Serve.HTTP.Aborted
 
   `path` must be normalized: `/`-separated segments of `A-Z a-z 0-9 - . _ ~`,
@@ -245,6 +250,24 @@ defmodule Telelem.Serve.HTTP do
   was written. A client that gets a 504, or no complete response, to an apply
   must read back and compare `last_plan_digest` (m2a-contracts §4).
 
+  ## MCP endpoint (opt-in, disabled by default)
+
+  Without `:mcp` there is no MCP endpoint: its path is `:not_found` like any
+  unknown path. `mcp: path` is normalized like `path` and must overlap none of
+  the other configured paths, else `ArgumentError`. It does not need `:ops`.
+
+  A request whose raw `request_path` is byte-for-byte that path is an MCP
+  message for `Telelem.Ops.MCP`, whose three tools are the route operations
+  above. After the HTTP/1.1 check, any `origin` header is `:forbidden`: no
+  browser page is a client of this endpoint, so every origin is an invalid one.
+  Steps 1 to 3 above follow unchanged, the 4096-byte bound included, which here
+  covers the whole message. Then one `Telelem.Ops.MCP.handle/3` calls
+  `CLI.run/3` at most once, with the original principal and the ingress's own
+  context, and its JSON is sent with `ops_headers/0`. The status is 200 for
+  every tool result, a denial or an unknown apply outcome included, and 400 or
+  404 only for a message that never reached the handler. The rules for a handler
+  or a send that fails, and for a missing reply to an apply, are those above.
+
   ## Before `Requester.run/5` (no read, no start; a fixed response)
 
   In this order; the first failing check answers from the table below and
@@ -254,8 +277,8 @@ defmodule Telelem.Serve.HTTP do
        `:version_not_supported`.
     2. `conn.request_path` is byte-for-byte the configured path, else
        `:not_found` (the same answer as a missing or foreign route), unless
-       it is an opt-in receipt or operations route (above). The query string
-       is neither checked nor used.
+       it is an opt-in receipt, operations or MCP route (above). The query
+       string is neither checked nor used.
     3. `conn.method` is exactly `"POST"`, else `:method_not_allowed`.
     4. No `expect` request header (any value, any count), else
        `:expectation_failed`. No `100 Continue` is ever sent.
@@ -390,7 +413,7 @@ defmodule Telelem.Serve.HTTP do
 
   @behaviour Plug
 
-  alias Telelem.Ops.CLI
+  alias Telelem.Ops.{CLI, MCP}
   alias Telelem.Receipts.{Event, Producer, Receipt, Store}
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
@@ -403,7 +426,7 @@ defmodule Telelem.Serve.HTTP do
   # Route operations: the verbs, the body bound (the handler's own request
   # bound), the receive timeout of the one body read, and the status for each
   # exit code of `Telelem.Ops.CLI.run/3`. An exit code outside the table is
-  # aborted, never guessed.
+  # aborted, never guessed. The MCP endpoint has the same two bounds.
   @ops_verbs ["plan", "apply", "read"]
   @ops_max_body 4096
   @ops_read_ms 5_000
@@ -496,8 +519,8 @@ defmodule Telelem.Serve.HTTP do
   @doc """
   The exact header list of the fixed response for `code` on `route`
   (`:primary` or `:receipt`). They differ only in the 405's `allow`: `POST`
-  on the primary route, `GET` on the receipt route. The operations route takes
-  `POST` too and uses `:primary`.
+  on the primary route, `GET` on the receipt route. The operations and MCP
+  routes take `POST` too and use `:primary`.
   """
   @spec fixed_headers(atom(), :primary | :receipt) :: [{binary(), binary()}]
   def fixed_headers(code, :primary) when is_map_key(@responses, code),
@@ -513,8 +536,9 @@ defmodule Telelem.Serve.HTTP do
   def receipt_headers, do: @fixed_headers
 
   @doc """
-  The exact header list of every answer that carries a route operation's
-  JSON, whatever its status: the common fixed-response headers, nothing more.
+  The exact header list of every answer that carries a route operation's or an
+  MCP message's JSON, whatever its status: the common fixed-response headers,
+  nothing more.
   """
   def ops_headers, do: @fixed_headers
 
@@ -529,7 +553,7 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def init(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops],
+         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops, :mcp],
          true <- length(Enum.uniq(Keyword.keys(opts))) == length(opts),
          %Primary.Config{ingress: %Ingress.Config{max_body_bytes: max}} = cfg
          when is_integer(max) and max > 0 <- Keyword.get(opts, :primary),
@@ -538,14 +562,17 @@ defmodule Telelem.Serve.HTTP do
          req = Keyword.get(opts, :requester, []),
          true <- requester_opts?(req),
          {:ok, receipts} <- receipts_opt(opts, cfg, path),
-         {:ok, ops} <- ops_opt(opts, path, receipts) do
+         taken = if(receipts, do: [path, receipts.prefix], else: [path]),
+         {:ok, ops} <- path_opt(opts, :ops, taken),
+         {:ok, mcp} <- path_opt(opts, :mcp, if(ops, do: [ops | taken], else: taken)) do
       %Opts{
         primary: cfg,
         path: path,
         requester: req,
         max_body: max,
         receipts: receipts,
-        ops: ops
+        ops: ops,
+        mcp: mcp
       }
     else
       _ -> raise ArgumentError, "invalid Telelem.Serve.HTTP options"
@@ -574,18 +601,16 @@ defmodule Telelem.Serve.HTTP do
     end
   end
 
-  # Opt-in only. The prefix is normalized like `path` and overlaps neither it
-  # nor the receipt prefix.
-  defp ops_opt(opts, path, receipts) do
-    case Keyword.fetch(opts, :ops) do
+  # Opt-in only. The operations prefix or the MCP path: normalized like `path`,
+  # and overlapping none of the paths already `taken`.
+  defp path_opt(opts, key, taken) do
+    case Keyword.fetch(opts, key) do
       :error ->
         {:ok, nil}
 
-      {:ok, prefix} when is_binary(prefix) ->
-        others = if receipts, do: [path, receipts.prefix], else: [path]
-
-        if normalized_path?(prefix) and not Enum.any?(others, &overlap?(prefix, &1)),
-          do: {:ok, prefix},
+      {:ok, path} when is_binary(path) ->
+        if normalized_path?(path) and not Enum.any?(taken, &overlap?(path, &1)),
+          do: {:ok, path},
           else: :error
 
       _ ->
@@ -619,7 +644,7 @@ defmodule Telelem.Serve.HTTP do
   # `call/2` with the requester entry point as an argument, so listener-free
   # tests can drive the real `Requester.serve/3` protocol (or a scripted
   # disposition) through this module. `ops_handler` is the same for the route
-  # operations: tests use it for a handler that raises or returns a shape
+  # operations and MCP: tests use it for a handler that raises or returns a shape
   # `CLI.run/3` never does. Production uses `call/2`.
   def serve(conn, opts, runner, ops_handler \\ &CLI.run/3)
 
@@ -638,7 +663,7 @@ defmodule Telelem.Serve.HTTP do
     case check(conn, opts) do
       {:ok, n, auth} -> dispatch(conn, opts, n, auth, runner)
       {:receipt, segment, auth} -> receipt(conn, opts, segment, auth)
-      {:ops, verb, n, auth} -> operation(conn, opts, verb, n, auth, ops_handler)
+      {:operation, entry, n, auth} -> operation(conn, opts, entry, n, auth, ops_handler)
       {:reject, code} -> respond(conn, code)
       {:reject, code, route} -> respond(conn, code, route)
     end
@@ -651,7 +676,8 @@ defmodule Telelem.Serve.HTTP do
       case route(conn.request_path, opts) do
         :primary -> post_check(conn, opts.max_body)
         {:receipt, segment} -> receipt_check(conn, segment)
-        {:ops, verb} -> ops_check(conn, verb)
+        {:ops, _verb} = entry -> operation_check(conn, entry)
+        :mcp -> mcp_check(conn)
         :none -> {:reject, :not_found}
       end
     end
@@ -661,8 +687,9 @@ defmodule Telelem.Serve.HTTP do
   # or the query. The receipt route is `prefix <> "/" <> segment` with one
   # non-empty segment; the segment is validated as an id only after
   # authorization (`receipt/4`). An operations route's segment is exactly one
-  # of the three verbs.
+  # of the three verbs. The MCP endpoint is one exact path.
   defp route(path, %Opts{path: primary}) when path === primary, do: :primary
+  defp route(path, %Opts{mcp: mcp}) when is_binary(mcp) and path === mcp, do: :mcp
 
   defp route(path, %Opts{receipts: receipts, ops: ops}) when is_binary(path) do
     with :none <- receipt_route(path, receipts), do: ops_route(path, ops)
@@ -698,8 +725,13 @@ defmodule Telelem.Serve.HTTP do
     end
   end
 
-  defp ops_check(conn, verb) do
-    with {:ok, n, auth} <- post_check(conn, @ops_max_body), do: {:ops, verb, n, auth}
+  defp operation_check(conn, entry) do
+    with {:ok, n, auth} <- post_check(conn, @ops_max_body), do: {:operation, entry, n, auth}
+  end
+
+  # MCP requires a refusal of every invalid `origin`; here none is valid.
+  defp mcp_check(conn) do
+    with :ok <- absent(conn, "origin", :forbidden), do: operation_check(conn, :mcp)
   end
 
   # A POST with one announced body of at most `max` bytes.
@@ -911,15 +943,16 @@ defmodule Telelem.Serve.HTTP do
   defp pair({k, v}), do: [JSON.encode!(Atom.to_string(k)), ?:, JSON.encode!(v)]
   defp object(pairs), do: [?{, Enum.intersperse(pairs, ?,), ?}]
 
-  # ── Route operations (opt-in POST) ──────────────────────────────────────
+  # ── Route operations and MCP (opt-in POST) ──────────────────────────────
 
-  # Authentication, then the one body read, then one handler call with the
-  # original principal and the ingress's own context. Permission, mode and
+  # Authentication, then the one body read, then at most one handler call with
+  # the original principal and the ingress's own context. Permission, mode and
   # tenant are the handler's to check.
-  defp operation(conn, %Opts{primary: %{ingress: ingress}}, verb, n, auth, handler) do
+  defp operation(conn, %Opts{primary: %{ingress: ingress}}, entry, n, auth, handler) do
     with {:ok, principal} <- authenticated(ingress, auth),
          {:ok, body, conn} <- read_exact(conn, n, @ops_read_ms) do
-      operate(conn, fn -> handler.([verb, body], principal, ingress.context) end)
+      run = fn argv -> handler.(argv, principal, ingress.context) end
+      operate(conn, fn -> answer(entry, conn.req_headers, body, run) end)
     else
       {:reject, code} -> respond(conn, code)
       {:error, :timeout, conn} -> respond(conn, :request_timeout)
@@ -932,13 +965,23 @@ defmodule Telelem.Serve.HTTP do
   # tried again.
   defp operate(conn, run) do
     case contained(run) do
-      {:returned, {code, json}} when is_map_key(@ops_statuses, code) and is_binary(json) ->
-        send_fixed(conn, Map.fetch!(@ops_statuses, code), @fixed_headers, json)
+      {:returned, {status, json}} when is_integer(status) and is_binary(json) ->
+        send_fixed(conn, status, @fixed_headers, json)
 
       _ ->
         abort!()
     end
   end
+
+  # `{status, json}`; anything else is aborted.
+  defp answer({:ops, verb}, _headers, body, run) do
+    case run.([verb, body]) do
+      {code, json} when is_map_key(@ops_statuses, code) -> {Map.fetch!(@ops_statuses, code), json}
+      _ -> :unusable
+    end
+  end
+
+  defp answer(:mcp, headers, body, run), do: MCP.handle(headers, body, run)
 
   # ── One Requester.run ───────────────────────────────────────────────────
 

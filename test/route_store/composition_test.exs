@@ -32,7 +32,8 @@ defmodule RouteStore.CompositionTest do
       the test makes are the controls: the other tenant's reader does read that
       receipt, and a dispatch-only one is refused (403).
     * C7b an operator digest: a second principal with exactly `:route_read` and
-      `:route_write`, and the operations route on. Without one that route is a 404.
+      `:route_write`, and the operations route and MCP endpoint on. Without one both
+      are a 404.
     * C8 attempts: a two-attempt fallback revision is prepared with its backup, a
       one-attempt revision with none, and the mixed forms are refused.
     * C9 authority successor: an authority's exit is no loss. The successor released
@@ -518,9 +519,13 @@ defmodule RouteStore.CompositionTest do
     for auth <- [:deny_all, bearer(@token)] do
       {:ok, c} = C.start(spec(ctx, %{auth: auth}))
       assert c.http.ops == nil
+      assert c.http.mcp == nil
 
-      for verb <- ~w(plan apply read), token <- [@token, @operator_token] do
-        assert {404, ~s({"error":"not_found"})} = post_ops(c.http, verb, token)
+      for token <- [@token, @operator_token] do
+        for verb <- ~w(plan apply read),
+            do: assert({404, ~s({"error":"not_found"})} = post_ops(c.http, verb, token))
+
+        assert {404, ~s({"error":"not_found"})} = post_mcp(c.http, token)
       end
 
       assert C.stop(c) == :ok
@@ -529,6 +534,7 @@ defmodule RouteStore.CompositionTest do
     auth = {:bearer_sha256, digest(@token), digest(@operator_token)}
     {:ok, c} = C.start(spec(ctx, %{auth: auth}))
     assert c.http.ops == "/v1/ops"
+    assert c.http.mcp == "/v1/mcp"
 
     for {token, subject, perms} <- [
           {@token, "rehearsal-client", [:dispatch, :receipt_read]},
@@ -549,6 +555,15 @@ defmodule RouteStore.CompositionTest do
     assert %{"ok" => true, "effective_revision" => %{"rev" => 1}} = JSON.decode!(body)
     assert {403, _} = post_ops(c.http, "read", @token)
     assert {401, _} = post_ops(c.http, "read", @token <> "x")
+
+    # So does the MCP tool, with the same answer and the same denial.
+    assert {200, message} = post_mcp(c.http, @operator_token)
+    assert %{"result" => %{"isError" => false, "content" => [text]}} = JSON.decode!(message)
+    assert text == %{"type" => "text", "text" => body}
+    assert {200, message} = post_mcp(c.http, @token)
+    assert %{"result" => %{"isError" => true} = denied} = JSON.decode!(message)
+    assert %{"error" => "denied"} = denied["structuredContent"]
+    assert {401, _} = post_mcp(c.http, @token <> "x")
     assert C.stop(c) == :ok
   end
 
@@ -648,6 +663,32 @@ defmodule RouteStore.CompositionTest do
       |> Plug.Conn.put_req_header("content-length", Integer.to_string(byte_size(body)))
       |> HTTP.call(http)
 
+    {conn.status, conn.resp_body}
+  end
+
+  # One `read_route` call over MCP.
+  defp post_mcp(http, token) do
+    version = "2026-07-28"
+
+    meta = %{
+      "io.modelcontextprotocol/protocolVersion" => version,
+      "io.modelcontextprotocol/clientCapabilities" => %{}
+    }
+
+    params = %{name: "read_route", arguments: %{route_id: @route}, _meta: meta}
+    body = JSON.encode!(%{jsonrpc: "2.0", id: 1, method: "tools/call", params: params})
+
+    headers = [
+      {"authorization", "Bearer " <> token},
+      {"content-length", Integer.to_string(byte_size(body))},
+      {"mcp-protocol-version", version},
+      {"mcp-method", "tools/call"},
+      {"mcp-name", "read_route"}
+    ]
+
+    conn = Plug.Test.conn(:post, "/v1/mcp", body)
+    put = fn {name, value}, conn -> Plug.Conn.put_req_header(conn, name, value) end
+    conn = headers |> Enum.reduce(conn, put) |> HTTP.call(http)
     {conn.status, conn.resp_body}
   end
 
