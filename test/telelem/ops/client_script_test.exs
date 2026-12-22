@@ -139,7 +139,7 @@ defmodule Telelem.Ops.ClientScriptTest do
     end
   end
 
-  test "curl's exit 0 without a matching Content-Length is 5", %{tmp_dir: d} do
+  test "a zero exit from curl without a matching Content-Length is 5", %{tmp_dir: d} do
     # Closed after the status line (Sol's case), after "Content-Length: 0" and after
     # "Content-Length: 4"; a body ended only by the close; too few and too many bytes.
     lengths = [{0, ""}, {0, 0}, {0, 4}, {4, ""}, {4, 5}, {4, 3}]
