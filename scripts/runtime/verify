@@ -47,10 +47,12 @@
 #   6. untreated refusal control (hook loaded, not started; no containment): exit 0,
 #      stdout byte for byte the UNTREATED lines each ending in LF, zero-byte stderr,
 #      i.e. the ssl logger state and Diagnostics refusing.
-#   7. config refusal control: the unmodified artifact boot with the Sol kernel-only
-#      control config instead of sys.config. The containment step sees a state that
+#   7. config refusal control: the unmodified artifact boot with a control config
+#      instead of sys.config: the same kernel settings, but Elixir Logger at level
+#      error with its default console handler. The containment step sees a state that
 #      is not the pinned one and the hook halts the boot: exit exactly 5, zero-byte
-#      stdout and stderr (the hook writes nothing).
+#      stdout and stderr (the hook writes nothing, and level error drops the warning
+#      Plug logs earlier in the boot; see control.config below).
 #   8. non-qualifying observation: the unmodified artifact boot with sys.config and
 #      `-s init stop`. Only its exit status is printed. It is not part of the
 #      verdict: exit 0 with no output would also be seen if the hook had not
@@ -110,10 +112,16 @@ command -v docker >/dev/null 2>&1 || die "docker CLI not found"
 umask 077
 v=$(mktemp -d "$out/verify.XXXXXX")
 mkdir "$v/probe" "$v/ctl"
-# Sol two-VM control file (kernel-only), byte for byte.
-printf '[{kernel, [{logger_level, none}, {error_logger, silent}]}].\n' >"$v/ctl/control.config"
+# Config refusal control file, byte for byte: the Sol two-VM control (kernel-only) plus
+# Elixir Logger's level. Without that level, Logger sets the primary level to debug
+# whatever kernel's logger_level says. Plug >= 1.21.0 starts before the hook and logs a
+# warning when it cannot create its upload directory, as here (read-only rootfs, no
+# /tmp mount), so the console handler could write it before the halt. At level error the
+# warning is never logged, while an error-level event would still reach the handler.
+printf '[{kernel, [{logger_level, none}, {error_logger, silent}]},\n {logger, [{level, error}]}].\n' \
+  >"$v/ctl/control.config"
 [[ $(sha256sum <"$v/ctl/control.config" | cut -d' ' -f1) == \
-   2444a6b5855dc58817e639676303b1521f75c70d54b79a8402e1cfd9ea11642c ]] || fail control_config_bytes
+   a51cc3a036145e47de2494989e23efabe9ac2fabaaef1278686c4b16fd104401 ]] || fail control_config_bytes
 chmod -R a+rX "$v"
 
 base=(docker run --rm --pull never --network none --read-only --cap-drop ALL
@@ -189,10 +197,11 @@ MODULE_LEVELS_SSL_LOGGER_DEBUG_ONLY
 DIAGNOSTICS_REFUSE logger_handlers_present logger_module_level_permissive
 TELEMETRY_REGISTRY_ETS
 NO_INET_PORTS_NO_SOCKETS'
-# CONFIG_CONTROL: with the kernel-only config Elixir's logger keeps its default
-# handler and level, so contain/0 sees a non-pinned state and refuses before any
-# change; the hook halts the boot with status 5 and writes nothing (zero-byte stdout
-# and stderr).
+# CONFIG_CONTROL: with the control config Elixir's logger sets the primary level to
+# error (not none) and keeps its default handler (beside ssl_handler), so contain/0
+# sees a non-pinned state and refuses before any change; the hook halts the boot with
+# status 5 and writes nothing (zero-byte stdout and stderr). The exit status does not
+# say which difference was seen.
 CONFIG_CONTROL_EXIT=5
 
 # Each capture is compared byte for byte (cmp) with an expected file: the treated and

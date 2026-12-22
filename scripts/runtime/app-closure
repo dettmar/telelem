@@ -10,7 +10,7 @@
 #
 # Notes for review:
 #   compiler  required by elixir's own .app (applications [kernel,stdlib,compiler]).
-#   eex       required by plug 1.20.4's .app.
+#   eex       required by plug 1.21.0's .app.
 #   asn1      required by public_key.
 #   castore   listed only in mint's optional_applications; no root provides it and it
 #             is not in mix.lock, so it is recorded as absent, not added.
@@ -28,7 +28,7 @@ hpax 1.1.1 hex
 logger 1.20.5 elixir
 mime 2.0.7 hex
 mint 1.12.0 hex
-plug 1.20.4 hex
+plug 1.21.0 hex
 plug_crypto 2.2.1 hex
 public_key 1.20.3.6 otp
 ssl 11.6.0.7 otp

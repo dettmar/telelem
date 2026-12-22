@@ -102,7 +102,7 @@ defmodule Telelem.Serve.HTTP.Writer do
       # `calls` was just incremented: every earlier call succeeded.
       {:ok, %{header: :ok, calls: c, ok_calls: ok} = slot}
       when c == ok + 1 and is_binary(bytes) and byte_size(bytes) > 0 ->
-        # Pinned Plug 1.20.4: `{:ok, conn}` keeps state `:chunked`; an adapter
+        # Pinned Plug 1.21.0: `{:ok, conn}` keeps state `:chunked`; an adapter
         # reply of another shape raises (CaseClauseError), which Requester
         # treats as unconfirmed.
         case Plug.Conn.chunk(slot.conn, bytes) do
