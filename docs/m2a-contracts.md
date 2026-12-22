@@ -113,7 +113,15 @@ Content-Length: <n>
 
 Every tool call that reaches the handler is answered with 200, whatever its outcome. The result holds the CLI adapter's JSON unchanged as its one text item, the same object as `structuredContent`, and `isError: true` unless that JSON has `"ok":true`. So a denial is `"error":"denied"` in a tool result, not a 403, and an unknown apply outcome is `"error":"apply_outcome_unknown"`, not a 504. A malformed message, another protocol version or an unknown tool is a JSON-RPC error with 400, and an unknown method one with 404; none of them reached the handler. As with `/v1/ops`, read back after an unknown outcome or a missing or incomplete reply to an apply. Two parts of the MCP revision are deliberately absent: its OAuth framework, which is optional, and the rate limit it requires for tool calls.
 
-The one editable field is `preferred`; other controls remain fixed in this slice. The single-field UI is still to come and may not be dropped to hit the timebox.
+**Operator page (opt-in, off by default).** `Telelem.Serve.HTTP` with `ui: "/v1/ui"` answers `GET /v1/ui` on the same listener with one static page. It needs `ops: "/v1/ops"`, and only the v3 composition enables both. The page itself needs no credential: its bytes are fixed and hold no route data, and nothing in the request is echoed. Other methods get 405, and an announced body is refused.
+
+- The user types the route ID and a key. The page keeps the key only in its input field and sends it only as the bearer token of `POST /v1/ops/{read,plan,apply}` on its own origin. Use a throwaway key and a throwaway browser profile.
+- The only setting is `preferred`, a choice of the route's own two deployments. The rest, both digests included, is text.
+- **Open**, **Plan** and **Apply** each send one request per click. Nothing refreshes, plans again or retries by itself. Apply sends exactly the plan shown, once; without a success, the route must be opened again first.
+- A refusal shows the server's own word (`conflict`, `denied`). A conflict also says so if the route's `last_plan_digest` is that of the plan just sent. After a 504, or any missing or unusable reply to an apply, the page says that the outcome is unknown and to open the route and compare digests.
+- Its content security policy allows only its own inline script and style, by hash, and connections to its own origin. It loads no other asset and cannot be framed.
+
+The one editable field is `preferred`; other controls remain fixed in this slice.
 
 ## First assignments and ownership
 

@@ -2,8 +2,8 @@ defmodule Telelem.Ops.Route do
   @moduledoc """
   Route operation handlers (m2a-contracts §4): `plan/5`, `apply/6`, `read/3`.
 
-  Every entry point (the JSON CLI adapter, and HTTP and MCP through it; a UI
-  later) calls these functions. The only editable field is `preferred`.
+  Every entry point (the JSON CLI adapter, HTTP and MCP through it, and the UI
+  page through HTTP) calls these functions. The only editable field is `preferred`.
 
   ## Authority
 

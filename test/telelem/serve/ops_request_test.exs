@@ -22,19 +22,21 @@ defmodule Telelem.Serve.OpsRequestTest do
       an MCP read after it shows the same revision; the client token is denied there too;
     * the client token is denied plan, apply and read, and the operator token is refused a
       chat request (which reaches no upstream) and a receipt;
-    * with a v2 manifest the operations and MCP are a 404, also for its own client token;
+    * the operator page and its headers, for a credential that nothing accepts;
+    * with a v2 manifest the operations, MCP and the page are a 404, also for its own
+      client token;
     * no token and no digest, as hex, as raw bytes or as a decimal byte list, is in the
       child's complete stdout or stderr.
 
   Not shown: the artifact VM, its full `RuntimeGate`, `main/1`, the store lock, the
   container's network, `scripts/telelem-ops`, a lost reply or a failed write, concurrency
-  (`http_test.exs` has two concurrent applies), or a second dispatch.
+  (`http_test.exs` has two concurrent applies), a second dispatch, or the page in a browser.
 
       scripts/mix test test/telelem/serve/ops_request_test.exs --seed 0
   """
   use ExUnit.Case, async: false
 
-  alias Telelem.Ops.FileStore
+  alias Telelem.Ops.{FileStore, UI}
   alias Telelem.Route.Revision
 
   @moduletag :tmp_dir
@@ -101,6 +103,10 @@ defmodule Telelem.Serve.OpsRequestTest do
     operator = token("operator-")
     gw = start_gateway(tmp, client: client, operator: operator)
     provisioned = File.read!(gw.record)
+
+    assert {200, headers, page} = request(gw, "GET", "/v1/ui", "nobody")
+    assert page == UI.page()
+    assert UI.headers() -- headers == []
 
     assert {200, %{"effective_revision" => rev1, "last_plan_digest" => nil}} =
              ops(gw, "read", operator, %{})
@@ -177,6 +183,7 @@ defmodule Telelem.Serve.OpsRequestTest do
     end
 
     assert mcp(gw, "read_route", client, %{}) == {404, %{"error" => "not_found"}}
+    assert {404, _, ~s({"error":"not_found"})} = request(gw, "GET", "/v1/ui", client)
 
     # Control: this listener does admit the client, for a receipt that does not exist.
     path = "/v1/receipts/missing"

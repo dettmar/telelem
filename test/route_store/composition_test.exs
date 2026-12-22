@@ -32,8 +32,8 @@ defmodule RouteStore.CompositionTest do
       the test makes are the controls: the other tenant's reader does read that
       receipt, and a dispatch-only one is refused (403).
     * C7b an operator digest: a second principal with exactly `:route_read` and
-      `:route_write`, and the operations route and MCP endpoint on. Without one both
-      are a 404.
+      `:route_write`, and the operations route, MCP endpoint and operator page on.
+      Without one all three are a 404.
     * C8 attempts: a two-attempt fallback revision is prepared with its backup, a
       one-attempt revision with none, and the mixed forms are refused.
     * C9 authority successor: an authority's exit is no loss. The successor released
@@ -52,7 +52,7 @@ defmodule RouteStore.CompositionTest do
   alias RouteStore.Foreground.Composition, as: C
   alias Telelem.Admission.Authority
   alias Telelem.Instance
-  alias Telelem.Ops.{Context, FileStore}
+  alias Telelem.Ops.{Context, FileStore, UI}
   alias Telelem.Receipts.{Event, Producer, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal}
@@ -520,6 +520,8 @@ defmodule RouteStore.CompositionTest do
       {:ok, c} = C.start(spec(ctx, %{auth: auth}))
       assert c.http.ops == nil
       assert c.http.mcp == nil
+      assert c.http.ui == nil
+      assert get_ui(c.http) == {404, ~s({"error":"not_found"})}
 
       for token <- [@token, @operator_token] do
         for verb <- ~w(plan apply read),
@@ -535,6 +537,8 @@ defmodule RouteStore.CompositionTest do
     {:ok, c} = C.start(spec(ctx, %{auth: auth}))
     assert c.http.ops == "/v1/ops"
     assert c.http.mcp == "/v1/mcp"
+    assert c.http.ui == "/v1/ui"
+    assert get_ui(c.http) == {200, UI.page()}
 
     for {token, subject, perms} <- [
           {@token, "rehearsal-client", [:dispatch, :receipt_read]},
@@ -663,6 +667,12 @@ defmodule RouteStore.CompositionTest do
       |> Plug.Conn.put_req_header("content-length", Integer.to_string(byte_size(body)))
       |> HTTP.call(http)
 
+    {conn.status, conn.resp_body}
+  end
+
+  # The operator page, asked for without a credential.
+  defp get_ui(http) do
+    conn = :get |> Plug.Test.conn("/v1/ui") |> HTTP.call(http)
     {conn.status, conn.resp_body}
   end
 
