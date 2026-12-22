@@ -1,6 +1,6 @@
 #!/bin/bash
 # Foreground start of the compiled runtime artifact's store entry after host identity and
 # pre-BEAM pin checks; never provisions and authorizes no serving. It opens no listener,
-# except on container loopback for a synthetic rehearsal (a v2 boot manifest). See
+# except on container loopback for a synthetic rehearsal (a v2 or v3 boot manifest). See
 # scripts/route-store/launch (boot-artifact).
 exec "$(dirname "${BASH_SOURCE[0]}")/launch" boot-artifact "$@"

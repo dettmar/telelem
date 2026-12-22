@@ -610,7 +610,7 @@ defmodule RouteStore.BootCheckTest do
       {drop.("downstream_key"), :manifest_roles},
       {&put_in(&1, ["files", "route_record"], entry("x")), :manifest_roles},
       {&Map.put(&1, "version", BootCheck.manifest_version()), :manifest_roles},
-      {&Map.put(&1, "version", "telelem.route_store.boot_manifest.v3"), :manifest_version},
+      {&Map.put(&1, "version", "telelem.route_store.boot_manifest.v4"), :manifest_version},
       {&Map.put(&1, "auth", "bearer"), :manifest_keys},
       {&put_in(&1, ["files", @token_role, "bytes"], 0), :manifest_entry},
       {&put_in(&1, ["files", @token_role, "path"], "/etc/passwd"), :manifest_entry}
@@ -673,6 +673,129 @@ defmodule RouteStore.BootCheckTest do
     r = roots(Path.join(d, "key"))
     sha = stage_v2(r, hex("t"), files: %{"downstream_key" => pem([chain().key])})
     assert refused(check_auth(r, sha)) == :downstream_key_mismatch
+  end
+
+  ## manifest v3: v2 plus the operator's digest
+
+  @v3 "telelem.route_store.boot_manifest.v3"
+  @operator_role "operator_token_sha256"
+  @operator_file "operator-token.sha256"
+
+  # stage_v2/3, then the operator's digest file and a v3 manifest.
+  defp stage_v3(r, client, operator, man \\ & &1) do
+    v3 = fn m ->
+      m |> Map.put("version", @v3) |> put_in(["files", @operator_role], entry(operator)) |> man.()
+    end
+
+    sha = stage_v2(r, client, man: v3)
+    path = Path.join(r.boot, @operator_file)
+    File.write!(path, operator)
+    File.chmod!(path, 0o600)
+    sha
+  end
+
+  test "auth: v3 gives both raw digests, and only as the fifth value", %{tmp_dir: d} do
+    r = roots(d)
+    [client, operator] = raws = for t <- ["c", "o"], do: :crypto.hash(:sha256, t)
+    sha = stage_v3(r, hex("c"), hex("o"))
+    assert {:ok, s, m, b, {:bearer_sha256, ^client, ^operator}} = check_auth(r, sha)
+
+    rest = :erlang.term_to_binary({s, m, b})
+    for x <- [hex("c"), hex("o") | raws], do: assert(:binary.match(rest, x) == :nomatch)
+
+    # boot-validated's entry points refuse it, as they do v2.
+    assert refused(check(r, sha)) == :boot_dir_not_closed
+    assert refused(check_material(r, sha)) == :boot_dir_not_closed
+  end
+
+  test "auth: v3 refuses a missing operator digest, as a file, a role or both",
+       %{tmp_dir: d} do
+    r = roots(Path.join(d, "file"))
+    sha = stage_v3(r, hex("c"), hex("o"))
+    File.rm!(Path.join(r.boot, @operator_file))
+    # The directory is now v2's, under a v3 manifest.
+    assert refused(check_auth(r, sha)) == :boot_dir_not_closed
+
+    drop = &update_in(&1, ["files"], fn f -> Map.delete(f, @operator_role) end)
+    r = roots(Path.join(d, "role"))
+    sha = stage_v3(r, hex("c"), hex("o"), drop)
+    assert refused(check_auth(r, sha)) == :manifest_roles
+    File.rm!(Path.join(r.boot, @operator_file))
+    assert refused(check_auth(r, sha)) == :manifest_roles
+
+    # A v2 manifest does not take the operator's file or role.
+    r = roots(Path.join(d, "v2-file"))
+    sha = stage_v3(r, hex("c"), hex("o"), &(&1 |> drop.() |> Map.put("version", @v2)))
+    assert refused(check_auth(r, sha)) == :boot_dir_not_closed
+    File.rm!(Path.join(r.boot, @operator_file))
+    assert {:ok, _, _, _, {:bearer_sha256, _}} = check_auth(r, sha)
+    r = roots(Path.join(d, "v2-role"))
+    sha = stage_v3(r, hex("c"), hex("o"), &Map.put(&1, "version", @v2))
+    assert refused(check_auth(r, sha)) == :manifest_roles
+  end
+
+  test "auth: v3 refuses a malformed digest of either token, and one token for both",
+       %{tmp_dir: d} do
+    good = hex("o")
+
+    bad = [
+      String.duplicate("A", 64),
+      good <> "\n",
+      binary_part(good, 0, 63),
+      binary_part(good, 0, 63) <> "g",
+      :crypto.hash(:sha256, "o")
+    ]
+
+    cases =
+      Enum.map(bad, &{hex("c"), &1, :operator_token_digest_invalid}) ++
+        [
+          {hex("c") <> "\n", good, :client_token_digest_invalid},
+          {good, good, :operator_token_not_separate}
+        ]
+
+    for {{client, operator, code}, i} <- Enum.with_index(cases) do
+      r = roots(Path.join(d, "c#{i}"))
+      sha = stage_v3(r, client, operator)
+      assert refused(check_auth(r, sha)) == code, "case #{i}"
+    end
+  end
+
+  test "a key repeated in any manifest object is refused, in every version", %{tmp_dir: d} do
+    versions = [
+      v1: &elem(stage(&1), 0),
+      v2: &stage_v2(&1, hex("c")),
+      v3: &stage_v3(&1, hex("c"), hex("o"))
+    ]
+
+    entry = JSON.encode!(entry("x"))
+
+    # {text, the conflicting member that is inserted right after it}. Which of the two
+    # members the decoder keeps does not matter.
+    repeats = [
+      {"{", ~s("version":"#{@v3}",)},
+      {"{", ~S("\u0076ersion":"other",)},
+      {"{", ~s("files":{},)},
+      {~s("files":{), ~s("fixture_ca":#{entry},)},
+      {~s("fixture_ca":{), ~s("bytes":1,)}
+    ]
+
+    for {version, stage} <- versions, {{at, key}, i} <- Enum.with_index(repeats) do
+      r = roots(Path.join(d, "#{version}-#{i}"))
+      assert {:ok, _, _, _, _} = check_auth(r, stage.(r))
+
+      path = Path.join(r.boot, "manifest.json")
+      valid = File.read!(path)
+      repeated = String.replace(valid, at, at <> key, global: false)
+      File.write!(path, repeated)
+
+      assert refused(check_auth(r, hex(repeated))) == :manifest_duplicate_key,
+             inspect({version, i})
+
+      if version == :v1 do
+        assert refused(check(r, hex(repeated))) == :manifest_duplicate_key
+        assert refused(check_material(r, hex(repeated))) == :manifest_duplicate_key
+      end
+    end
   end
 
   ## environment

@@ -1,7 +1,8 @@
 # Throwaway boot inputs for the boot-validated cases of integration/m2a/route-store/run.
 # Runs inside the runner image (offline):
 #
-#   elixir boot_fixture.exs OUT_DIR TENANT [--peer-dir DIR] [--client-token-sha256 HEX64]
+#   elixir boot_fixture.exs OUT_DIR TENANT [--peer-dir DIR] \
+#       [--client-token-sha256 HEX64 [--operator-token-sha256 HEX64]]
 #
 # Writes OUT_DIR/{bootstrap.json,fixture-ca.pem,downstream-cert.pem,downstream-key.pem,
 # manifest.json} and prints the manifest's SHA-256 on stdout. Everything is generated
@@ -17,9 +18,15 @@
 # --client-token-sha256 also writes OUT_DIR/client-token.sha256 (the argument, no
 # newline) and a v2 manifest with that role. It takes the token's digest, never the token.
 #
+# --operator-token-sha256, only together with it, also writes
+# OUT_DIR/operator-token.sha256 the same way and makes the manifest v3. The two digests
+# must differ.
+#
 # One CA issues both leaves, so a run with these files does not show that downstream and
 # upstream trust are separate. The CA's private key is never written.
-usage = "elixir boot_fixture.exs OUT_DIR TENANT [--peer-dir DIR] [--client-token-sha256 HEX64]"
+usage =
+  "elixir boot_fixture.exs OUT_DIR TENANT [--peer-dir DIR] " <>
+    "[--client-token-sha256 HEX64 [--operator-token-sha256 HEX64]]"
 
 refuse = fn why ->
   IO.puts(:stderr, "boot_fixture: #{why}\nusage: #{usage}")
@@ -29,7 +36,11 @@ end
 # :keep, so that a repeated option is seen (and refused) instead of the last one winning.
 {opts, args, invalid} =
   OptionParser.parse(System.argv(),
-    strict: [peer_dir: [:string, :keep], client_token_sha256: [:string, :keep]]
+    strict: [
+      peer_dir: [:string, :keep],
+      client_token_sha256: [:string, :keep],
+      operator_token_sha256: [:string, :keep]
+    ]
   )
 
 if invalid != [] or length(args) != 2 or opts != Enum.uniq_by(opts, &elem(&1, 0)),
@@ -38,9 +49,16 @@ if invalid != [] or length(args) != 2 or opts != Enum.uniq_by(opts, &elem(&1, 0)
 [out, tenant] = args
 peer_dir = opts[:peer_dir]
 token_sha256 = opts[:client_token_sha256]
+operator_sha256 = opts[:operator_token_sha256]
 
 if token_sha256 && not Regex.match?(~r/\A[0-9a-f]{64}\z/, token_sha256),
   do: refuse.("--client-token-sha256 is not 64 lowercase hex characters")
+
+if operator_sha256 && not Regex.match?(~r/\A[0-9a-f]{64}\z/, operator_sha256),
+  do: refuse.("--operator-token-sha256 is not 64 lowercase hex characters")
+
+if operator_sha256 && token_sha256 in [nil, operator_sha256],
+  do: refuse.("--operator-token-sha256 needs a different --client-token-sha256")
 
 if peer_dir do
   if not (File.dir?(out) and File.dir?(peer_dir)),
@@ -115,13 +133,20 @@ files = %{
      })}
 }
 
-# The v2 names below are BootCheck.inputs_with_auth/1's.
+# The v2 and v3 names below are BootCheck.inputs_with_auth/1's.
+client = %{"client_token_sha256" => {"client-token.sha256", token_sha256}}
+operator = %{"operator_token_sha256" => {"operator-token.sha256", operator_sha256}}
+
 {version, files} =
-  if token_sha256 do
-    {"telelem.route_store.boot_manifest.v2",
-     Map.put(files, "client_token_sha256", {"client-token.sha256", token_sha256})}
-  else
-    {"telelem.route_store.boot_manifest.v1", files}
+  cond do
+    operator_sha256 ->
+      {"telelem.route_store.boot_manifest.v3", files |> Map.merge(client) |> Map.merge(operator)}
+
+    token_sha256 ->
+      {"telelem.route_store.boot_manifest.v2", Map.merge(files, client)}
+
+    true ->
+      {"telelem.route_store.boot_manifest.v1", files}
   end
 
 hex = fn b -> Base.encode16(:crypto.hash(:sha256, b), case: :lower) end

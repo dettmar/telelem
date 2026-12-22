@@ -86,12 +86,14 @@
 # entry (scripts/runtime/README.md, "Compiled foreground store entry"): the container
 # runs the artifact's code only, through the pinned pre-BEAM files, with no compiler and
 # no checkout source. It opens, fetches and holds a provisioned store, and composes
-# (in memory) the serving components over it; it never provisions or writes records.
+# (in memory) the serving components over it; it never provisions a record, and writes one
+# only for an operator's apply over a v3 listener.
 # With a v1 boot manifest it never listens, serves or dials. A v2 manifest, selected only
 # by --boot-sha256 (this launcher does not read the version), is a synthetic rehearsal:
 # the VM listens on 127.0.0.1 inside the container, admits the one manifested client
-# token and dials the manifested loopback fixture targets. The container is the same for
-# both: --network none and no published port. For v2 the VM also refuses (exit 6,
+# token and dials the manifested loopback fixture targets. A v3 manifest is the same plus
+# one operator token, which may read and change the route. The container is the same for
+# all: --network none and no published port. For v2 and v3 the VM also refuses (exit 6,
 # network_not_loopback) if any interface but loopback is up. Throwaway credentials and
 # synthetic data only, and each such run needs its own authorization: nothing here can
 # check either. Host side, before any container

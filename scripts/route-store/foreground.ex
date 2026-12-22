@@ -11,8 +11,10 @@
 # can finish booting. The runner waits (bounded) for init's {started, started}, swaps
 # OTP's SIGTERM handler, and then runs sequence/1 (below) on the real VM. It changes no
 # Logger, telemetry or application state. It starts one serving composition (step 13.0)
-# and owns its pids. With a v1 boot manifest it opens no listener. Only a valid v2 boot
-# directory makes it open one, on 127.0.0.1, for a synthetic rehearsal (below).
+# and owns its pids. With a v1 boot manifest it opens no listener. Only a valid v2 or v3
+# boot directory makes it open one, on 127.0.0.1, for a synthetic rehearsal (below).
+# Everything said of v2 below holds for v3 too, except where v3 is named: v3 is v2 plus an
+# operator token and the route operations ("Manifest version").
 #
 # Order (sequence/1). No FileStore call and no route-record access before step 11, and
 # no composition before the fetch (step 12) succeeded; the lock wrapper has already
@@ -110,12 +112,20 @@
 # or the composition. A G3 pass binds nothing and authorizes nothing. The composition
 # is not an authorization either: with v1 its HTTP options are held by no listener.
 #
-# Manifest version. It alone selects two things, together: v1 refuses every credential
+# Manifest version. It alone selects these things, together: v1 refuses every credential
 # and binds nothing; v2 names the SHA-256 of one rehearsal client token (Composition
-# header) and selects the listener. No argument, flag or environment variable does, and
-# anything but these two versions is refused in step 7. The token itself is never a boot
-# input. Its digest goes only to the composition: not to the ctx beside it, the bind
-# step, the ready event or any output.
+# header) and selects the listener; v3 also names that of a second, different token, the
+# operator's, and switches on the route operations, POST /v1/ops/{plan,apply,read}. No
+# argument, flag or environment variable does, and anything but these three versions is
+# refused in step 7. A token itself is never a boot input. Its digest goes only to the
+# composition: not to the ctx beside it, the bind step, the ready event or any output.
+# So "ready" does not tell v3 from v2, except by the manifest's digest.
+#
+# Route changes (v3). An operator's apply is this VM's one way to write the route record:
+# one compare-and-write of `preferred` in the store of step 11, which serving reads for
+# each request. If the store cannot finish a write it stops, and that is store_down
+# (step 15): the VM ends, with any open stream. An apply whose reply was lost, by that or
+# by a stop, may have been written: read back after the next start.
 #
 # Synthetic rehearsal. "synthetic_rehearsal" names what v2 is for: throwaway credentials
 # and synthetic data on container loopback. It grants nothing, it is not a serving
@@ -165,8 +175,7 @@
 # timed-out close means only that the store did not terminate within the bound: the
 # stop request may still be queued in the store when the VM halts, and the timeout
 # proves neither that the store's file I/O is quiescent nor that anything was rolled
-# back (this entry requests no compare-and-write, but a timeout cannot show what the
-# store was doing).
+# back (with v3 an operator's compare-and-write may be what the store was doing).
 #
 # Once the composition started (13.0), every such close is the teardown instead: the
 # composition's own bounded stop (io.comp_stop, Composition.stop/1: the tree root, the
@@ -308,7 +317,11 @@ defmodule RouteStore.Foreground.Composition do
   #                                   (constant-time comparison), as the tenant's
   #                                   @client_subject with @client_permissions only
   #                                   (:dispatch and :receipt_read); a token shorter
-  #                                   than @min_token_chars is refused.
+  #                                   than @min_token_chars is refused;
+  #        {:bearer_sha256, client, operator}   the same, plus the operator's digest, as
+  #                                   the tenant's @operator_subject with
+  #                                   @operator_permissions only (:route_read and
+  #                                   :route_write). Equal digests are a failure.
   #      Any other choice is a failure. Nothing here logs a credential;
   #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
   #      spool_dir, no worker is ever started) that may restart its authority up to
@@ -328,7 +341,9 @@ defmodule RouteStore.Foreground.Composition do
   #      here runs a request through. Only the v2 bind step gives them to a listener (a
   #      request without an accepted credential gets :unauthenticated before any route or
   #      receipt read). The @client_subject principal can read its own tenant's receipts; the
-  #      store answers another tenant's request as it does a missing one.
+  #      store answers another tenant's request as it does a missing one. Only with an
+  #      operator are the route operations on, under @ops_path, over the step-5 context;
+  #      otherwise their paths are a 404 like any unknown one.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -401,6 +416,9 @@ defmodule RouteStore.Foreground.Composition do
   @authority_restart_s 5
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]
+  @operator_subject "rehearsal-operator"
+  @operator_permissions [:route_read, :route_write]
+  @ops_path "/v1/ops"
   # The shortest token68 (an alphabet of 68 characters) that can carry 128 bits. A
   # length, not entropy.
   @min_token_chars 22
@@ -418,9 +436,25 @@ defmodule RouteStore.Foreground.Composition do
   defp authenticate(:deny_all, _tenant), do: {:ok, &__MODULE__.deny_all/1}
 
   defp authenticate({:bearer_sha256, digest}, tenant),
-    do: Bearer.new([{digest, tenant, @client_subject, @client_permissions}], @min_token_chars)
+    do: Bearer.new([client(digest, tenant)], @min_token_chars)
+
+  # Bearer refuses two entries with the same digest.
+  defp authenticate({:bearer_sha256, digest, operator}, tenant) do
+    entries = [
+      client(digest, tenant),
+      {operator, tenant, @operator_subject, @operator_permissions}
+    ]
+
+    Bearer.new(entries, @min_token_chars)
+  end
 
   defp authenticate(_auth, _tenant), do: :error
+
+  defp client(digest, tenant), do: {digest, tenant, @client_subject, @client_permissions}
+
+  # The route operations' HTTP option: only for an authentication with an operator.
+  defp ops({:bearer_sha256, _client, _operator}), do: [ops: @ops_path]
+  defp ops(_auth), do: []
 
   @doc false
   # The production starters (each start_link/1); tests may substitute any of them.
@@ -457,7 +491,7 @@ defmodule RouteStore.Foreground.Composition do
       when is_pid(store) and is_binary(tenant) and is_binary(route) do
     with true <- Bindings.check(b) == :ok and b.tenant_id == tenant and Revision.id?(route),
          {:ok, authenticate} <- authenticate(auth, tenant) do
-      started(store, tenant, route, {b, authenticate}, starters)
+      started(store, tenant, route, {b, authenticate, ops(auth)}, starters)
     else
       _ -> :error
     end
@@ -465,7 +499,8 @@ defmodule RouteStore.Foreground.Composition do
 
   def start(_spec, _starters), do: :error
 
-  # b_auth: {bindings, authentication callback}, both only for Ingress.config/1.
+  # b_auth: {bindings, authentication callback, HTTP options for the route operations};
+  # the first two only for Ingress.config/1.
   defp started(store, tenant, route, b_auth, starters) do
     old = Process.flag(:trap_exit, true)
     result = steps(store, tenant, route, b_auth, starters, %{pids: [], monitors: %{}})
@@ -494,9 +529,9 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp configured(store, route, b_auth, {handle, rcpt, root}, acc) do
+  defp configured(store, route, {_b, _authenticate, ops} = b_auth, {handle, rcpt, root}, acc) do
     with {:ok, cfg} <- primary(store, route, b_auth, handle, rcpt, root),
-         {:ok, http} <- http(cfg) do
+         {:ok, http} <- http(cfg, ops) do
       acc = acc |> watch(cfg.tree.coordinators) |> watch(cfg.tree.guards)
 
       {:ok,
@@ -533,7 +568,7 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp primary(store, route, {b, authenticate}, handle, rcpt, root) do
+  defp primary(store, route, {b, authenticate, _ops}, handle, rcpt, root) do
     ingress = [
       authenticate: authenticate,
       context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
@@ -566,8 +601,8 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp http(cfg) do
-    opts = [primary: cfg, path: @path, requester: [], receipts: @receipts_path]
+  defp http(cfg, ops) do
+    opts = [primary: cfg, path: @path, requester: [], receipts: @receipts_path] ++ ops
 
     case contained(fn -> HTTP.init(opts) end) do
       {:returned, %HTTP.Opts{} = opts} -> {:ok, opts}
@@ -978,9 +1013,10 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # v2 only (header, "Network"); v1 binds nothing and never reads it.
+  # v2 and v3 only (header, "Network"); v1 binds nothing and never reads it.
   defp network(:deny_all, _io), do: :ok
   defp network({:bearer_sha256, _}, io), do: runtime(io.loopback_only.())
+  defp network({:bearer_sha256, _, _}, io), do: runtime(io.loopback_only.())
 
   # material (see the header) is a separate argument from here to the bind step only;
   # it is never put in ctx, the composition, the ready event or any output. bindings
@@ -1009,10 +1045,11 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # The bind step, by the manifest's version: v1 no_bind, v2 rehearsal. boot/1 let no
-  # other choice through, and none has a clause here.
+  # The bind step, by the manifest's version: v1 no_bind, v2 and v3 rehearsal. boot/1 let
+  # no other choice through, and none has a clause here.
   defp bind_step(:deny_all), do: :no_bind
   defp bind_step({:bearer_sha256, _}), do: :rehearsal
+  defp bind_step({:bearer_sha256, _, _}), do: :rehearsal
 
   # Step 13 (header): a composition that did not start (it stopped whatever it had
   # started itself) closes the store, then internal.
@@ -1127,6 +1164,11 @@ defmodule RouteStore.Foreground do
   defp boot({:ok, %{} = summary, material, %Bindings{} = bindings, {:bearer_sha256, d}})
        when is_binary(d) and byte_size(d) == 32,
        do: {:ok, summary, material, bindings, {:bearer_sha256, d}}
+
+  defp boot({:ok, %{} = summary, material, %Bindings{} = bindings, {:bearer_sha256, c, o}})
+       when is_binary(c) and byte_size(c) == 32 and is_binary(o) and byte_size(o) == 32 and
+              c != o,
+       do: {:ok, summary, material, bindings, {:bearer_sha256, c, o}}
 
   # A refused output sink writes nothing to stderr: the event only.
   defp boot({:error, code}) when code in [:stderr_unexpected, :stdout_unexpected],
