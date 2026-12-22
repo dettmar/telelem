@@ -158,6 +158,9 @@ defmodule Telelem.Wire.Upstream do
        coordinator's `:DOWN` (the attach monitor) and `now < d`. Any of them
        stops the attempt before dialing.
     3. Connect and TLS (clamped, see below), then the same check.
+       A connect that fails with exactly `:econnrefused` is reported with
+       `Handoff.refused/2`; every other connect or TLS failure with
+       `Handoff.cleaned(h, id, :none)`, which never permits a fallback.
     4. `begin_dispatch(h, id, deadline: d)`. From its `:ok` the attempt's
        claim is `:possible`, whether or not it then sends.
     5. The same check, directly before the one `Mint.HTTP.request/5` call.
@@ -746,8 +749,15 @@ defmodule Telelem.Wire.Upstream do
   defp connect_failed(s, reason) do
     class = if reason == :econnrefused, do: :refused, else: :ambiguous
     note(s, {:connect_failed, s.lane.name, class, reason})
-    # No request byte was written: the attempt's own claim is :none.
-    _ = Handoff.cleaned(s.h, s.id, :none)
+
+    # No request byte was written: the attempt's own claim is :none. Gated:
+    # only the exact refusal is reported as one; the coordinator decides from
+    # its own state whether that proves anything.
+    _ =
+      if s.gate != nil and class == :refused,
+        do: Handoff.refused(s.h, s.id),
+        else: Handoff.cleaned(s.h, s.id, :none)
+
     reason = if s.gate, do: public_connect_reason(reason), else: reason
     send(s.ctl, {:telelem_wire, self(), s.id, {:connect_failed, class, reason}})
     exit(:normal)

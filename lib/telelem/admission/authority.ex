@@ -180,6 +180,17 @@ defmodule Telelem.Admission.Authority do
   def send_authorize(auth, gid) when is_pid(auth),
     do: :gen_server.send_request(auth, {:authorize, gid})
 
+  @doc """
+  Asynchronous `cancel/2` to the pinned authority pid `auth`, with the same
+  reply handling as `send_reserve/4`. Requests one process sends to `auth` are
+  handled in the order it sent them, so a `send_reserve/4` that follows sees
+  the slot and units this cancel released. The ledger decides what is
+  released: only a still-`:reserved` grant, never a dispatched one.
+  """
+  @spec send_cancel(pid(), grant_id()) :: :gen_server.request_id()
+  def send_cancel(auth, gid) when is_pid(auth),
+    do: :gen_server.send_request(auth, {:cancel, gid})
+
   @spec cancel(GenServer.server(), grant_id()) :: result()
   def cancel(auth, gid), do: GenServer.call(auth, {:cancel, gid})
 

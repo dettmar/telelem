@@ -133,7 +133,9 @@ defmodule Telelem.Handoff do
   Off by default; without it nothing below applies and every shape above is
   unchanged. It requires `:admission_authority` (the pinned local
   authority), `:terminal_deadline` and `attempts: [:primary]` exactly (one
-  attempt, the primary, no successor; any other id or list is refused). `units` is a trusted positive integer. The coordinator then
+  attempt, the primary, no successor; any other id or list is refused; see
+  "Refusal backup" for the one two-attempt mode). `units` is a trusted
+  positive integer. The coordinator then
   owns the admission calls for that attempt, through
   `Telelem.Admission.Authority.send_reserve/4` / `send_authorize/2` to the
   pinned pid (never re-resolved), so it never blocks on the authority:
@@ -183,6 +185,44 @@ defmodule Telelem.Handoff do
   `:reserved`, `:authorizing`, `:authorized`, `:refused`, `:abandoned`),
   never the grant token, op id or a raw authority reply.
 
+  ## Refusal report (`refused/2`) and refusal backup
+
+  `refused/2` is how a registered attempt says that its connect was refused.
+  It closes the attempt exactly as `cleaned(h, id, :none)` does. The
+  coordinator accepts it as a **proved pre-send refusal** only if its own
+  state agrees, in the same step: this attempt holds the current grant, that
+  grant is `:reserved` (no authorize was ever requested for it, so no send
+  permission exists or can follow), nothing was elected, and no cancel or
+  outcome came first. Then, and only then, it records `connect_refused`
+  ("Receipts"). In every other case the call is only the cleanup.
+
+  Refusal backup is opt-in: `coordinator_grant: {:refusal_backup, units}`
+  with `attempts: [:primary, :backup]` exactly. All of "Coordinator grant"
+  applies to one current attempt at a time, first `:primary`:
+
+    * Until the backup is opened, attaching `:backup` is
+      `{:error, :not_permitted}` and changes nothing.
+    * An accepted refusal of the primary before the deadline opens the
+      backup, once. In that one step the coordinator asks the pinned
+      authority to cancel the primary's never-authorized grant, makes
+      `:backup` the current attempt and sends the requester
+      `{:fallback, :backup}`. The backup's reservation is a later request
+      from the same process, so the authority handles the cancel first and
+      one slot is enough for both. Another request may take that slot in
+      between: the backup's reservation is then refused and the request ends.
+    * Any other end of the current attempt before an election (`cleaned/3`,
+      its `:DOWN`, a refused reservation or authorize, the deadline, authority
+      loss, a cancel) ends the request. No backup is opened: a timeout, a TLS
+      failure or a lost process is not a refusal. A refused backup ends it
+      too; there is no third attempt.
+    * The deadline is shared and never extended. A backup nobody attaches is
+      ended by it (`:dispatch_deadline`). A `:register_timeout` that fires
+      earlier closes the unopened or unattached backup: no fallback after it.
+
+  The coordinator trusts the attempt for one fact only: that the failure was
+  a refusal and not another connect failure. That nothing was sent does not
+  rest on that claim, as long as attempts send only after `begin_dispatch/3`.
+
   ## Receipts (opt-in: `receipts: [store:, producer:, store_mode:, meta:]`)
 
   Off by default; without it nothing is published and every shape above is
@@ -211,33 +251,40 @@ defmodule Telelem.Handoff do
       mode; it must equal `meta.mode` (and so the store's actual mode).
     * `meta`: exactly `receipt_meta/1` of the trusted `Prepared` value
       (`tenant_id`, gateway `request_id`, `route_rev`, `deployment_id` of the
-      primary, `mode`).
+      primary, `mode`), plus `backup_deployment_id` exactly when
+      `coordinator_grant` is `{:refusal_backup, _}` (required there, refused
+      otherwise).
 
   The coordinator opens exactly one `Telelem.Receipts.Writer` (it is the only
   owner) at the end of `init/1` and keeps the advanced writer after every
   publication result, so a failed publication leaves a sequence gap that
   later records declare. Publication is one synchronous ETS insert that never
   waits on the store; its result never changes the request. Events, in
-  sequence order (attempt `1` with the primary's deployment for `dispatch`
-  and `commit`; attempt `0`, deployment `none` for the others):
+  sequence order (attempt `1` with the primary's deployment, or `2` with the
+  backup's, for `dispatch`, `connect_refused` and `commit`; attempt `0`,
+  deployment `none` for the others):
 
     1. `ingress` (exposure `none`) at start.
-    2. `dispatch` (`possible`) immediately after the one permission reply,
+    2. `connect_refused` (`none`) at an accepted `refused/2`, at most once per
+       attempt and never with that attempt's `dispatch`; recorded before the
+       requester learns of the fallback or the outcome.
+    3. `dispatch` (`possible`) immediately after the one permission reply,
        before any trace or observer work; the deadline check stays right
        before the reply.
-    3. `commit` (`possible`) once, when the stream commits: before the first
+    4. `commit` (`possible`) once, when the stream commits: before the first
        chunk is forwarded, or, for a finish-first commit, after the marker and
        the winner's decision were sent.
-    4. `authority_down` only while no outcome is reached, including an
+    5. `authority_down` only while no outcome is reached, including an
        authorized terminal that still awaits its write acknowledgement.
-    5. `terminal` once, immediately before the outcome is sent to the
+    6. `terminal` once, immediately before the outcome is sent to the
        requester, with that outcome's kind. `done` therefore means only a
        local marker-write acknowledgement processed before the deadline.
 
   Exposure of `authority_down` and `terminal` is `possible` exactly when the
   dispatch permission was released, else `none`; it is not taken from the
-  ledger or from what was published. No `connect_refused` is ever inferred,
-  and usage stays unknown (`Telelem.Receipts.Receipt`). An exception raised
+  ledger or from what was published. `connect_refused` is never inferred from
+  a cleanup, an exit or a missing dispatch, and usage stays unknown
+  (`Telelem.Receipts.Receipt`). An exception raised
   while publishing disables this request's evidence for good (no later
   record, in particular no terminal), so its receipt can never read
   complete. `terminate/2` publishes nothing. Status and report carry only
@@ -340,6 +387,7 @@ defmodule Telelem.Handoff do
 
   ## Messages to the requester (`{:telelem_handoff, handoff_pid, msg}`)
 
+      {:fallback, :backup}                   # refusal backup only: start :backup, once
       {:elected, attempt_id}                 # informational; write nothing yet
       {:data, chunk}                         # committed semantic bytes, in order
       {:terminal, marker, deadline}          # terminal_ack only: see below
@@ -485,7 +533,9 @@ defmodule Telelem.Handoff do
       `:never_registered`.
     * `:coordinator_grant`. Default `nil`. `{:one_primary, units}` opts in to
       "Coordinator grant". Requires `:admission_authority`,
-      `:terminal_deadline` and `attempts: [:primary]` exactly. A
+      `:terminal_deadline` and `attempts: [:primary]` exactly.
+      `{:refusal_backup, units}` opts in to "Refusal backup" as well and
+      requires `attempts: [:primary, :backup]` exactly. A
       `:terminal_deadline` more than `2^32 - 1 - 1000` ms (4_294_966_295)
       ahead of now stops with `{:bad_option, :terminal_deadline}` before
       any timer is armed; a past one is accepted.
@@ -895,6 +945,20 @@ defmodule Telelem.Handoff do
   def cleaned(h, id, charge) when charge in [:none, :possible],
     do: call(h, {:cleaned, id, charge})
 
+  @doc """
+  Attempt only: its connect was refused (`:econnrefused`) and it holds no
+  transport. Closes the attempt like `cleaned(h, id, :none)`, instead of it;
+  call one of the two, once. Only the process registered as `id` may call it.
+
+  If the coordinator's own state proves that no send permission was requested
+  for this attempt, it also records `connect_refused` and, with
+  `{:refusal_backup, _}`, opens the backup (see "Refusal report"). The caller
+  is not told which: `:ok` means only that the attempt is closed.
+
+  Never use it for any other failure (timeout, reset, TLS, unreachable).
+  """
+  def refused(h, id), do: call(h, {:refused, id})
+
   defp call(h, msg) do
     GenServer.call(h, msg, @call_timeout)
   catch
@@ -965,7 +1029,7 @@ defmodule Telelem.Handoff do
         # deadline no wait can cover, before any timer or registration.
         {:stop, {:bad_option, :terminal_deadline}}
 
-      not (is_nil(receipts_cfg) or (grant_opt != nil and terminal_ack and receipts_cfg != :error)) ->
+      not receipts_allowed?(receipts_cfg, grant_opt, terminal_ack) ->
         {:stop, {:bad_option, :receipts}}
 
       not valid_activation?(activation_limit, grant_opt, terminal_ack, receipts_cfg, deadline) ->
@@ -1219,6 +1283,10 @@ defmodule Telelem.Handoff do
       {:ok, %{pid: p}} when is_pid(p) ->
         {:reply, {:error, :already_attached}, s}
 
+      {:ok, _} when s.grant != nil and s.grant.id != id ->
+        # Refusal backup: not opened (yet). Nothing is registered.
+        {:reply, {:error, :not_permitted}, s}
+
       {:ok, a} when s.grant != nil ->
         grant_attach(s, id, a, from, deadline)
 
@@ -1383,6 +1451,26 @@ defmodule Telelem.Handoff do
         |> close(id, :ack, claim)
         |> after_close(id, :winner_closed)
         |> then(&reply_finalize(:ok, &1))
+    end
+  end
+
+  def handle_call({:refused, id}, {pid, _}, s) do
+    case owned(s, id, pid) do
+      {:error, _} = e ->
+        {:reply, e, s}
+
+      {:ok, %{cleanup: c}} when c != nil ->
+        {:reply, {:error, :duplicate}, trace(s, {:duplicate_cleanup, id})}
+
+      {:ok, a} ->
+        Process.demonitor(a.mon, [:flush])
+
+        s =
+          if refusal_proved?(s, id, a),
+            do: accept_refusal(s, id),
+            else: s |> close(id, :ack, :none) |> after_close(id, :winner_closed)
+
+        reply_finalize(:ok, s)
     end
   end
 
@@ -1756,7 +1844,13 @@ defmodule Telelem.Handoff do
   end
 
   defp close(s, id, cleanup, claim) do
-    s = drop_grant_request(s, {:cancel, :closed})
+    # Only the current attempt's own request: closing an unopened backup must
+    # not abandon the primary's reservation or authorize.
+    s =
+      if match?(%{id: ^id}, s.grant),
+        do: drop_grant_request(s, {:cancel, :closed}),
+        else: s
+
     a = s.attempts[id]
     if a.deadline, do: Process.cancel_timer(elem(a.deadline, 0))
 
@@ -1785,10 +1879,16 @@ defmodule Telelem.Handoff do
   end
 
   defp check_no_winner(s) do
-    if s.phase == :open and all_closed?(s),
+    if s.phase == :open and (all_closed?(s) or grant_attempt_closed?(s)),
       do: set_outcome(s, {:failed, :no_winner}),
       else: s
   end
+
+  # Coordinator grant: only the current attempt can win. An accepted refusal
+  # moves the grant to the backup before this is asked, so a backup that was
+  # not opened never keeps the request alive.
+  defp grant_attempt_closed?(%{grant: %{id: id}} = s), do: s.attempts[id].cleanup != nil
+  defp grant_attempt_closed?(_), do: false
 
   defp ended(%{phase: :committed}, reason), do: {:incomplete, reason}
   defp ended(_s, reason), do: {:failed, reason}
@@ -1847,13 +1947,19 @@ defmodule Telelem.Handoff do
       is_integer(units) and units > 0 and admission != nil and is_integer(deadline) and
         ids == [:primary]
 
+  defp valid_grant_opt?({:refusal_backup, units}, admission, ids, deadline),
+    do:
+      is_integer(units) and units > 0 and admission != nil and is_integer(deadline) and
+        ids == [:primary, :backup]
+
   defp valid_grant_opt?(_, _, _, _), do: false
 
   defp new_grant(nil, _ids), do: nil
 
-  # gid is the private token; req/from the one outstanding request and the
-  # one reply owed for it. Only `phase` is ever shown outside.
-  defp new_grant({:one_primary, units}, [id]),
+  # id is the current attempt (the first one; an accepted refusal moves it to
+  # the backup). gid is the private token; req/from the one outstanding request
+  # and the one reply owed for it. Only `phase` is ever shown outside.
+  defp new_grant({_mode, units}, [id | _]),
     do: %{id: id, units: units, phase: :idle, gid: nil, req: nil, from: nil}
 
   defp put_grant(s, kv), do: %{s | grant: Map.merge(s.grant, Map.new(kv))}
@@ -1955,6 +2061,51 @@ defmodule Telelem.Handoff do
     end
   end
 
+  # ── Refusal (see "Refusal report" in the moduledoc) ──────────────────────
+
+  # The coordinator's own proof that this attempt sent nothing: its grant is
+  # the current one and still only reserved. The phase leaves :reserved in the
+  # step that sends the authorize, and never returns to it for this attempt,
+  # so no permission was released and none can be. The rest keeps a refusal
+  # that lost to a cancel or an outcome from recording anything after it.
+  defp refusal_proved?(%{grant: %{id: id, phase: :reserved, req: nil}} = s, id, a),
+    do: s.phase == :open and s.outcome == nil and a.cancelled == nil and not a.dispatched
+
+  defp refusal_proved?(_s, _id, _a), do: false
+
+  # Evidence first, then the close, then at most one backup.
+  defp accept_refusal(s, id) do
+    s =
+      s
+      |> receipt(:connect_refused)
+      |> trace({:attempt_refused, id})
+      |> close(id, :ack, :none)
+
+    cond do
+      # No backup configured, this was the backup, or it is already closed.
+      not backup_waiting?(s, id) -> after_close(s, id, :winner_closed)
+      past_deadline?(s) -> set_outcome(s, ended(s, :dispatch_deadline))
+      true -> open_backup(s)
+    end
+  end
+
+  defp backup_waiting?(s, :primary),
+    do: match?(%{pid: nil, cleanup: nil}, s.attempts[:backup])
+
+  defp backup_waiting?(_s, _id), do: false
+
+  # The cancel is sent before the backup can attach, so before its reserve:
+  # one sender, so the authority handles them in that order. Its reply is
+  # abandoned: the grant was never authorized, and if the authority is gone
+  # its :DOWN ends the request.
+  defp open_backup(%{grant: g} = s) do
+    req = Telelem.Admission.Authority.send_cancel(s.authority, g.gid)
+    _ = :gen_server.receive_response(req, 0)
+    s = put_grant(s, id: :backup, phase: :idle, gid: nil)
+    send(s.requester, {@tag, self(), {:fallback, :backup}})
+    trace(s, {:fallback, :backup})
+  end
+
   defp grant_refused(s, g, reason) do
     GenServer.reply(g.from, {:cancel, reason})
 
@@ -2026,9 +2177,10 @@ defmodule Telelem.Handoff do
   Projects the receipt metadata the coordinator may hold from one prepared
   request: `%{tenant_id, request_id, route_rev, deployment_id, mode}`, with
   `request_id` the gateway-generated id and `deployment_id` the plan's
-  primary. The body, target, principal subject and deadlines are not part of
-  it. Returns `{:error, :invalid_prepared}` if the plan does not belong to the
-  pinned revision.
+  primary; plus `backup_deployment_id` only if the plan has a backup. The
+  body, target, principal subject and deadlines are not part of it. Returns
+  `{:error, :invalid_prepared}` if the plan does not belong to the pinned
+  revision, or has a backup the revision does not allow.
   """
   @spec receipt_meta(Telelem.Serve.Ingress.Prepared.t()) ::
           {:ok, map()} | {:error, :invalid_prepared}
@@ -2038,13 +2190,18 @@ defmodule Telelem.Handoff do
          true <-
            plan.rev == rev.rev and plan.digest == rev.digest and p.route_id == rev.route_id and
              plan.primary in rev.deployments,
-         meta = %{
-           tenant_id: p.tenant_id,
-           request_id: p.gateway_id,
-           route_rev: rev.rev,
-           deployment_id: plan.primary,
-           mode: p.mode
-         },
+         true <- plan_backup?(plan, rev),
+         meta =
+           with_backup(
+             %{
+               tenant_id: p.tenant_id,
+               request_id: p.gateway_id,
+               route_rev: rev.rev,
+               deployment_id: plan.primary,
+               mode: p.mode
+             },
+             plan.backup
+           ),
          true <- valid_meta?(meta) do
       {:ok, meta}
     else
@@ -2053,6 +2210,16 @@ defmodule Telelem.Handoff do
   end
 
   def receipt_meta(_), do: {:error, :invalid_prepared}
+
+  defp plan_backup?(%{backup: :none}, _rev), do: true
+
+  defp plan_backup?(plan, rev),
+    do:
+      plan.backup in rev.deployments and plan.max_attempts == 2 and rev.max_attempts == 2 and
+        rev.fallback_on_refusal
+
+  defp with_backup(meta, :none), do: meta
+  defp with_backup(meta, id), do: Map.put(meta, :backup_deployment_id, id)
 
   # Contract §2 initial ceilings, checked against the store's actual
   # configuration (Producer.binding/2), not against the handle's fields.
@@ -2083,7 +2250,11 @@ defmodule Telelem.Handoff do
   end
 
   defp valid_meta?(%{} = m) when not is_struct(m) do
-    Enum.sort(Map.keys(m)) == [:deployment_id, :mode, :request_id, :route_rev, :tenant_id] and
+    {backup, base} = Map.pop(m, :backup_deployment_id)
+
+    Enum.sort(Map.keys(base)) == [:deployment_id, :mode, :request_id, :route_rev, :tenant_id] and
+      (not is_map_key(m, :backup_deployment_id) or
+         (Telelem.Receipts.Event.valid_id?(backup) and backup != m.deployment_id)) and
       Telelem.Receipts.Event.valid_id?(m.tenant_id) and
       Telelem.Receipts.Event.valid_id?(m.request_id) and
       Telelem.Receipts.Event.valid_id?(m.deployment_id) and is_integer(m.route_rev) and
@@ -2091,6 +2262,15 @@ defmodule Telelem.Handoff do
   end
 
   defp valid_meta?(_), do: false
+
+  # Asked after the grant option was validated. The backup's deployment is
+  # named exactly when a backup is possible.
+  defp receipts_allowed?(nil, _grant, _ack), do: true
+
+  defp receipts_allowed?(%{meta: meta}, {mode, _units}, true),
+    do: is_map_key(meta, :backup_deployment_id) == (mode == :refusal_backup)
+
+  defp receipts_allowed?(_cfg, _grant, _ack), do: false
 
   # The handle must be exactly the canonical producer of the pinned store
   # (ETS reads only, see Producer.binding/2), and that store's actual mode
@@ -2130,11 +2310,18 @@ defmodule Telelem.Handoff do
             writer: w,
             route_rev: m.route_rev,
             deployment_id: m.deployment_id,
+            backup_deployment_id: Map.get(m, :backup_deployment_id),
             state: :recording
           }
 
         {:error, _} ->
-          %{writer: nil, route_rev: nil, deployment_id: nil, state: :disabled}
+          %{
+            writer: nil,
+            route_rev: nil,
+            deployment_id: nil,
+            backup_deployment_id: nil,
+            state: :disabled
+          }
       end
 
     Map.merge(r, %{permitted: false, terminal: false})
@@ -2169,12 +2356,14 @@ defmodule Telelem.Handoff do
   # terminal, so the receipt cannot read complete. Never affects the request.
   defp publish_receipt(s, r, kind, outcome) do
     {tenant, request} = r.writer.key
-    attempt? = kind in [:dispatch, :commit]
+
+    {attempt, deployment} =
+      if kind in [:dispatch, :connect_refused, :commit], do: receipt_lane(s, r), else: {0, :none}
 
     exposure =
       cond do
-        attempt? -> :possible
-        kind == :ingress -> :none
+        kind in [:dispatch, :commit] -> :possible
+        kind in [:ingress, :connect_refused] -> :none
         r.permitted -> :possible
         true -> :none
       end
@@ -2183,8 +2372,8 @@ defmodule Telelem.Handoff do
       tenant_id: tenant,
       request_id: request,
       route_rev: r.route_rev,
-      attempt: if(attempt?, do: 1, else: 0),
-      deployment_id: if(attempt?, do: r.deployment_id, else: :none),
+      attempt: attempt,
+      deployment_id: deployment,
       at_ms: System.monotonic_time(:millisecond),
       kind: kind,
       outcome: outcome,
@@ -2203,6 +2392,10 @@ defmodule Telelem.Handoff do
 
     trace(%{s | receipts: r}, {:receipt, kind, result})
   end
+
+  # The current attempt: only it can be refused, dispatch or commit.
+  defp receipt_lane(%{grant: %{id: :backup}}, r), do: {2, r.backup_deployment_id}
+  defp receipt_lane(_s, r), do: {1, r.deployment_id}
 
   # Fixed terms only; nothing from the event or the store. Any other result
   # raises inside publish_receipt/4's try and disables evidence as a fault.
@@ -2223,6 +2416,7 @@ defmodule Telelem.Handoff do
     :finish,
     :terminal_written,
     :cleaned,
+    :refused,
     :cancel,
     :status,
     :activate
