@@ -953,27 +953,28 @@ defmodule RouteStore.ForegroundTest do
 
   ## a listener returned by the bind step (never selected in production) ----------------
 
-  # An opened ctx whose bind step returned a handle over two plain processes (no socket).
-  # comp_stop reports whether both were already gone when it ran.
+  # An opened ctx whose bind step returned a handle over three plain processes (no socket;
+  # the fence here halts nothing, test/telelem/serve/runner_fence_test.exs has the real
+  # one). comp_stop reports whether the server and the holder were gone when it ran.
   defp opened_with_listener do
     me = self()
-    pids = [server, holder] = for _ <- 1..2, do: elem(Agent.start(fn -> nil end), 1)
+    pids = [server, holder, fence] = for _ <- 1..3, do: elem(Agent.start(fn -> nil end), 1)
     on_exit(fn -> Enum.each(pids, &Process.exit(&1, :kill)) end)
     mons = Map.new(pids, &{Process.monitor(&1), &1})
-    l = %Listener{server: server, holder: holder, port: 4433, monitors: mons}
+    l = %Listener{server: server, holder: holder, fence: fence, port: 4433, monitors: mons}
 
     comp_stop = fn _comp ->
-      send(me, {:listener_gone, not Enum.any?(pids, &Process.alive?/1)})
+      send(me, {:listener_gone, not Enum.any?([server, holder], &Process.alive?/1)})
       :ok
     end
 
     {ctx, io} = opened(%{bind: {:ok, l}, comp_stop: comp_stop})
     assert ctx.listener === l
-    {ctx, io, server}
+    {ctx, io}
   end
 
   test "listener: ready says bound; a stop ends the listener, then composition, then store" do
-    {ctx, io, _server} = opened_with_listener()
+    {ctx, io} = opened_with_listener()
     assert {:publish, ready} = F.ready_decision(ctx, io)
     assert %{listener: "bound", serving: "not_authorized"} = ready
     _ = calls()
@@ -982,14 +983,17 @@ defmodule RouteStore.ForegroundTest do
     assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.await(ctx, io)
     assert calls() == @teardown
     assert_received {:listener_gone, true}
+    # The stop leaves the runner-loss fence to the halt that follows.
+    assert Process.alive?(ctx.listener.fence)
   end
 
-  test "listener: its exit, before or after ready, tears down once, internal" do
-    for decide <- [&F.ready_decision/2, &F.await/2] do
-      {ctx, io, server} = opened_with_listener()
-      ref = Process.monitor(server)
-      Process.exit(server, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^server, :killed}
+  test "listener: its exit or its fence's, before or after ready, tears down once, internal" do
+    for decide <- [&F.ready_decision/2, &F.await/2], part <- [:server, :fence] do
+      {ctx, io} = opened_with_listener()
+      pid = Map.fetch!(ctx.listener, part)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
       _ = calls()
 
       assert decide.(ctx, io) == {:exit, 1, @internal}
@@ -999,7 +1003,7 @@ defmodule RouteStore.ForegroundTest do
   end
 
   test "listener: a lost store stops the listener, then the composition; no close" do
-    {ctx, io, _server} = opened_with_listener()
+    {ctx, io} = opened_with_listener()
     _ = calls()
     send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
     assert F.await(ctx, io) == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}

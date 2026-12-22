@@ -12,26 +12,32 @@ defmodule Telelem.Serve.Listener do
   Nothing selects it: the production bind step is `no_bind/1`, and starting this module
   is neither authorized nor implied by a passing check.
 
-  **Required gate before any bind is selected: a runner-loss fence.** It does not exist.
-  The processes here are unlinked from the runner, so a runner that dies without halting
-  the VM (for example killed) would leave the listener accepting, with no owner to stop
-  it, in a VM that still holds the store lock.
+  **Runner-loss fence.** The listener and the holder are unlinked from the runner, so
+  alone they would outlive a runner that dies without halting the VM. `start/4` therefore
+  first spawns one fence process that monitors the calling process. When that process
+  exits, for any reason, a normal return included, the fence halts this VM with status 1
+  and `flush: false`: no output, no drain, no store close, as if the VM had been killed.
+  That ends every socket the VM holds and releases the store lock. The fence is never
+  disarmed, by `stop/1` or by a failed start: from step 2 on, the runner must end by
+  halting the VM. The runner monitors the fence as it does the listener, so a lost fence
+  makes `lost?/1` true and is a `DOWN` that ends in the runner's teardown.
 
   `start/4`, in the calling (runner) process:
 
     1. arms this VM's one launch permit (`OneShotSSL.Permit.arm/1`) with the final check; a
        second start in the same VM is refused here;
-    2. starts the SNI holder with the certificate and key;
+    2. spawns the fence, then starts the SNI holder with the certificate and key;
     3. starts Bandit with `options/2`: `ListenerSpec.options/0` unchanged plus the plug,
        `127.0.0.1`, the port, `OneShotSSL` and the SNI callback. No credential is in the
        options. `OneShotSSL.listen/2`, in the listener process, claims the permit and runs
        the final check right before the delegated listen;
     4. reads the bound address back.
 
-  Each process is started linked with `trap_exit` set only for the duration of `start/4`,
-  then monitored and unlinked at once. An exit therefore reaches the runner only as the
-  `DOWN` of an exact monitor and cannot kill it. Any failure stops what was started,
-  revokes an unclaimed permit and is the fixed `:error`; no reason is returned.
+  The holder and Bandit are started linked with `trap_exit` set only for the duration of
+  `start/4`, then monitored and unlinked at once; the fence is never linked. An exit
+  therefore reaches the runner only as the `DOWN` of an exact monitor and cannot kill it.
+  Any failure stops what was started except the fence, revokes an unclaimed permit and is
+  the fixed `:error`; no reason is returned.
 
   Nothing is rebound: if the listener process dies, Thousand Island's restarts are denied
   by the consumed permit, its supervisor gives up and the runner gets that `DOWN`.
@@ -44,19 +50,22 @@ defmodule Telelem.Serve.Listener do
   1000 ms gives `:error` and may stay open until the VM halts.
 
   Limits: the starts, the final check and the address read are not bounded here. The final
-  check is a snapshot.
+  check is a snapshot. The fence acts on the runner's exit only: not on a runner that is
+  alive but stuck, and not if the fence itself was killed and the runner then dies before
+  it has handled that `DOWN`.
   """
 
   alias Telelem.Serve.{ListenerSpec, OneShotSSL}
   alias Telelem.Serve.OneShotSSL.Permit
   alias __MODULE__.SNI
 
-  @enforce_keys [:server, :holder, :port, :monitors]
+  @enforce_keys [:server, :holder, :fence, :port, :monitors]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
           server: pid(),
           holder: pid(),
+          fence: pid(),
           port: :inet.port_number(),
           monitors: %{reference() => pid()}
         }
@@ -79,14 +88,14 @@ defmodule Telelem.Serve.Listener do
   def start(_material, _plug, _port, _check), do: :error
 
   defp armed(certs_keys, plug, port) do
+    fence = fence()
+    mons = %{Process.monitor(fence) => fence}
     old = Process.flag(:trap_exit, true)
 
     result =
-      with {:ok, holder, mons} <- launch(fn -> SNI.start_link(certs_keys) end, %{}) do
-        case launch(fn -> Bandit.start_link(options(plug, port)) end, mons) do
-          {:ok, server, mons} -> bound(server, holder, mons)
-          :error -> stopped([{holder, @holder_stop_ms}], mons)
-        end
+      case launch(fn -> SNI.start_link(certs_keys) end, mons) do
+        {:ok, holder, mons} -> served(holder, fence, plug, port, mons)
+        :error -> stopped([], mons)
       end
 
     Process.flag(:trap_exit, old)
@@ -94,10 +103,32 @@ defmodule Telelem.Serve.Listener do
     result
   end
 
-  defp bound(server, holder, mons) do
+  # The runner-loss fence (module doc), not linked to anything. A runner that is already
+  # dead when the monitor is set gives its DOWN at once, so no death is missed.
+  defp fence do
+    runner = self()
+
+    spawn(fn ->
+      ref = Process.monitor(runner)
+
+      receive do
+        {:DOWN, ^ref, :process, ^runner, _reason} -> :erlang.halt(1, flush: false)
+      end
+    end)
+  end
+
+  defp served(holder, fence, plug, port, mons) do
+    case launch(fn -> Bandit.start_link(options(plug, port)) end, mons) do
+      {:ok, server, mons} -> bound(server, holder, fence, mons)
+      :error -> stopped([{holder, @holder_stop_ms}], mons)
+    end
+  end
+
+  defp bound(server, holder, fence, mons) do
     case contained(fn -> ThousandIsland.listener_info(server) end) do
       {:returned, {:ok, {@ip, port}}} when is_integer(port) and port > 0 ->
-        {:ok, %__MODULE__{server: server, holder: holder, port: port, monitors: mons}}
+        {:ok,
+         %__MODULE__{server: server, holder: holder, fence: fence, port: port, monitors: mons}}
 
       _ ->
         stopped(stops(server, holder), mons)
@@ -142,7 +173,7 @@ defmodule Telelem.Serve.Listener do
   """
   def tls_options, do: [sni_fun: &SNI.sni/1]
 
-  @doc "The bounded stop: the listener, then the holder; see the module doc."
+  @doc "The bounded stop: the listener, then the holder, not the fence; see the module doc."
   @spec stop(t()) :: :ok | :error
   def stop(%__MODULE__{} = l), do: stop_all(stops(l.server, l.holder), l.monitors)
 
@@ -161,10 +192,10 @@ defmodule Telelem.Serve.Listener do
     if gone and Enum.all?(results, &(&1 == {:returned, :ok})), do: :ok, else: :error
   end
 
-  @doc "True if the listener supervisor or the holder is dead. Never waits."
+  @doc "True if the listener supervisor, the holder or the fence is dead. Never waits."
   @spec lost?(t()) :: boolean()
-  def lost?(%__MODULE__{server: s, holder: h}),
-    do: not (Process.alive?(s) and Process.alive?(h))
+  def lost?(%__MODULE__{server: s, holder: h, fence: f}),
+    do: not Enum.all?([s, h, f], &Process.alive?/1)
 
   defp contained(fun) do
     {:returned, fun.()}

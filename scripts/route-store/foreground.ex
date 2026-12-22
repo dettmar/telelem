@@ -147,10 +147,14 @@
 # Island allows 15 s) is such a failure. Its exact monitors count as the composition's do
 # in steps 14c and 15.
 #
-# Required gate before any bind step is selected: a runner-loss fence. It does not exist.
-# The store, the composition and a listener are not linked to the runner, so a runner that
-# dies without reaching the halt (for example killed) would leave a bound listener
-# accepting, with no owner, in a VM that still holds the store lock.
+# Runner loss. The store, the composition and a listener are not linked to the runner. If
+# it dies without reaching the halt (for example killed), the fence that the listener's
+# owner module spawned before its listen halts this VM at once: exit 1, no event, no store
+# close, the listen socket and the store lock released with the process. The runner
+# monitors that fence as one of the listener's exact monitors, so its loss is the
+# listener's loss above. There is no fence without a listener, so none in production: a
+# runner lost there leaves a listener-disabled VM that still holds the store lock, and
+# recovery is manual (below).
 #
 # Nothing in this VM bounds the composition's starts, G3 or the bind step, and the host
 # launcher (scripts/route-store/launch boot-artifact) has no startup deadline: it execs
@@ -163,8 +167,9 @@
 #
 # Exit status: 0 stopped; 2 usage or store-directory contract; 3 store refused; 4 lock
 # not held; 5 boot check refused (op "boot"); 6 runtime refused (op "runtime"); 1
-# internal. Exit 0 is never readiness: a SIGTERM before the handler swap goes to OTP's
-# default handler (init:stop) and the VM may exit 0 with no event at all. Only the
+# internal, or, only with a listener, runner loss (above; no event). Exit 0 is never
+# readiness: a SIGTERM before the handler swap goes to OTP's default handler
+# (init:stop) and the VM may exit 0 with no event at all. Only the
 # "ready" event means ready, and it does not authorize serving. A boot that never
 # reaches main/1 is not bounded here; the caller needs its own startup deadline.
 # Output is fixed: JSON events with closed-set codes and digests on stdout, fixed
