@@ -82,6 +82,8 @@ defmodule Telelem.Serve.HTTP.Writer do
     HTTP.slot_put(key, %{slot | header: :called})
     conn = Plug.Conn.send_chunked(HTTP.stream_conn(slot.conn, request_id), 200)
 
+    # Pinned Plug 1.21.0: `send_chunked/2` returns a conn or raises (also for any
+    # adapter reply but `{:ok, _, _}`), which Requester treats as unconfirmed.
     case conn do
       %Plug.Conn{state: :chunked, status: 200} ->
         HTTP.slot_put(key, %{slot | conn: conn, header: :ok, ok_calls: 1})
@@ -89,9 +91,6 @@ defmodule Telelem.Serve.HTTP.Writer do
 
       %Plug.Conn{} ->
         HTTP.slot_put(key, %{slot | conn: conn, header: :called})
-        {:error, :not_chunked}
-
-      _ ->
         {:error, :not_chunked}
     end
   end
