@@ -1,0 +1,106 @@
+#!/bin/bash -p
+# Client for the gateway's route operations, POST /v1/ops/{plan,apply,read}
+# (docs/m2a-contracts.md §4). One attempt, never retried. The response body goes from
+# curl to stdout byte for byte; the HTTP status goes to stderr. This script never reads
+# the body: its exit status is about the transfer only, NEVER about whether the operation
+# succeeded. `help` below has the usage and the exit statuses.
+#
+# It connects to 127.0.0.1:N as https://localhost and trusts only the CA in --cacert.
+# The token goes to curl on stdin, never in an argument, an environment or any output.
+# The JSON is an argument here and to curl, visible to other local processes.
+#
+# Run it directly, not as `bash scripts/telelem-ops`: -p makes bash ignore the caller's
+# SHELLOPTS, BASHOPTS, BASH_ENV and exported functions. The next line resets again the
+# options that would change the exit status or expose the token, but cannot undo noexec.
+set +o errexit +o pipefail +o xtrace +o allexport -o nounset
+unset token
+LC_ALL=C
+
+help='usage: telelem-ops --port N --cacert FILE --token-file FILE plan|apply|read JSON
+
+stdout: the response body, unchanged. stderr: the HTTP status and messages.
+The exit status describes the transfer only, never whether the operation succeeded:
+  0   a complete HTTP response was forwarded: it declared a Content-Length of at least 1
+      and had exactly that many body bytes. Its status does not matter: a conflict, a
+      denial or a gateway error is also 0. Read the HTTP status and the JSON for the
+      result.
+  2   usage error or unreadable input file; nothing was sent
+  5   incomplete or unknown transfer: the request may have been processed, and stdout
+      may hold part of a response. Do not use it.
+  69  definitely not sent
+Nothing is retried. After an apply that ends in 5, or in HTTP status 504, the change may
+have been committed: do not repeat it, run read and compare last_plan_digest with the
+plan_digest you sent. A match confirms it; a mismatch does not prove it never landed.'
+
+say() { printf 'telelem-ops: %s\n' "$*" >&2; }
+die() { local code=$1; shift; say "$*"; exit "$code"; }
+# Arguments are never echoed: one may be a token given by mistake.
+usage() { die 2 "$1"$'\n'"$help"; }
+
+port='' cacert='' token_file=''
+while [[ ${1-} == -* ]]; do
+  case $1 in
+    --port) v=port ;;
+    --cacert) v=cacert ;;
+    --token-file) v=token_file ;;
+    --help) usage "help" ;;
+    *) usage "unknown option" ;;
+  esac
+  [[ -n ${2-} ]] || usage "$1 needs a value"
+  [[ -z ${!v} ]] || usage "$1 given twice"
+  printf -v "$v" '%s' "$2"
+  shift 2
+done
+[[ -n $port && -n $cacert && -n $token_file ]] || usage "--port, --cacert and --token-file are required"
+(($# == 2)) || usage "expected one operation and one JSON argument"
+verb=$1 json=$2
+case $verb in plan | apply | read) ;; *) usage "unknown operation" ;; esac
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || usage "--port must be 1 to 65535"
+[[ -f $cacert && -r $cacert ]] || die 2 "--cacert is not a readable file"
+[[ -f $token_file && -r $token_file ]] || die 2 "--token-file is not a readable file"
+
+# The gateway's token grammar and size bound (Telelem.Serve.Bearer: 1024 bytes with
+# "Bearer "). It also keeps the token to one header line.
+token=$(<"$token_file")
+[[ ${#token} -le 1017 && $token =~ ^[A-Za-z0-9._~+/-]+=*$ ]] ||
+  die 2 "--token-file does not hold exactly one bearer token"
+
+curl=$(type -P curl) || die 69 "curl not found; nothing was sent"
+
+# A signal to this script does not end it before it has reported on the transfer.
+trap : HUP INT TERM
+
+# --disable (first) ignores .curlrc; `env -i` drops proxy, CA, key-log and other settings
+# from the environment. --capath replaces the CA directory built into curl, which
+# --cacert alone leaves trusted. The empty Expect stops curl from adding one. The time
+# limit exceeds the gateway's body read plus its two store calls (5 s each). --no-buffer
+# makes curl check every write to stdout; `--output -` allows any byte on a terminal.
+# The body goes straight to this script's stdout (fd 3); $report is curl's stderr only.
+exec 3>&1 || die 2 "stdout is closed; nothing was sent"
+report=$(printf 'Authorization: Bearer %s\n' "$token" 2>/dev/null |
+  /usr/bin/env -i "$curl" --disable --silent --show-error \
+    --proto =https --http1.1 --noproxy '*' --max-time 30 \
+    --resolve "localhost:$port:127.0.0.1" --cacert "$cacert" --capath /dev/null \
+    --header @- --header 'Content-Type: application/json' --header 'Expect:' \
+    --data-raw "$json" --no-buffer --output - \
+    --write-out '%{stderr}telelem-ops: HTTP status %{http_code}, %{size_download} body bytes, content-length %header{content-length}\n' \
+    --url "https://localhost:$port/v1/ops/$verb" 2>&1 >&3 3>&-)
+rc=$?
+printf '%s\n' "$report" >&2
+
+readback="do not repeat the apply; run read and compare last_plan_digest with the plan_digest you sent"
+case $rc in
+  # Resolve, connect, TLS handshake, certificate check, CA file: before any request.
+  6 | 7 | 35 | 60 | 77) die 69 "no connection to the gateway (curl exit $rc); nothing was sent" ;;
+esac
+# curl also exits 0 if the peer closes in the middle of the headers. It counts a body byte
+# only after their end, so a length of 1 or more that matches proves both are complete. 0
+# proves nothing, and the gateway never sends an empty body.
+complete='^telelem-ops: HTTP status [1-9][0-9][0-9], ([1-9][0-9]*) body bytes, content-length ([1-9][0-9]*)$'
+if ((rc == 0)) && [[ ${report##*$'\n'} =~ $complete && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]; then
+  [[ $verb != apply ]] || say "if the HTTP status is 504, the change may have been committed: $readback"
+  exit 0
+fi
+say "incomplete or unknown transfer (curl exit $rc); do not use what is on stdout"
+[[ $verb != apply ]] || say "the change may have been committed: $readback"
+exit 5
