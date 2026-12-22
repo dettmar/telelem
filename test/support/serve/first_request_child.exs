@@ -2,14 +2,14 @@
 # production listener owner and not the artifact entry.
 #
 # It serves the plug options of the production RouteStore.Foreground.Composition behind
-# pinned Bandit over TLS on 127.0.0.1 port 0, with exactly one value replaced: the
-# composition's own deny-all `authenticate` becomes a Telelem.Serve.Bearer callback.
-# Everything else (FileStore, Instance and authority, receipts store, tree, Primary,
-# HTTP, Requester, guarded Upstream) is what Composition.start/1 built. The product
-# Telelem.Serve.Listener owns the listener and the SNI credential holder: start/4 starts
-# both (one-shot permit, and a second Diagnostics check inside the listen callback; this
-# VM is not the artifact, so the full RuntimeGate cannot pass here) and
-# stop/1 stops both. The production bind step still selects no listener.
+# pinned Bandit over TLS on 127.0.0.1 port 0. Nothing of it is replaced: the
+# authentication (a v2 manifest's choice, given in the spec), FileStore, Instance and
+# authority, receipts store, tree, Primary, HTTP, Requester and guarded Upstream are
+# what Composition.start/1 built. The product Telelem.Serve.Listener owns the listener
+# and the SNI credential holder: start/4 starts both (one-shot permit, and a second
+# Diagnostics check inside the listen callback; this VM is not the artifact, so the full
+# RuntimeGate cannot pass here) and stop/1 stops both. The production bind step still
+# selects no listener.
 #
 # Stdin: line 1 is Base64 of the term {token_sha256, upstream_port, upstream_ca_pem,
 # listener_cert_der, listener_key}; line 2 is `receipt <request id>`. The raw token and
@@ -31,7 +31,7 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
   alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{Bearer, Diagnostics, HTTP, Listener, LoggerContainment}
+  alias Telelem.Serve.{Diagnostics, HTTP, Listener, LoggerContainment}
 
   @prefix "telelem-first-request "
   @tenant "local"
@@ -68,12 +68,9 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     store_dir = Path.join([tmp, "sbx", "store"])
     store = open_store(store_dir)
     bindings = bindings(tmp, store_dir, upstream_port, upstream_ca)
-    spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings}
-    {:ok, comp} = Composition.start(spec)
-
-    # The one replacement (see the header).
-    {:ok, bearer} = Bearer.new([{digest, @tenant, "caller", [:dispatch]}])
-    http = put_in(comp.http.primary.ingress.authenticate, bearer).http
+    auth = {:bearer_sha256, digest}
+    spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
+    {:ok, %{http: http} = comp} = Composition.start(spec)
 
     plug_init = [primary: http.primary, path: http.path, requester: http.requester]
     :ok = Diagnostics.check()
