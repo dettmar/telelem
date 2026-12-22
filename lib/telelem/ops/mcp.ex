@@ -29,6 +29,7 @@ defmodule Telelem.Ops.MCP do
   | Check | HTTP | Code |
   | --- | --- | --- |
   | the body is JSON | 400 | -32700 |
+  | no object in it, at any depth, repeats a member name (no `id` in the answer) | 400 | -32600 |
   | one request object (no batch, notification or response) | 400 | -32600 |
   | one `MCP-Protocol-Version` header, equal to `_meta`'s `io.modelcontextprotocol/protocolVersion` if that is there | 400 | -32020 |
   | that version is `version/0` (`data` has `supported` and `requested`) | 400 | -32022 |
@@ -180,7 +181,7 @@ defmodule Telelem.Ops.MCP do
           {200 | 400 | 404, String.t()} | :unusable
   def handle(headers, body, run)
       when is_list(headers) and is_binary(body) and is_function(run, 1) do
-    case JSON.decode(body) do
+    case decode(body) do
       {:ok, %{"jsonrpc" => "2.0", "id" => id, "method" => method} = message}
       when (is_binary(id) or is_integer(id)) and is_binary(method) ->
         headers |> answer(method, message["params"], run) |> reply(id)
@@ -188,9 +189,28 @@ defmodule Telelem.Ops.MCP do
       {:ok, message} ->
         reply(error(400, @invalid_request, "Not one JSON-RPC 2.0 request"), id(message))
 
+      {:error, :repeated_name} ->
+        reply(error(400, @invalid_request, "An object repeats a member name"), nil)
+
       {:error, _reason} ->
         reply(error(400, @parse_error, "Not valid JSON"), nil)
     end
+  end
+
+  # `JSON.decode/1` silently keeps one of any repeated members. Another reader of the same
+  # bytes may keep the other one, and so see another method, tool or argument than the
+  # headers were compared with. Names are compared decoded, before anything else is.
+  defp decode(body) do
+    push = fn name, value, acc ->
+      if List.keymember?(acc, name, 0), do: throw(:repeated_name), else: [{name, value} | acc]
+    end
+
+    with {:ok, _message} = decoded <- JSON.decode(body) do
+      _ = JSON.decode(body, :ok, object_push: push)
+      decoded
+    end
+  catch
+    :throw, :repeated_name -> {:error, :repeated_name}
   end
 
   defp id(%{"id" => id}) when is_binary(id) or is_integer(id), do: id
