@@ -16,7 +16,9 @@ defmodule Telelem.Serve.CoordinatorStart do
         modules: [Telelem.Handoff]}
 
   `opts` are, in this order, the fixed `requester: self()`,
-  `attempts: [:primary]`, `terminal_ack: true`, `activation_limit: S`, then
+  `attempts: [:primary]` (`[:primary, :backup]` when the trusted
+  `:coordinator_grant` is `{:refusal_backup, _}`, the only list Handoff
+  accepts with it), `terminal_ack: true`, `activation_limit: S`, then
   the trusted options given to `start/3`, in the fixed order of
   `trusted_keys/0`. Only those keys are accepted
   (`:admission_authority`, `:terminal_deadline`, `:coordinator_grant` and
@@ -205,7 +207,13 @@ defmodule Telelem.Serve.CoordinatorStart do
       [k | _] -> arg_error("option #{inspect(k)} is required")
     end
 
-    fixed = [requester: self(), attempts: [:primary], terminal_ack: true, activation_limit: s]
+    fixed = [
+      requester: self(),
+      attempts: attempts(opts[:coordinator_grant]),
+      terminal_ack: true,
+      activation_limit: s
+    ]
+
     trusted = for k <- @trusted_keys, Keyword.has_key?(opts, k), do: {k, Keyword.fetch!(opts, k)}
 
     %{
@@ -217,6 +225,9 @@ defmodule Telelem.Serve.CoordinatorStart do
       modules: [Handoff]
     }
   end
+
+  defp attempts({:refusal_backup, _units}), do: [:primary, :backup]
+  defp attempts(_grant), do: [:primary]
 
   defp arg_error(msg), do: raise(ArgumentError, "CoordinatorStart: " <> msg)
 
