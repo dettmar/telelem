@@ -12,6 +12,7 @@ defmodule RouteStore.ForegroundTest do
   alias RouteStore.Foreground.Composition
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
+  alias Telelem.Serve.Listener
 
   @b String.duplicate("b", 64)
   @a String.duplicate("a", 64)
@@ -867,6 +868,62 @@ defmodule RouteStore.ForegroundTest do
     assert_received {:DOWN, ^mref, :process, ^stranger, :normal}
     assert_received {:DOWN, ^other, :process, _, :normal}
     assert_received :unrelated
+  end
+
+  ## a listener returned by the bind step (never selected in production) ----------------
+
+  # An opened ctx whose bind step returned a handle over two plain processes (no socket).
+  # comp_stop reports whether both were already gone when it ran.
+  defp opened_with_listener do
+    me = self()
+    pids = [server, holder] = for _ <- 1..2, do: elem(Agent.start(fn -> nil end), 1)
+    on_exit(fn -> Enum.each(pids, &Process.exit(&1, :kill)) end)
+    mons = Map.new(pids, &{Process.monitor(&1), &1})
+    l = %Listener{server: server, holder: holder, port: 4433, monitors: mons}
+
+    comp_stop = fn _comp ->
+      send(me, {:listener_gone, not Enum.any?(pids, &Process.alive?/1)})
+      :ok
+    end
+
+    {ctx, io} = opened(%{bind: {:ok, l}, comp_stop: comp_stop})
+    assert ctx.listener === l
+    {ctx, io, server}
+  end
+
+  test "listener: ready says bound; a stop ends the listener, then composition, then store" do
+    {ctx, io, _server} = opened_with_listener()
+    assert {:publish, ready} = F.ready_decision(ctx, io)
+    assert %{listener: "bound", serving: "not_authorized"} = ready
+    _ = calls()
+
+    send(self(), {:stop, :sigterm})
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.await(ctx, io)
+    assert calls() == @teardown
+    assert_received {:listener_gone, true}
+  end
+
+  test "listener: its exit, before or after ready, tears down once, internal" do
+    for decide <- [&F.ready_decision/2, &F.await/2] do
+      {ctx, io, server} = opened_with_listener()
+      ref = Process.monitor(server)
+      Process.exit(server, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^server, :killed}
+      _ = calls()
+
+      assert decide.(ctx, io) == {:exit, 1, @internal}
+      assert Enum.take(calls(), -2) == @teardown
+      assert_received {:listener_gone, true}
+    end
+  end
+
+  test "listener: a lost store stops the listener, then the composition; no close" do
+    {ctx, io, _server} = opened_with_listener()
+    _ = calls()
+    send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
+    assert F.await(ctx, io) == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
+    assert calls() == [:comp_stop]
+    assert_received {:listener_gone, true}
   end
 
   ## material handoff (step 7 -> bind step 13c only) ------------------------------------
