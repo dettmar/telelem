@@ -54,9 +54,9 @@ defmodule Telelem.Serve.FallbackTest do
   sleeps. `OwnerGuard.start/2` and `Handoff.submit_cancel/2` calls are counted
   with an isolated `:trace` session on the requester.
 
-  Not covered: `Serve.HTTP`, a listener, the ordinary composition (it stays
-  at one attempt), the real SDK, and an actual client socket closing (the
-  writer's failure stands for it).
+  Not covered: `Serve.HTTP`, a listener and the ordinary composition (all
+  three are in `first_request_test.exs`), the real SDK, and an actual client
+  socket closing (the writer's failure stands for it).
 
       scripts/mix test test/telelem/serve/fallback_test.exs --seed 0
   """
@@ -203,8 +203,7 @@ defmodule Telelem.Serve.FallbackTest do
     assert [{OwnerGuard, :start}] = calls(tr, r)
   end
 
-  test "ingress at one attempt (the ordinary composition's setting) still refuses the route",
-       ctx do
+  test "ingress configured for one attempt refuses the route", ctx do
     cfg = cfg!(ctx, %{"a" => refusing_port(), "b" => refusing_port()}, max_attempts: 1)
     r = requester!()
     go(r, run(cfg))
@@ -223,6 +222,14 @@ defmodule Telelem.Serve.FallbackTest do
     shown = inspect(c.handle)
     for x <- [@auth, "BODY-MARKER", "127.0.0.1"], do: refute(shown =~ x)
     assert %{deployment_id: "b"} = c.handle.backup
+
+    # Control: the prepared backup really retains the body and its target. The
+    # coordinator and both branches hold neither.
+    for x <- [@body, "127.0.0.1"], do: assert(contains?(c.handle.backup.guard_opts, x))
+
+    for p <- [c.handle.handoff, ctx.pins.coordinators, ctx.pins.guards],
+        x <- [@auth, @body, "127.0.0.1"],
+        do: refute(contains?(:sys.get_state(p), x))
 
     # Both are in the requester's mailbox before it looks at either.
     kill_authority!(ctx, c)
@@ -265,8 +272,10 @@ defmodule Telelem.Serve.FallbackTest do
     :ok = :sys.suspend(ctx.pins.guards)
     send(c.r, :serve)
 
-    assert_receive {:result, r, {:no_write, {:fallback, why}, ev, _}}, @t
+    assert_receive {:result, r, {:no_write, {:fallback, why}, ev, _} = res}, @t
     assert r == c.r and ev.cancel == :submitted
+    # The backup's body, target and the auth input end with the requester's call.
+    for x <- [@auth, @body, "127.0.0.1"], do: refute(contains?(res, x))
     # The launcher and the witness both act at the limit.
     assert why in [:expired, :witness_down]
 
@@ -550,6 +559,13 @@ defmodule Telelem.Serve.FallbackTest do
   catch
     :exit, _ -> :ok
   end
+
+  # Deep search of a term, struct fields included.
+  defp contains?(b, n) when is_binary(b), do: String.contains?(b, n)
+  defp contains?(t, n) when is_tuple(t), do: t |> Tuple.to_list() |> contains?(n)
+  defp contains?([h | t], n), do: contains?(h, n) or contains?(t, n)
+  defp contains?(%{} = m, n), do: m |> Map.to_list() |> contains?(n)
+  defp contains?(_, _), do: false
 
   defp now, do: System.monotonic_time(:millisecond)
 end

@@ -12,10 +12,11 @@
 # (one-shot permit, and a second Diagnostics check inside the listen callback; this VM is
 # not the artifact, so the full RuntimeGate cannot pass here) and stop/1 stops both.
 #
-# Stdin: line 1 is Base64 of the term {token_sha256, upstream_port, upstream_ca_pem,
-# listener_cert_der, listener_key}; line 2 is `receipt <request id>`. The raw token and
-# the request and response markers are never given to this VM except by the one request
-# itself. EOF halts with status 5; the test's `timeout -s KILL` bounds everything.
+# Stdin: line 1 is Base64 of the term {token_sha256, {max_attempts, ports}, upstream_ca_pem,
+# listener_cert_der, listener_key}, with ports a map of deployment id to loopback port;
+# line 2 is `receipt <request id>`. The raw token and the request and response markers are
+# never given to this VM except by the one request itself. EOF halts with status 5; the
+# test's `timeout -s KILL` bounds everything.
 #
 # Its own output is fixed text plus a port, counts, receipt atoms and source line
 # numbers. A failed step prints only its line number, never the reason; nothing here
@@ -61,15 +62,15 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     # Shows that the test captures this VM's real stderr.
     IO.write(:stderr, @prefix <> "stderr open\n")
 
-    {digest, upstream_port, upstream_ca, cert, key} =
+    {digest, {attempts, ports}, upstream_ca, cert, key} =
       next_line() |> Base.decode64!() |> :erlang.binary_to_term()
 
     {:ok, _} = Application.ensure_all_started([:logger, :ssl, :bandit, :mint])
     :ok = LoggerContainment.contain()
 
     store_dir = Path.join([tmp, "sbx", "store"])
-    store = open_store(store_dir)
-    bindings = bindings(tmp, store_dir, upstream_port, upstream_ca)
+    store = open_store(store_dir, attempts)
+    bindings = bindings(tmp, store_dir, ports, upstream_ca)
     auth = {:bearer_sha256, digest}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
     {:ok, comp} = Composition.start(spec)
@@ -116,20 +117,20 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     end
   end
 
-  defp open_store(dir) do
+  defp open_store(dir, attempts) do
     File.mkdir_p!(dir)
     File.chmod!(dir, 0o700)
 
-    # One attempt, no fallback; "b" is required by the revision shape and left unbound.
+    # One attempt without a fallback, or two with one: the two accepted policies.
     revision =
       Revision.new!(
         route_id: @route,
         rev: 1,
         deployments: ["a", "b"],
         preferred: "a",
-        fallback_on_refusal: false,
+        fallback_on_refusal: attempts == 2,
         deadline_ms: 10_000,
-        max_attempts: 1
+        max_attempts: attempts
       )
 
     :ok = FileStore.provision(dir, @tenant, revision)
@@ -145,7 +146,7 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     store
   end
 
-  defp bindings(tmp, store_dir, port, ca_pem) do
+  defp bindings(tmp, store_dir, ports, ca_pem) do
     fixtures = Path.join(tmp, "fx")
     File.mkdir_p!(fixtures)
 
@@ -153,9 +154,10 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
       "version" => 2,
       "tenant_id" => @tenant,
       "mode" => "sandbox",
-      "fixture_targets" => %{
-        "a" => %{"host" => "127.0.0.1", "port" => port, "ca_pem" => ca_pem}
-      },
+      "fixture_targets" =>
+        Map.new(ports, fn {id, port} ->
+          {id, %{"host" => "127.0.0.1", "port" => port, "ca_pem" => ca_pem}}
+        end),
       "sandbox_store_root" => store_dir,
       "sandbox_signer_ref" => "sandbox:local-fixture"
     }

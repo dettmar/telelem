@@ -742,6 +742,29 @@ defmodule Telelem.Serve.HTTPTest do
     end
   end
 
+  test "a failed backup launch: 504 if it ran out of time, 502 otherwise", ctx do
+    # Every `Primary.launch_why()`, and the requester's own `:not_prepared`.
+    for {why, code} <- [
+          expired: :gateway_timeout,
+          deadline_exceeded: :gateway_timeout,
+          start_failed: :bad_gateway,
+          guard_down: :bad_gateway,
+          witness_down: :bad_gateway,
+          unconfirmed: :bad_gateway,
+          not_prepared: :bad_gateway
+        ] do
+      runner = fn _cfg, _auth, rd, _w, _o ->
+        {:ok, _} = rd.(4096, 1_000)
+        {:no_write, {:fallback, why}, %{}, %{}}
+      end
+
+      sock = Transport.new([@body])
+      assert {:ok, _} = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
+      assert_fixed!(Transport.log(sock).out, code)
+      assert slot_keys() == []
+    end
+  end
+
   test "the abort log line is the fixed exception; the auth value is not in it (default formatter)",
        ctx do
     aborted = fn _cfg, _auth, _rd, _w, _o -> {:aborted, :x, %{}, %{}} end

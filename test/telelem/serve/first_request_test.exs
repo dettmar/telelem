@@ -8,19 +8,26 @@ defmodule Telelem.Serve.FirstRequestTest do
   The child (`test/support/serve/first_request_child.exs`, see its header) runs the
   production `RouteStore.Foreground.Composition`, unmodified, with the authentication
   choice of a v2 boot manifest (the token's SHA-256), behind the entry's own v2 bind
-  step, `RouteStore.Foreground.rehearsal_bind/4`. The route has `max_attempts: 1`
-  and no fallback. The client is Elixir (Mint), not the OpenAI SDK.
+  step, `RouteStore.Foreground.rehearsal_bind/4`. The client is Elixir (Mint), not the
+  OpenAI SDK. One child per route:
+
+    * one attempt, no fallback, only "a" bound;
+    * two attempts with fallback, "a" refuses the connect and "b" serves;
+    * two attempts with fallback, "a" serves. The gateway then holds the prepared
+      backup, which contains the request body, for the whole request.
+
+  A refusing deployment is a loopback port that is bound and never listens.
 
   The token, the request body and the response each carry their own random marker.
   The child is given only the token's SHA-256, so a marker can reach it only through
   the one request. Its raw stdout (port) and raw stderr (file) are kept in full, up
   to its exit, and searched for every marker.
 
-  Pass: a complete chunked 200 with exactly the upstream's events (finish chunk and
-  `[DONE]` included), exactly one upstream request with exactly the client's body, a
-  complete `done` receipt under the response's own `x-telelem-rid` (the only receipt in
-  the store), and no marker in either output. A failure starts with `MARKER LEAK`,
-  `REQUEST DID NOT COMPLETE` or `HARNESS FAILED`.
+  Pass, for each: a complete chunked 200 with exactly the upstream's events (finish chunk
+  and `[DONE]` included), exactly one upstream request with exactly the client's body, a
+  complete `done` receipt with exactly the route's events under the response's own
+  `x-telelem-rid` (the only receipt in the store), and no marker in either output. A
+  failure starts with `MARKER LEAK`, `REQUEST DID NOT COMPLETE` or `HARNESS FAILED`.
 
   Not shown: ordinary serving (a v1 manifest still denies every credential and binds
   nothing), the entry's order around the bind step, the artifact VM and its full
@@ -64,7 +71,9 @@ defmodule Telelem.Serve.FirstRequestTest do
   @io_ms 15_000
   @prefix "telelem-first-request "
   @path "/v1/chat/completions"
-  @receipt "receipt total 1 complete done possible ingress:0,dispatch:1,commit:1,terminal:0"
+  @receipt "receipt total 1 complete done possible "
+  @one_attempt "ingress:0,dispatch:1,commit:1,terminal:0"
+  @backup_served "ingress:0,connect_refused:1,dispatch:2,commit:2,terminal:0"
   @window 12
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
@@ -95,6 +104,27 @@ defmodule Telelem.Serve.FirstRequestTest do
   @tag :capture_log
   test "one Bearer request through the real composition completes once and leaves no marker in the child's stdout or stderr",
        %{tmp_dir: tmp} do
+    one_request!(tmp, 1, &%{"a" => &1}, @one_attempt)
+  end
+
+  @tag timeout: 120_000
+  @tag :capture_log
+  test "two attempts, the primary refuses: the backup serves the one request, same marker checks",
+       %{tmp_dir: tmp} do
+    refusing = refusing_port()
+    one_request!(tmp, 2, &%{"a" => refusing, "b" => &1}, @backup_served)
+  end
+
+  @tag timeout: 120_000
+  @tag :capture_log
+  test "two attempts, the primary serves: the retained backup is not used, same marker checks",
+       %{tmp_dir: tmp} do
+    refusing = refusing_port()
+    one_request!(tmp, 2, &%{"a" => &1, "b" => refusing}, @one_attempt)
+  end
+
+  # `ports` maps the serving upstream's port to the bound deployments.
+  defp one_request!(tmp, attempts, ports, receipt_events) do
     # A child that dies early must become a reported failure, not this process's exit.
     Process.flag(:trap_exit, true)
 
@@ -118,8 +148,8 @@ defmodule Telelem.Serve.FirstRequestTest do
     upstream_port = start_upstream(upstream, events)
 
     config =
-      {:crypto.hash(:sha256, markers[:token]), upstream_port, pem(upstream.cacerts),
-       listener.cert, listener.key}
+      {:crypto.hash(:sha256, markers[:token]), {attempts, ports.(upstream_port)},
+       pem(upstream.cacerts), listener.cert, listener.key}
 
     child =
       start_child(tmp)
@@ -149,12 +179,14 @@ defmodule Telelem.Serve.FirstRequestTest do
         one_upstream_arrival:
           arrivals == [{:upstream_arrival, "POST", @path}] and
             drain(:upstream_body) == [{:upstream_body, body}],
-        correlated_receipt: (@prefix <> @receipt) in lines(child.out)
+        correlated_receipt: (@prefix <> @receipt <> receipt_events) in lines(child.out)
       )
 
     harness_failed =
       failed(
         child_ready: ready_port(child) != nil,
+        # `pump/2` also returns at its deadline: without `eof` the scan saw partial output.
+        stdout_complete: exited?(child),
         child_stopped: child.status == 0 and (@prefix <> "stopped") in lines(child.out),
         stderr_captured: (@prefix <> "stderr open") in lines(stderr)
       )
@@ -242,6 +274,16 @@ defmodule Telelem.Serve.FirstRequestTest do
 
     pid = start_supervised!({Bandit, opts}, id: :upstream)
     {:ok, {{127, 0, 0, 1}, port}} = ThousandIsland.listener_info(pid)
+    port
+  end
+
+  # Bound and never listening: the kernel refuses every connect, and nothing else can
+  # take the port. The on_exit closure keeps the socket referenced.
+  defp refusing_port do
+    {:ok, s} = :socket.open(:inet, :stream, :tcp)
+    :ok = :socket.bind(s, %{family: :inet, addr: {127, 0, 0, 1}, port: 0})
+    {:ok, %{port: port}} = :socket.sockname(s)
+    on_exit(fn -> :socket.close(s) end)
     port
   end
 

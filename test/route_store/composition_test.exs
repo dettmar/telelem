@@ -30,6 +30,8 @@ defmodule RouteStore.CompositionTest do
       another tenant's is the same 404 as a missing one. Two principals that only
       the test makes are the controls: the other tenant's reader does read that
       receipt, and a dispatch-only one is refused (403).
+    * C8 attempts: a two-attempt fallback revision is prepared with its backup, a
+      one-attempt revision with none, and the mixed forms are refused.
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -145,6 +147,7 @@ defmodule RouteStore.CompositionTest do
     assert ctx_ops == %Context{mode: :sandbox, store: {FileStore, ctx.store}, revisions: Revision}
     assert b === ctx.bindings
     assert cfg.ingress.authenticate == (&C.deny_all/1)
+    assert cfg.ingress.max_attempts == 2
 
     # Inert plug options: the configured path, no requester options, the receipt route
     # over exactly this composition's receipts store.
@@ -483,7 +486,67 @@ defmodule RouteStore.CompositionTest do
     assert C.stop(c) == :ok
   end
 
+  test "C8: a fallback revision gets its backup, a one-attempt revision none; mixed forms are refused",
+       %{tmp_dir: dir} = ctx do
+    # {max_attempts, fallback_on_refusal} => {backup, attempts}, or the refusal.
+    for {{attempts, fallback}, want} <- [
+          {{2, true}, {"b", 2}},
+          {{1, false}, {:none, 1}},
+          {{2, false}, :unsupported_attempt_policy},
+          {{1, true}, :unsupported_attempt_policy}
+        ] do
+      store = route_store!(Path.join(dir, "route-#{attempts}-#{fallback}"), attempts, fallback)
+      {:ok, c} = C.start(spec(ctx, %{store: store, auth: bearer(@token)}))
+      reader = fn _max, _remaining -> {:ok, "{}"} end
+
+      got =
+        case Ingress.prepare(c.http.primary.ingress, "Bearer " <> @token, reader) do
+          {:ok, p} ->
+            assert p.plan.primary == "a"
+            assert is_nil(p.backup_target) == (p.plan.backup == :none)
+            {p.plan.backup, p.max_attempts}
+
+          {:error, reason} ->
+            reason
+        end
+
+      assert got == want, inspect({attempts, fallback})
+      assert C.stop(c) == :ok
+      :ok = FileStore.stop(store)
+    end
+  end
+
   ## helpers
+
+  # A second route store, provisioned with this attempt policy.
+  defp route_store!(dir, attempts, fallback) do
+    File.mkdir_p!(dir)
+    File.chmod!(dir, 0o700)
+
+    rev =
+      Revision.new!(
+        route_id: @route,
+        rev: 1,
+        deployments: ["a", "b"],
+        preferred: "a",
+        fallback_on_refusal: fallback,
+        deadline_ms: 5000,
+        max_attempts: attempts
+      )
+
+    :ok = FileStore.provision(dir, @tenant, rev)
+
+    {:ok, fs} =
+      FileStore.start(
+        name: :telelem_composition_attempts_store,
+        dir: dir,
+        tenant_id: @tenant,
+        route_id: @route
+      )
+
+    on_exit(fn -> if Process.alive?(fs), do: FileStore.stop(fs) end)
+    fs
+  end
 
   # One ingress event of the tenant, through the composition's canonical producer.
   defp seed!(c, tenant, id) do
