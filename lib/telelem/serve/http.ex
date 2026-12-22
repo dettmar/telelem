@@ -18,17 +18,22 @@ defmodule Telelem.Serve.HTTP.Opts do
   `receipts` is `nil` (the default: no receipt read) or, when opted in at
   `init/1`, `%{prefix: prefix, store: pid}` with the exact `store` pid of
   the `Primary.Config`, confirmed once by `Producer.binding/2`.
+
+  `ops` is `nil` (the default: no route operations) or, when opted in at
+  `init/1`, the path prefix of the three operations. It names no store and no
+  credential: both are the `Primary.Config`'s own ingress.
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys ++ [receipts: nil]
+  defstruct @enforce_keys ++ [receipts: nil, ops: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
           path: String.t(),
           requester: keyword(),
           max_body: pos_integer(),
-          receipts: nil | %{prefix: String.t(), store: pid()}
+          receipts: nil | %{prefix: String.t(), store: pid()},
+          ops: nil | String.t()
         }
 end
 
@@ -129,6 +134,7 @@ defmodule Telelem.Serve.HTTP do
 
       init(primary: %Primary.Config{}, path: "/v1/chat/completions", requester: [])
       init(..., receipts: "/v1/receipts")   # opt-in receipt read; see below
+      init(..., ops: "/v1/ops")             # opt-in route operations; see below
       call(conn, opts) -> conn   # or raises Telelem.Serve.HTTP.Aborted
 
   `path` must be normalized: `/`-separated segments of `A-Z a-z 0-9 - . _ ~`,
@@ -138,8 +144,8 @@ defmodule Telelem.Serve.HTTP do
 
   ## Receipt read (opt-in, disabled by default)
 
-  Without `:receipts` there is no receipt route: every path but `path` is
-  `:not_found`. With `receipts: prefix` (normalized like `path`, and not
+  Without `:receipts` there is no receipt route: its paths are `:not_found`
+  like any unknown path. With `receipts: prefix` (normalized like `path`, and not
   overlapping it: not equal, and neither under the other) `init/1` also
   confirms, once, with `Telelem.Receipts.Producer.binding/2` (ETS reads, no
   message) that the config's producer is the canonical handle of exactly the
@@ -185,8 +191,59 @@ defmodule Telelem.Serve.HTTP do
   Its length is bounded by the store's retained-event ceiling. A missing
   event is shown only by `completeness` and `gaps`, never inferred. No
   tenant, subject, sequence number, payload or any id but the requested
-  `request_id` and the events' deployment ids. Every 404 of either route is
-  byte-identical apart from the server's `date`.
+  `request_id` and the events' deployment ids. Every 404 of the primary and
+  the receipt route is byte-identical apart from the server's `date`.
+
+  ## Route operations (opt-in, disabled by default)
+
+  Without `:ops` there is no operations route: its paths are `:not_found` like
+  any unknown path. `ops: prefix` is normalized like `path` and must overlap
+  neither it nor the receipt prefix, else `ArgumentError`.
+
+  A request whose raw `request_path` is byte-for-byte `prefix <> "/" <> verb`,
+  with `verb` one of `plan`, `apply` and `read`, is an operation. It is a thin
+  way in to `Telelem.Ops.CLI.run/3` and holds no route logic. After the
+  HTTP/1.1 check, in this order (the first failing check answers;
+  `Requester.run/5`, the slot and the writer are never used):
+
+    1. The primary route's checks 3 to 7 below, except that the body bound is
+       always 4096 bytes: `POST`, no `expect`, no `transfer-encoding`, one
+       `content-length`, one `authorization`.
+    2. `Telelem.Serve.Ingress.authenticate/2`: `:unauthenticated` on refusal,
+       `:internal` for an Ingress config that is not intact. No body byte has
+       been read yet.
+    3. One body read, as in "The body reader" below, with a fixed 5 s receive
+       timeout: `:request_timeout` for a timeout, `:bad_request` for a body of
+       another length or any other failure.
+    4. **One** `CLI.run([verb, body], principal, context)` with the original
+       principal and the ingress's own `Telelem.Ops.Context`, so the
+       operations use the store that serving reads its route from.
+
+  The permission checks are the handler's (`:route_read` to read,
+  `:route_write` to plan or apply, principal mode equal to the context's);
+  this module makes none. The tenant is the principal's, and a request field
+  that names one is refused as invalid. Another tenant's route and a missing
+  one get the same answer.
+
+  The handler's JSON is sent unchanged with `ops_headers/0` and the status for
+  its exit code:
+
+  | Exit | Meaning | Status |
+  | --- | --- | --- |
+  | 0 | ok | 200 |
+  | 1 | conflict | 409 |
+  | 2 | invalid | 400 |
+  | 3 | denied | 403 |
+  | 4 | not found | 404 |
+  | 5 | apply outcome unknown | 504 |
+  | 69 | unavailable, nothing written | 503 |
+  | 70 | internal, nothing written | 500 |
+
+  An operation is never retried. If the handler raises, throws, exits or
+  returns anything else, or the send fails, the response is **aborted** (see
+  below): an apply may have committed by then, and a 500 would say that nothing
+  was written. A client that gets a 504, or no complete response, to an apply
+  must read back and compare `last_plan_digest` (m2a-contracts §4).
 
   ## Before `Requester.run/5` (no read, no start; a fixed response)
 
@@ -197,8 +254,8 @@ defmodule Telelem.Serve.HTTP do
        `:version_not_supported`.
     2. `conn.request_path` is byte-for-byte the configured path, else
        `:not_found` (the same answer as a missing or foreign route), unless
-       it is the opt-in receipt route (above). The query string is neither
-       checked nor used.
+       it is an opt-in receipt or operations route (above). The query string
+       is neither checked nor used.
     3. `conn.method` is exactly `"POST"`, else `:method_not_allowed`.
     4. No `expect` request header (any value, any count), else
        `:expectation_failed`. No `100 Continue` is ever sent.
@@ -333,6 +390,7 @@ defmodule Telelem.Serve.HTTP do
 
   @behaviour Plug
 
+  alias Telelem.Ops.CLI
   alias Telelem.Receipts.{Event, Producer, Receipt, Store}
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
@@ -341,6 +399,24 @@ defmodule Telelem.Serve.HTTP do
   @sentinel {:plug_conn, :sent}
   @requester_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
   @max_length_digits 16
+
+  # Route operations: the verbs, the body bound (the handler's own request
+  # bound), the receive timeout of the one body read, and the status for each
+  # exit code of `Telelem.Ops.CLI.run/3`. An exit code outside the table is
+  # aborted, never guessed.
+  @ops_verbs ["plan", "apply", "read"]
+  @ops_max_body 4096
+  @ops_read_ms 5_000
+  @ops_statuses %{
+    0 => 200,
+    1 => 409,
+    2 => 400,
+    3 => 403,
+    4 => 404,
+    5 => 504,
+    69 => 503,
+    70 => 500
+  }
 
   # The closed value sets a receipt read may report (`Telelem.Receipts.Receipt`).
   @completeness [:complete, :incomplete]
@@ -420,7 +496,8 @@ defmodule Telelem.Serve.HTTP do
   @doc """
   The exact header list of the fixed response for `code` on `route`
   (`:primary` or `:receipt`). They differ only in the 405's `allow`: `POST`
-  on the primary route, `GET` on the receipt route.
+  on the primary route, `GET` on the receipt route. The operations route takes
+  `POST` too and uses `:primary`.
   """
   @spec fixed_headers(atom(), :primary | :receipt) :: [{binary(), binary()}]
   def fixed_headers(code, :primary) when is_map_key(@responses, code),
@@ -436,6 +513,12 @@ defmodule Telelem.Serve.HTTP do
   def receipt_headers, do: @fixed_headers
 
   @doc """
+  The exact header list of every answer that carries a route operation's
+  JSON, whatever its status: the common fixed-response headers, nothing more.
+  """
+  def ops_headers, do: @fixed_headers
+
+  @doc """
   The fixed header list of the stream response; the writer appends exactly
   one `{"x-telelem-rid", request_id}` after it.
   """
@@ -446,7 +529,7 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def init(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts],
+         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops],
          true <- length(Enum.uniq(Keyword.keys(opts))) == length(opts),
          %Primary.Config{ingress: %Ingress.Config{max_body_bytes: max}} = cfg
          when is_integer(max) and max > 0 <- Keyword.get(opts, :primary),
@@ -454,8 +537,16 @@ defmodule Telelem.Serve.HTTP do
          true <- normalized_path?(path),
          req = Keyword.get(opts, :requester, []),
          true <- requester_opts?(req),
-         {:ok, receipts} <- receipts_opt(opts, cfg, path) do
-      %Opts{primary: cfg, path: path, requester: req, max_body: max, receipts: receipts}
+         {:ok, receipts} <- receipts_opt(opts, cfg, path),
+         {:ok, ops} <- ops_opt(opts, path, receipts) do
+      %Opts{
+        primary: cfg,
+        path: path,
+        requester: req,
+        max_body: max,
+        receipts: receipts,
+        ops: ops
+      }
     else
       _ -> raise ArgumentError, "invalid Telelem.Serve.HTTP options"
     end
@@ -477,6 +568,25 @@ defmodule Telelem.Serve.HTTP do
              {:ok, store} <- receipt_store(cfg) do
           {:ok, %{prefix: prefix, store: store}}
         end
+
+      _ ->
+        :error
+    end
+  end
+
+  # Opt-in only. The prefix is normalized like `path` and overlaps neither it
+  # nor the receipt prefix.
+  defp ops_opt(opts, path, receipts) do
+    case Keyword.fetch(opts, :ops) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, prefix} when is_binary(prefix) ->
+        others = if receipts, do: [path, receipts.prefix], else: [path]
+
+        if normalized_path?(prefix) and not Enum.any?(others, &overlap?(prefix, &1)),
+          do: {:ok, prefix},
+          else: :error
 
       _ ->
         :error
@@ -508,21 +618,27 @@ defmodule Telelem.Serve.HTTP do
   @doc false
   # `call/2` with the requester entry point as an argument, so listener-free
   # tests can drive the real `Requester.serve/3` protocol (or a scripted
-  # disposition) through this module. Production uses `call/2`.
-  def serve(%Plug.Conn{} = conn, opts, runner) do
+  # disposition) through this module. `ops_handler` is the same for the route
+  # operations: tests use it for a handler that raises or returns a shape
+  # `CLI.run/3` never does. Production uses `call/2`.
+  def serve(conn, opts, runner, ops_handler \\ &CLI.run/3)
+
+  def serve(%Plug.Conn{} = conn, opts, runner, ops_handler) do
     cond do
       conn.owner not in [nil, self()] or conn.state != :unset -> abort!()
-      not match?(%Opts{}, opts) or not is_function(runner, 5) -> respond(conn, :internal)
-      true -> checked(conn, opts, runner)
+      not match?(%Opts{}, opts) -> respond(conn, :internal)
+      not is_function(runner, 5) or not is_function(ops_handler, 3) -> respond(conn, :internal)
+      true -> checked(conn, opts, runner, ops_handler)
     end
   end
 
-  def serve(_conn, _opts, _runner), do: abort!()
+  def serve(_conn, _opts, _runner, _ops_handler), do: abort!()
 
-  defp checked(conn, opts, runner) do
+  defp checked(conn, opts, runner, ops_handler) do
     case check(conn, opts) do
       {:ok, n, auth} -> dispatch(conn, opts, n, auth, runner)
       {:receipt, segment, auth} -> receipt(conn, opts, segment, auth)
+      {:ops, verb, n, auth} -> operation(conn, opts, verb, n, auth, ops_handler)
       {:reject, code} -> respond(conn, code)
       {:reject, code, route} -> respond(conn, code, route)
     end
@@ -533,8 +649,9 @@ defmodule Telelem.Serve.HTTP do
   defp check(conn, opts) do
     with :ok <- version(conn) do
       case route(conn.request_path, opts) do
-        :primary -> primary_check(conn, opts)
+        :primary -> post_check(conn, opts.max_body)
         {:receipt, segment} -> receipt_check(conn, segment)
+        {:ops, verb} -> ops_check(conn, verb)
         :none -> {:reject, :not_found}
       end
     end
@@ -543,28 +660,54 @@ defmodule Telelem.Serve.HTTP do
   # The raw `request_path`, never decoded, never `path_info`, `path_params`
   # or the query. The receipt route is `prefix <> "/" <> segment` with one
   # non-empty segment; the segment is validated as an id only after
-  # authorization (`receipt/4`).
+  # authorization (`receipt/4`). An operations route's segment is exactly one
+  # of the three verbs.
   defp route(path, %Opts{path: primary}) when path === primary, do: :primary
 
-  defp route(path, %Opts{receipts: %{prefix: prefix}}) when is_binary(path) do
+  defp route(path, %Opts{receipts: receipts, ops: ops}) when is_binary(path) do
+    with :none <- receipt_route(path, receipts), do: ops_route(path, ops)
+  end
+
+  defp route(_path, _opts), do: :none
+
+  defp receipt_route(_path, nil), do: :none
+
+  defp receipt_route(path, %{prefix: prefix}) do
+    with {:ok, segment} <- segment(path, prefix), do: {:receipt, segment}
+  end
+
+  defp ops_route(_path, nil), do: :none
+
+  defp ops_route(path, prefix) do
+    case segment(path, prefix) do
+      {:ok, verb} when verb in @ops_verbs -> {:ops, verb}
+      _ -> :none
+    end
+  end
+
+  # The one non-empty segment after `prefix <> "/"`, or `:none`.
+  defp segment(path, prefix) do
     size = byte_size(prefix)
 
     case path do
       <<^prefix::binary-size(^size), "/", segment::binary>> when segment != "" ->
-        if :binary.match(segment, "/") == :nomatch, do: {:receipt, segment}, else: :none
+        if :binary.match(segment, "/") == :nomatch, do: {:ok, segment}, else: :none
 
       _ ->
         :none
     end
   end
 
-  defp route(_path, _opts), do: :none
+  defp ops_check(conn, verb) do
+    with {:ok, n, auth} <- post_check(conn, @ops_max_body), do: {:ops, verb, n, auth}
+  end
 
-  defp primary_check(conn, opts) do
+  # A POST with one announced body of at most `max` bytes.
+  defp post_check(conn, max) do
     with :ok <- if(conn.method === "POST", do: :ok, else: {:reject, :method_not_allowed}),
          :ok <- absent(conn, "expect", :expectation_failed),
          :ok <- absent(conn, "transfer-encoding", :bad_request),
-         {:ok, n} <- content_length(conn, opts.max_body),
+         {:ok, n} <- content_length(conn, max),
          {:ok, auth} <- authorization(conn) do
       {:ok, n, auth}
     end
@@ -659,17 +802,19 @@ defmodule Telelem.Serve.HTTP do
   end
 
   defp receipt_reader(ingress, auth) do
+    with {:ok, p} <- authenticated(ingress, auth) do
+      if p.mode === :sandbox and Principal.permitted?(p, :receipt_read),
+        do: {:ok, p},
+        else: {:reject, :forbidden}
+    end
+  end
+
+  # The principal only, for the receipt read and the route operations.
+  defp authenticated(ingress, auth) do
     case contained(fn -> Ingress.authenticate(ingress, auth) end) do
-      {:returned, {:ok, %Principal{} = p}} ->
-        if p.mode === :sandbox and Principal.permitted?(p, :receipt_read),
-          do: {:ok, p},
-          else: {:reject, :forbidden}
-
-      {:returned, {:error, :unauthenticated}} ->
-        {:reject, :unauthenticated}
-
-      _ ->
-        {:reject, :internal}
+      {:returned, {:ok, %Principal{} = p}} -> {:ok, p}
+      {:returned, {:error, :unauthenticated}} -> {:reject, :unauthenticated}
+      _ -> {:reject, :internal}
     end
   end
 
@@ -766,6 +911,35 @@ defmodule Telelem.Serve.HTTP do
   defp pair({k, v}), do: [JSON.encode!(Atom.to_string(k)), ?:, JSON.encode!(v)]
   defp object(pairs), do: [?{, Enum.intersperse(pairs, ?,), ?}]
 
+  # ── Route operations (opt-in POST) ──────────────────────────────────────
+
+  # Authentication, then the one body read, then one handler call with the
+  # original principal and the ingress's own context. Permission, mode and
+  # tenant are the handler's to check.
+  defp operation(conn, %Opts{primary: %{ingress: ingress}}, verb, n, auth, handler) do
+    with {:ok, principal} <- authenticated(ingress, auth),
+         {:ok, body, conn} <- read_exact(conn, n, @ops_read_ms) do
+      operate(conn, fn -> handler.([verb, body], principal, ingress.context) end)
+    else
+      {:reject, code} -> respond(conn, code)
+      {:error, :timeout, conn} -> respond(conn, :request_timeout)
+      {:error, _reason, conn} -> respond(conn, :bad_request)
+    end
+  end
+
+  # Once called, the handler may have written: whatever is not one of its
+  # documented results is aborted, never answered with a status and never
+  # tried again.
+  defp operate(conn, run) do
+    case contained(run) do
+      {:returned, {code, json}} when is_map_key(@ops_statuses, code) and is_binary(json) ->
+        send_fixed(conn, Map.fetch!(@ops_statuses, code), @fixed_headers, json)
+
+      _ ->
+        abort!()
+    end
+  end
+
   # ── One Requester.run ───────────────────────────────────────────────────
 
   defp dispatch(conn, opts, n, auth, runner) do
@@ -859,9 +1033,22 @@ defmodule Telelem.Serve.HTTP do
   end
 
   defp read_once(key, slot, n, remaining) do
+    case read_exact(slot.conn, n, remaining) do
+      {:ok, body, conn} ->
+        Process.put(key, %{slot | conn: conn, read: :ok})
+        {:ok, body}
+
+      {:error, reason, conn} ->
+        read_failed(key, %{slot | conn: conn}, reason)
+    end
+  end
+
+  # One `read_body` of exactly `n` bytes, with the latest conn either way: the
+  # returned one, or `conn` itself if the read returned none.
+  defp read_exact(conn, n, timeout) do
     result =
       try do
-        Plug.Conn.read_body(slot.conn, length: n, read_length: max(n, 1), read_timeout: remaining)
+        Plug.Conn.read_body(conn, length: n, read_length: max(n, 1), read_timeout: timeout)
       rescue
         e -> if timeout_exception?(e), do: {:error, :timeout}, else: :failed
       catch
@@ -869,18 +1056,17 @@ defmodule Telelem.Serve.HTTP do
       end
 
     case result do
-      {:ok, body, %Plug.Conn{} = conn} when is_binary(body) and byte_size(body) == n ->
-        Process.put(key, %{slot | conn: conn, read: :ok})
-        {:ok, body}
+      {:ok, body, %Plug.Conn{} = read} when is_binary(body) and byte_size(body) == n ->
+        {:ok, body, read}
 
-      {tag, _body, %Plug.Conn{} = conn} when tag in [:ok, :more] ->
-        read_failed(key, %{slot | conn: conn}, :length)
+      {tag, _body, %Plug.Conn{} = read} when tag in [:ok, :more] ->
+        {:error, :length, read}
 
       {:error, :timeout} ->
-        read_failed(key, slot, :timeout)
+        {:error, :timeout, conn}
 
       _ ->
-        read_failed(key, slot, :unavailable)
+        {:error, :unavailable, conn}
     end
   end
 
