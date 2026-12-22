@@ -456,6 +456,41 @@ def test_supplied_trust_is_served_and_left_untouched(supplied):
         assert _snapshot(supplied) == before
 
 
+# Synthetic self-signed CA; its key was discarded. Like OTP's test certificates, both signature algorithms carry a
+# NULL parameter, which RFC 5758 forbids. Its base64 has no padding, so decoding must stop at the first certificate.
+NULL_PARAMS_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIBkTCCATSgAwIBAgIUQJGHy/b0gSh9SUdzuG7ZS+j/eaUwDAYIKoZIzj0EAwIF
+ADAkMSIwIAYDVQQDDBl0ZWxlbGVtLXdpcmUgc3ludGhldGljIENBMB4XDTI2MTIy
+MjEyMjgwNloXDTM2MTIxOTEyMjgwNlowJDEiMCAGA1UEAwwZdGVsZWxlbS13aXJl
+IHN5bnRoZXRpYyBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABP+I4T7VAIsg
+qp9z8mYaR7Flzbeoro3hWJf4ogMkKKSs6eyFBSjmrC2s/juiaciO4G44XfAWRKlo
+5NVt72dxuUKjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0G
+A1UdDgQWBBTOswfqi/TG87AeRenBXPpeu+v2kTAMBggqhkjOPQQDAgUAA0kAMEYC
+IQDMvQAFGGXnGZS9A3DqsdWcprGhGkscqJcci2iKnTaG4AIhALQB40PHqfb72beu
+70Y8foCqMBV5l0TYUcWqbgg6+7tk
+-----END CERTIFICATE-----
+"""
+NULL_PARAMS_CA_SHA256 = "9845eac97652dbcb39ba0587d7e8eb9c4b24afd1874d5fdb2bba686032a13225"  # openssl x509 -fingerprint
+
+
+def test_supplied_ca_with_null_signature_parameters(tmp_path):
+    ca = tmp_path / "ca.pem"
+    certs.generate(tmp_path)
+    another = ca.read_text()
+    der = ssl.PEM_cert_to_DER_cert(NULL_PARAMS_CA)
+    assert der.count(bytes.fromhex("300c06082a8648ce3d0403020500")) == 2  # SEQUENCE {ecdsa-with-SHA256, NULL}
+    old_label = NULL_PARAMS_CA.replace(" CERTIFICATE", " X509 CERTIFICATE")
+    for text in (NULL_PARAMS_CA, NULL_PARAMS_CA + another, "\nsubject=CA\n" + NULL_PARAMS_CA, old_label + another):
+        ca.write_text(text)
+        assert certs.load(tmp_path).ca_fingerprint_sha256 == NULL_PARAMS_CA_SHA256
+    cut = NULL_PARAMS_CA.partition("-----END")[0]
+    for text in (cut, cut + another):  # never the second certificate's fingerprint
+        ca.write_text(text)
+        with pytest.raises(ValueError):
+            certs.load(tmp_path)
+
+
 def test_missing_supplied_file_fails_start(tmp_path):
     certs.generate(tmp_path)
     (tmp_path / "server.key").unlink()
