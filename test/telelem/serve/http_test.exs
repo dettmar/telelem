@@ -207,6 +207,9 @@ defmodule Telelem.Serve.HTTPTest do
       race. `HTTPTest.OpsStore` reports each store call and scripts lost
       replies. Only the "handler raises or returns an unknown shape" cases use
       a substitute handler, through `HTTP.serve/4`.
+    * **MCP endpoint (opt-in POST).** The same setup and the same checks where the
+      endpoint shares the operations' path. What `Telelem.Ops.MCP` makes of a
+      message is in `mcp_test.exs`; no MCP client or SDK is used.
 
   The recorded bytes are what Bandit handed to the transport module, not
   evidence of TCP/TLS behaviour, framing on a real socket or peer receipt.
@@ -266,6 +269,9 @@ defmodule Telelem.Serve.HTTPTest do
   @op_foreign_auth "Bearer FOREIGN-OP-MARKER-c65b"
   @op_serving_auth "Bearer SERVING-OP-MARKER-19e4"
   @statuses %{0 => 200, 1 => 409, 2 => 400, 3 => 403, 4 => 404, 5 => 504, 69 => 503, 70 => 500}
+  @mcp "/v1/mcp"
+  @mcp_meta ~s({"io.modelcontextprotocol/protocolVersion":"2026-07-28",) <>
+              ~s("io.modelcontextprotocol/clientCapabilities":{}})
   @read_chat ~s({"route_id":"chat"})
   @plan_b ~s({"route_id":"chat","expected_rev":1,"preferred":"b"})
 
@@ -1992,6 +1998,303 @@ defmodule Telelem.Serve.HTTPTest do
     assert %HTTP.Opts{ops: @prefix} = init.(ops: @prefix)
     refute inspect(opts) =~ "ops"
     assert HTTP.ops_headers() == HTTP.receipt_headers()
+  end
+
+  # ── MCP endpoint: opt-in POST route ─────────────────────────────────────
+
+  test "MCP endpoint disabled by default: an unknown path; opted in, one exact path that overlaps no other",
+       ctx do
+    oopts = ops_opts(ctx)
+    mopts = mcp_opts(ctx)
+    assert oopts.mcp == nil
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Ingress, :authenticate, 2}])
+    unknown = undate(get!(o, ctx.opts, head(cl: 0, path: "/nowhere")))
+
+    for {opts, path} <- [
+          {ctx.opts, @mcp},
+          {oopts, @mcp},
+          {mopts, @mcp <> "/"},
+          {mopts, @mcp <> "/read"},
+          {mopts, "/v1/MCP"},
+          {mopts, "/v1/%6dcp"}
+        ] do
+      out = get!(o, opts, mcp_head("read_route", cl: 1, path: path))
+      assert undate(out) == unknown, path
+    end
+
+    assert traced(tr, o) == []
+
+    # Control: the same request on the opted-in options, which keep the operations route.
+    assert tool!(o, mopts, "read_route", @read_chat) =~ ~s("ok":true)
+    assert {200, _} = post!(o, mopts, "read", @read_chat)
+    # It needs no operations route.
+    only = HTTP.init(primary: ctx.cfg, path: @path, mcp: @mcp)
+    assert %HTTP.Opts{ops: nil, receipts: nil, mcp: @mcp} = only
+    refute inspect(only) =~ "mcp"
+    assert tool!(o, only, "read_route", @read_chat) =~ ~s("ok":true)
+
+    init = fn mcp ->
+      HTTP.init(primary: ctx.cfg, path: @path, receipts: @prefix, ops: @ops, mcp: mcp)
+    end
+
+    for p <- [@path, @path <> "/mcp", @prefix, @prefix <> "/mcp", @ops, @ops <> "/mcp", "/v1"] do
+      assert_raise ArgumentError, fn -> init.(p) end
+    end
+
+    for p <- ["", "/", "mcp", "/mcp/", "/v1//mcp", "/v1/../mcp", nil, true, ~c"/v1/mcp"] do
+      assert_raise ArgumentError, fn -> init.(p) end
+    end
+  end
+
+  test "MCP framing: an origin, and what the operations route refuses, before authentication; a refused credential before any body byte",
+       ctx do
+    mopts = mcp_opts(ctx, watched(ctx))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Ingress, :authenticate, 2}, {Plug.Conn, :read_body, 2}])
+    body = mcp_body("read_route", @read_chat)
+    n = byte_size(body)
+
+    for {over, code} <- [
+          {[cl: n, version: "HTTP/1.0"], :version_not_supported},
+          {[cl: n, extra: [{"origin", "https://localhost"}]], :forbidden},
+          {[cl: n, extra: [{"origin", "null"}]], :forbidden},
+          {[method: "GET"], :method_not_allowed},
+          {[method: "DELETE"], :method_not_allowed},
+          {[cl: n, extra: [{"expect", "100-continue"}]], :expectation_failed},
+          {[extra: [{"transfer-encoding", "chunked"}]], :bad_request},
+          {[], :length_required},
+          {[cl: 4097], :payload_too_large},
+          {[cl: n, auth: nil], :unauthenticated},
+          {[cl: n, extra: [{"authorization", @op_auth}]], :unauthenticated}
+        ] do
+      out = get!(o, mopts, mcp_head("read_route", over))
+      assert_fixed!(out, code)
+      refute out =~ "MARKER"
+    end
+
+    assert traced(tr, o) == []
+
+    out = get!(o, mopts, mcp_head("read_route", cl: n, auth: "Bearer nope"))
+    assert_fixed!(out, :unauthenticated)
+    assert [{Ingress, :authenticate, [_, "Bearer nope"]}] = traced(tr, o)
+
+    # A short body never becomes a message.
+    sock = Transport.new([binary_part(body, 0, 5), :closed])
+    req = mcp_head("read_route", cl: n)
+    {res, []} = in_owner!(o, fn -> pipeline(sock, req, {HTTP, mopts}) end)
+    assert {:ok, _} = res
+    assert_fixed!(Transport.log(sock).out, :bad_request)
+    assert [{Ingress, :authenticate, _}, {Plug.Conn, :read_body, _}] = traced(tr, o)
+    assert store_calls() == []
+
+    # Control: exactly 4096 bytes, read once and handled once.
+    assert {200, _} = mcp!(o, mopts, "read_route", String.pad_trailing(body, 4096))
+
+    assert [
+             {Ingress, :authenticate, [_, @op_auth]},
+             {Plug.Conn, :read_body, [_, [length: 4096, read_length: 4096, read_timeout: 5_000]]},
+             {CLI, :run, [["read", @read_chat], _, _]}
+           ] = traced(tr, o)
+
+    assert store_calls() == [{:fetch, @tenant, "chat"}]
+  end
+
+  test "an authenticated message that is no call of a tool gets a JSON-RPC error and never reaches the handler",
+       ctx do
+    mopts = mcp_opts(ctx, watched(ctx))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}])
+
+    # A client of an earlier revision opens like this, without the new headers.
+    params = %{protocolVersion: "2025-11-25", capabilities: %{}}
+    old = JSON.encode!(%{jsonrpc: "2.0", id: 0, method: "initialize", params: params})
+    sock = Transport.new([old])
+    req = head(path: @mcp, auth: @op_auth, cl: byte_size(old))
+    {res, []} = in_owner!(o, fn -> pipeline(sock, req, {HTTP, mopts}) end)
+    assert {:ok, _} = res
+    assert {400, reply} = ops_reply!(Transport.log(sock).out)
+    assert %{"id" => 0, "error" => error} = JSON.decode!(reply)
+    assert error["code"] == -32020
+    assert error["message"] =~ "2026-07-28"
+
+    # The headers name one tool and the body another.
+    assert {400, reply} = mcp!(o, mopts, "read_route", mcp_body("plan_route", @plan_b))
+    assert %{"error" => %{"code" => -32020}} = JSON.decode!(reply)
+    assert {400, reply} = mcp!(o, mopts, "nope", mcp_body("nope", "{}"))
+    assert %{"error" => %{"code" => -32602}} = JSON.decode!(reply)
+    assert traced(tr, o) == []
+    assert store_calls() == []
+  end
+
+  test "an MCP tool gives the same JSON as the operations route for each principal: same permissions, same tenant isolation",
+       ctx do
+    mopts = mcp_opts(ctx, watched(ctx))
+    o = owner!()
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+    zeros = String.duplicate("0", 64)
+
+    # Nothing here writes, so both entries see the same store.
+    for auth <- [
+          @op_auth,
+          @auth,
+          @read_auth,
+          @op_read_auth,
+          @op_write_auth,
+          @op_serving_auth,
+          @op_foreign_auth
+        ],
+        {tool, verb, json} <- [
+          {"plan_route", "plan", @plan_b},
+          {"apply_route", "apply", apply_b(zeros)},
+          {"read_route", "read", @read_chat},
+          {"read_route", "read", ~s({"route_id":"chat","tenant_id":"local"})}
+        ] do
+      {_status, want} = post!(o, mopts, verb, json, auth)
+      asked = store_calls()
+      assert tool!(o, mopts, tool, json, auth) == want, inspect({auth, tool})
+      assert store_calls() == asked
+      if auth == @op_foreign_auth, do: refute({:fetch, @tenant, "chat"} in asked)
+    end
+
+    # The two that matter most, spelled out: the SDK client, and another tenant's operator.
+    denied = tool!(o, mopts, "apply_route", apply_b(d), @auth)
+    assert %{"error" => "denied", "reason" => "missing_permission"} = JSON.decode!(denied)
+    assert store_calls() == []
+    foreign = tool!(o, mopts, "apply_route", apply_b(d), @op_foreign_auth)
+    assert %{"error" => "not_found"} = JSON.decode!(foreign)
+    assert store_calls() == [{:fetch, "other", "chat"}]
+
+    # Control: the route's own operator applies the same plan, once.
+    assert %{"ok" => true, "effective_revision" => %{"rev" => 2}} =
+             JSON.decode!(tool!(o, mopts, "apply_route", apply_b(d)))
+
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+  end
+
+  test "a lost compare-and-write reply over MCP is a tool result that says unknown, after one write attempt; read-back settles it",
+       ctx do
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+
+    lost = fn real ->
+      real.()
+      exit(:reply_lost)
+    end
+
+    mopts = mcp_opts(ctx, watched(ctx, %{cas: lost}))
+    o = owner!()
+
+    assert %{
+             "ok" => false,
+             "error" => "apply_outcome_unknown",
+             "plan_digest" => ^d,
+             "resolve" => "read_and_compare_last_plan_digest"
+           } = JSON.decode!(tool!(o, mopts, "apply_route", apply_b(d)))
+
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+
+    assert %{"last_plan_digest" => ^d, "effective_revision" => %{"rev" => 2}} =
+             JSON.decode!(tool!(o, mopts, "read_route", @read_chat))
+  end
+
+  test "an MCP apply whose handler fails after its write, or whose answer cannot be sent, aborts: no status, no byte, no second call",
+       ctx do
+    mopts = mcp_opts(ctx)
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+    test = self()
+    body = mcp_body("apply_route", apply_b(d))
+    req = mcp_head("apply_route", cl: byte_size(body))
+
+    run = fn handler, sends ->
+      sock = Transport.new([body], sends)
+
+      counted = fn argv, principal, context ->
+        send(test, :handler_called)
+        handler.(argv, principal, context)
+      end
+
+      plug = {fn conn, opts -> HTTP.serve(conn, opts, &Requester.run/5, counted) end, mopts}
+      res = pipeline(sock, req, plug)
+      assert_received :handler_called
+      refute_received :handler_called
+      {res, Transport.log(sock)}
+    end
+
+    for handler <- [
+          fn _, _, _ -> exit(:handler_exit) end,
+          fn _, _, _ -> throw(:handler_throw) end,
+          fn _, _, _ -> {99, ~s({"ok":false})} end,
+          fn _, _, _ -> {0, "{}"} end
+        ] do
+      assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(handler, [])
+    end
+
+    late = fn argv, principal, context ->
+      {0, _} = CLI.run(argv, principal, context)
+      raise "after the write"
+    end
+
+    assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(late, [])
+
+    assert {:ok, %{revision: %{rev: 2}, last_plan_digest: ^d}} =
+             MemoryStore.fetch(ctx.routes, @tenant, "chat")
+
+    assert {{:error, %Aborted{}}, log} = run.(&CLI.run/3, [{:error, :closed}])
+    assert [{{:error, :closed}, _}] = log.sends
+    assert log.out == ""
+
+    # Control: the same path answers when the handler and the send work.
+    assert {{:ok, _}, log} = run.(&CLI.run/3, [])
+    assert {200, reply} = ops_reply!(log.out)
+    assert %{"result" => %{"isError" => true}} = JSON.decode!(reply)
+  end
+
+  # ── helpers: MCP ────────────────────────────────────────────────────────
+
+  defp mcp_opts(ctx, store \\ nil) do
+    cfg = ops_opts(ctx, store).primary
+    HTTP.init(primary: cfg, path: @path, receipts: @prefix, ops: @ops, mcp: @mcp)
+  end
+
+  # A `tools/call` with the arguments' JSON text as it is.
+  defp mcp_body(tool, json) do
+    ~s({"jsonrpc":"2.0","id":7,"method":"tools/call","params":) <>
+      ~s({"name":"#{tool}","arguments":#{json},"_meta":#{@mcp_meta}}})
+  end
+
+  defp mcp_head(tool, o) do
+    {extra, o} = Keyword.pop(o, :extra, [])
+
+    mcp = [
+      {"mcp-protocol-version", "2026-07-28"},
+      {"mcp-method", "tools/call"},
+      {"mcp-name", tool}
+    ]
+
+    head(Keyword.merge([path: @mcp, auth: @op_auth, extra: mcp ++ extra], o))
+  end
+
+  # One message through the production entry: its status and body, after one receive for
+  # exactly the body.
+  defp mcp!(o, opts, tool, body, auth \\ @op_auth) do
+    sock = Transport.new([body])
+    req = mcp_head(tool, cl: byte_size(body), auth: auth)
+    {res, keys} = in_owner!(o, fn -> pipeline(sock, req, {HTTP, opts}) end)
+    assert {:ok, _} = res
+    assert keys == []
+    log = Transport.log(sock)
+    assert log.recvs == [{byte_size(body), 5_000}]
+    ops_reply!(log.out)
+  end
+
+  # The one text item of a tool call's result: the CLI's JSON.
+  defp tool!(o, opts, tool, json, auth \\ @op_auth) do
+    assert {200, reply} = mcp!(o, opts, tool, mcp_body(tool, json), auth)
+    assert %{"jsonrpc" => "2.0", "id" => 7, "result" => result} = JSON.decode!(reply)
+    assert %{"content" => [%{"type" => "text", "text" => text}]} = result
+    assert result["structuredContent"] == JSON.decode!(text)
+    assert result["isError"] != result["structuredContent"]["ok"]
+    text
   end
 
   # ── helpers: route operations ───────────────────────────────────────────

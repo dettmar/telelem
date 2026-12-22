@@ -18,9 +18,11 @@ defmodule Telelem.Serve.OpsRequestTest do
       same plan digest; one client request then reaches `b` only, and its receipt says
       revision 2 for every event;
     * a tampered digest and a stale apply get 409, and leave `route.rec` byte-identical;
+    * the plan made as an MCP tool has the digest that the operations route applies, and
+      an MCP read after it shows the same revision; the client token is denied there too;
     * the client token is denied plan, apply and read, and the operator token is refused a
       chat request (which reaches no upstream) and a receipt;
-    * with a v2 manifest the operations are a 404, also for its own client token;
+    * with a v2 manifest the operations and MCP are a 404, also for its own client token;
     * no token and no digest, as hex, as raw bytes or as a decimal byte list, is in the
       child's complete stdout or stderr.
 
@@ -108,6 +110,8 @@ defmodule Telelem.Serve.OpsRequestTest do
     edit = %{expected_rev: 1, preferred: "b"}
     assert {200, %{"ok" => true, "plan_digest" => digest}} = ops(gw, "plan", operator, edit)
     apply = Map.put(edit, :plan_digest, digest)
+    assert {200, %{"plan_digest" => ^digest}} = mcp(gw, "plan_route", operator, edit)
+    assert {200, %{"error" => "denied"}} = mcp(gw, "plan_route", client, edit)
 
     # The client's token, with the same valid requests.
     for {verb, fields} <- [{"read", %{}}, {"plan", edit}, {"apply", apply}] do
@@ -133,8 +137,12 @@ defmodule Telelem.Serve.OpsRequestTest do
     assert {200, %{"effective_revision" => ^rev2, "last_plan_digest" => ^digest}} =
              ops(gw, "read", operator, %{})
 
+    assert {200, %{"effective_revision" => ^rev2, "last_plan_digest" => ^digest}} =
+             mcp(gw, "read_route", operator, %{})
+
     # Stale: the very apply that succeeded.
     assert {409, %{"error" => "conflict"}} = ops(gw, "apply", operator, apply)
+    assert {200, %{"error" => "conflict"}} = mcp(gw, "apply_route", operator, apply)
     assert File.read!(gw.record) == applied
 
     # One client request, served under revision 2.
@@ -168,6 +176,8 @@ defmodule Telelem.Serve.OpsRequestTest do
       assert ops(gw, verb, token, %{}) == {404, %{"error" => "not_found"}}
     end
 
+    assert mcp(gw, "read_route", client, %{}) == {404, %{"error" => "not_found"}}
+
     # Control: this listener does admit the client, for a receipt that does not exist.
     path = "/v1/receipts/missing"
     assert {404, _, _} = request(gw, "GET", path, client)
@@ -187,6 +197,34 @@ defmodule Telelem.Serve.OpsRequestTest do
     {status, JSON.decode!(json)}
   end
 
+  # The same as an MCP tool call: {status, the tool's structured answer}, or the decoded
+  # JSON of a reply that is no tool result.
+  defp mcp(gw, tool, token, fields) do
+    version = "2026-07-28"
+
+    meta = %{
+      "io.modelcontextprotocol/protocolVersion" => version,
+      "io.modelcontextprotocol/clientCapabilities" => %{}
+    }
+
+    params = %{name: tool, arguments: Map.put(fields, :route_id, "chat"), _meta: meta}
+    body = JSON.encode!(%{jsonrpc: "2.0", id: 1, method: "tools/call", params: params})
+
+    extra = [
+      {"accept", "application/json, text/event-stream"},
+      {"MCP-Protocol-Version", version},
+      {"Mcp-Method", "tools/call"},
+      {"Mcp-Name", tool}
+    ]
+
+    {status, _headers, json} = request(gw, "POST", "/v1/mcp", token, body, extra)
+
+    case JSON.decode!(json) do
+      %{"id" => 1, "result" => %{"structuredContent" => answer}} -> {status, answer}
+      other -> {status, other}
+    end
+  end
+
   defp chat(gw, token, text), do: request(gw, "POST", @chat, token, chat_body(text))
 
   defp chat_body(text) do
@@ -195,7 +233,7 @@ defmodule Telelem.Serve.OpsRequestTest do
   end
 
   # {status, headers, body} of a complete response; anything else fails the test.
-  defp request(gw, method, path, token, body \\ nil) do
+  defp request(gw, method, path, token, body \\ nil, extra \\ []) do
     opts = [
       hostname: "localhost",
       mode: :passive,
@@ -209,7 +247,11 @@ defmodule Telelem.Serve.OpsRequestTest do
       ]
     ]
 
-    headers = [{"authorization", "Bearer " <> token}, {"content-type", "application/json"}]
+    headers = [
+      {"authorization", "Bearer " <> token},
+      {"content-type", "application/json"} | extra
+    ]
+
     {:ok, conn} = Mint.HTTP.connect(:https, {127, 0, 0, 1}, gw.port, opts)
     {:ok, conn, ref} = Mint.HTTP.request(conn, method, path, headers, body)
     recv(conn, ref, now() + @io_ms, [])

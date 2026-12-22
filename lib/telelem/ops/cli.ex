@@ -31,7 +31,8 @@ defmodule Telelem.Ops.CLI do
   Not wired into a main CLI, escript or Mix task in this slice.
   `Telelem.Serve.HTTP` can call it for `POST <prefix>/{plan,apply,read}`
   (opt-in, off by default): it sends the JSON unchanged with an HTTP status for
-  the exit status, and never calls it twice for one request.
+  the exit status, and never calls it twice for one request. Its opt-in MCP
+  endpoint calls it through `Telelem.Ops.MCP`, under the same rules.
   """
 
   alias Telelem.Ops.{Context, Route}
