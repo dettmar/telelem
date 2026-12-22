@@ -1,6 +1,7 @@
 """`python -m telelem_wire.peer` as a real process, against a local stand-in for the gateway.
 
-The stand-in is not the product gateway: these tests cover the peer, not telelem.
+The stand-in is not the product gateway: these tests cover the peer, not telelem. Like the product
+listener, it completes a handshake only for SNI ``localhost``.
 """
 
 import http.client
@@ -86,6 +87,13 @@ def gateway(tmp_path):
     certs.generate(trust)
     server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_tls.load_cert_chain(trust / "server.pem", trust / "server.key")
+    sni = []
+
+    def only_localhost(_sock, name, _ctx):  # also called without SNI, with name None
+        sni.append(name)
+        return None if name == "localhost" else ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+    server_tls.sni_callback = only_localhost
     with socket.socket() as s, socket.socket() as t:
         s.bind(("127.0.0.1", 0))
         t.bind(("127.0.0.1", 0))
@@ -93,7 +101,7 @@ def gateway(tmp_path):
     with ThreadingHTTPServer(("127.0.0.1", 0), _Handler) as gw:
         gw.socket = server_tls.wrap_socket(gw.socket, server_side=True)
         gw.mode, gw.rids, gw.seen, gw.ports, gw.trust = "relay", [RID], [], ports, trust
-        gw.server_tls, gw.token = server_tls, TOKEN
+        gw.server_tls, gw.sni, gw.token = server_tls, sni, TOKEN
         gw.upstream_tls = ssl.create_default_context(cafile=trust / "ca.pem")
         thread = threading.Thread(target=gw.serve_forever, daemon=True)
         thread.start()
@@ -132,6 +140,7 @@ def test_one_authenticated_stream(gateway, tmp_path):
     assert (r["sdk"]["chunks"], r["sdk"]["finish_reason"], r["sdk"]["exception"]) == (7, "stop", None)
     a, b = r["lanes"]["a"], r["lanes"]["b"]
     assert (a["tcp_accepts"], a["requests"], b["tcp_accepts"], b["requests"]) == (1, 1, 0, 0)
+    assert gateway.sni == ["localhost"]
     [headers] = gateway.seen
     assert headers["authorization"] == f"Bearer {TOKEN}"
     assert headers["x-stainless-retry-count"] == "0"
@@ -229,12 +238,36 @@ def test_tls_keys_are_not_logged(gateway, tmp_path):
     assert not log.exists()
 
 
-def test_certificate_must_name_the_address(gateway, tmp_path):
-    certs.generate(gateway.trust, hosts=("localhost",))  # same CA as the peer trusts, wrong name
-    gateway.server_tls.load_cert_chain(gateway.trust / "server.pem", gateway.trust / "server.key")
+@pytest.mark.parametrize("name, sent", [(None, None), ("127.0.0.1", None), ("example.invalid", "example.invalid")],
+                         ids=["absent", "numeric", "wrong"])  # Python sends no SNI for a numeric name
+def test_stand_in_refuses_any_sni_but_localhost(gateway, name, sent):
+    tls = ssl.create_default_context(cafile=gateway.trust / "ca.pem")
+    tls.check_hostname = False  # so that only the stand-in can refuse
+    with socket.create_connection(gateway.server_address, timeout=10) as s:
+        with pytest.raises(ssl.SSLError, match="(?i)unrecognized.name"):
+            tls.wrap_socket(s, server_hostname=name)
+    assert gateway.sni == [sent] and gateway.seen == []
+
+
+def _serve_certificate_for(gw, tmp_path, host):
+    """Only the gateway gets it. The peer trusts its CA too, so the name alone decides."""
+    other = certs.generate(tmp_path / "other", hosts=(host,))
+    with open(gw.trust / "ca.pem", "ab") as fh:
+        fh.write(other.ca_file.read_bytes())
+    gw.server_tls.load_cert_chain(other.cert_file, other.key_file)
+
+
+def test_certificate_for_localhost_alone_is_enough(gateway, tmp_path):
+    _serve_certificate_for(gateway, tmp_path, "localhost")
+    assert _failed(_peer(gateway, tmp_path))[1] == set()
+
+
+def test_certificate_must_name_localhost(gateway, tmp_path):
+    _serve_certificate_for(gateway, tmp_path, "127.0.0.1")  # the address in the URL does not count
     r, failed = _failed(_peer(gateway, tmp_path))
     assert "no_exception" in failed and gateway.seen == []
-    assert "not valid for '127.0.0.1'" in json.dumps(r["sdk"]["exception"]["cause_chain"])
+    assert gateway.sni == ["localhost"]  # the stand-in went on; the peer refused the certificate
+    assert "not valid for 'localhost'" in json.dumps(r["sdk"]["exception"]["cause_chain"])
 
 
 @pytest.mark.parametrize("token", [b"", b"short", b"synthetic-peer-token 0123456789", TOKEN.encode() + b"\n\n",
