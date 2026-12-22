@@ -43,8 +43,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   `unrecognized_name`. Handshake failures are compared as fixed
   outcomes only (alert atom), never as bytes or alert text.
 
-  One-shot listen permit (the `permit` tests, test-only): the child binds
-  through `Telelem.Test.Serve.OneShotSSL`, the pinned SSL transport behind a
+  One-shot listen permit (the `permit` tests): the child binds
+  through `Telelem.Serve.OneShotSSL`, the pinned SSL transport behind a
   one-shot launch permit (see both moduledocs). Observed: the bound listener
   serves exactly as above (TLS 1.3, ALPN, verified peer, SNI outcomes) and
   enforces the configured `handshake_timeout` on a TCP client that never
@@ -167,10 +167,10 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   """
   use ExUnit.Case, async: true
 
-  alias Telelem.Serve.HTTP
+  alias Telelem.Serve.{HTTP, Listener, OneShotSSL}
+  alias Telelem.Serve.OneShotSSL.Permit
+  alias Telelem.Test.Serve.HeldListenSSL
   alias Telelem.Test.Serve.HTTPSLoopbackChild, as: Child
-  alias Telelem.Test.Serve.{HeldListenSSL, OneShotSSL}
-  alias Telelem.Test.Serve.OneShotSSL.Permit
 
   @sys_config Path.expand("../../../scripts/runtime/sys.config", __DIR__)
   @child_apps [
@@ -199,6 +199,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   @prefix "telelem-loopback "
   @pre_ready ["apps ok", "contain ok", "pki ok", "holder ok", "inert ok", "diagnostics ok"]
   @permit_prelude ~w(apps contain observer pki holder inert permit) |> Enum.map(&(&1 <> " ok"))
+  @owned_prelude ~w(apps contain observer pki inert) |> Enum.map(&(&1 <> " ok"))
   # TLS options that would carry credential material or a default identity.
   @credential_keys ~w(cert key certfile keyfile certs_keys sni_hosts password
                       cacerts cacertfile dh dhfile otp_app cipher_suite)a
@@ -236,7 +237,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   test "credential options: only an external sni_fun with no environment, no inline or default credentials" do
     tls = Child.tls_options()
     assert [sni_fun: fun] = tls
-    assert fun == (&Child.SNI.sni/1)
+    assert fun == (&Listener.SNI.sni/1)
     assert Function.info(fun, :type) == {:type, :external}
     assert Function.info(fun, :env) == {:env, []}
 
@@ -257,8 +258,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     assert Enum.filter(Keyword.keys(configured), &(&1 in @credential_keys)) == []
 
     # This VM never starts the holder: every name is unrecognized, at once.
-    assert Child.SNI.sni(~c"localhost") == :unrecognized
-    assert Child.SNI.sni(~c"other.invalid") == :unrecognized
+    assert Listener.SNI.sni(~c"localhost") == :unrecognized
+    assert Listener.SNI.sni(~c"other.invalid") == :unrecognized
   end
 
   # Pinned OTP 28.5 / ssl 11.6.0.7: with no default certificate the TLS 1.3
@@ -811,6 +812,69 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         ]
 
     assert run_to_exit(:busy, expected) == {{:exited, 0}, expected}
+  end
+
+  test "owner options: the reviewed permit options, without the fixture's handshake timeout" do
+    plug = {HTTP, [primary: Child.inert_config(), path: Child.path()]}
+
+    want =
+      Keyword.update!(
+        Child.permit_options(0),
+        :thousand_island_options,
+        &Keyword.delete(&1, :handshake_timeout)
+      )
+
+    assert Listener.options(plug, 0) == want
+    # Malformed material, port or final check: refused before the permit is armed.
+    material = %{cert: "synthetic", key: {:PrivateKeyInfo, "synthetic"}}
+
+    check = fn -> :ok end
+
+    for {m, port, final} <- [
+          {nil, 0, check},
+          {%{material | key: "synthetic"}, 0, check},
+          {material, 65_536, check},
+          {material, 0, nil},
+          {material, 0, :ok}
+        ],
+        do: assert(Listener.start(m, plug, port, final) == :error)
+
+    assert Permit.claim() == {:error, :listen_permit_unarmed}
+    assert Permit.final_check() == {:error, :final_check_refused}
+  end
+
+  test "owner: serves with the material handed over, then stops the listener and the holder" do
+    child = start_child(:owned, @owned_prelude)
+
+    try do
+      req = "POST /v1/not-the-route HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n"
+      assert_fixed(exchange(child, req), :not_found, "404 Not Found")
+    after
+      stop_child(child)
+    end
+  end
+
+  test "owner: a killed listener never rebinds or ends the runner; a second start is refused" do
+    child = start_child(:owned, @owned_prelude)
+
+    try do
+      deadline = System.monotonic_time(:millisecond) + @stop_ms
+      true = Port.command(child.owner, "crash\n")
+      expect_line(child, deadline, "crash contained")
+      # The first listen, then the supervisor's three denied restarts.
+      expect_line(child, deadline, "listen calls wrapper 4 transport 1 ssl 1")
+      assert :gen_tcp.connect({127, 0, 0, 1}, child.port, [], @io_ms) == {:error, :econnrefused}
+    after
+      stop_child(child)
+    end
+  end
+
+  test "owner: a telemetry handler attached before the start is refused inside listen" do
+    expected =
+      @owned_prelude ++
+        ["start refused", "listen calls wrapper 1 transport 0 ssl 0", "stopped"]
+
+    assert run_to_exit(:owned_refused, expected) == {{:exited, 0}, expected}
   end
 
   # A plain TCP connection that sends nothing: one short read (expected to

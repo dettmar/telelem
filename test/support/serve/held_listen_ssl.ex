@@ -1,7 +1,7 @@
 defmodule Telelem.Test.Serve.HeldListenSSL do
   @moduledoc """
   Test-only Thousand Island transport for `Telelem.Test.Serve.HTTPSLoopbackChild`'s
-  `:unpublished` and `:owner_exit` modes: `Telelem.Test.Serve.OneShotSSL` (the
+  `:unpublished` and `:owner_exit` modes: `Telelem.Serve.OneShotSSL` (the
   pinned SSL transport behind the one-shot launch permit) with a barrier
   *after* a successful `listen/2`. Not production wiring and not a listener
   owner; nothing under `lib/` refers to it.
@@ -34,7 +34,8 @@ defmodule Telelem.Test.Serve.HeldListenSSL do
   """
   @behaviour ThousandIsland.Transport
 
-  alias Telelem.Test.Serve.{HTTPSLoopbackChild, OneShotSSL}
+  alias Telelem.Serve.OneShotSSL
+  alias Telelem.Test.Serve.HTTPSLoopbackChild
 
   @impl ThousandIsland.Transport
   def listen(port, options) do
