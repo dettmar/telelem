@@ -1,7 +1,8 @@
 defmodule Telelem.Serve.FallbackTest.Upstream do
   @moduledoc false
   # A complete valid stream of the given events for every request, reported to
-  # the test with the port it arrived on. At `:hold` it stops sending, for good.
+  # the test with the port it arrived on. At `:hold` it stops sending, for good;
+  # at `:gate` until the test sends it `:go`. `[:no_headers]` never answers.
   import Plug.Conn
 
   def init(opts), do: opts
@@ -9,11 +10,20 @@ defmodule Telelem.Serve.FallbackTest.Upstream do
   def call(conn, %{test: test, events: events}) do
     {:ok, body, conn} = read_body(conn)
     send(test, {:upstream_request, get_sock_data(conn).port, body})
+
+    if events == [:no_headers] do
+      receive do: (:never -> :ok)
+    end
+
     conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
 
     Enum.reduce_while(events, conn, fn
       :hold, conn ->
         receive do: (:never -> {:halt, conn})
+
+      :gate, conn ->
+        send(test, {:upstream_gate, self()})
+        receive do: (:go -> {:cont, conn})
 
       ev, conn ->
         case chunk(conn, ev) do
@@ -54,7 +64,8 @@ defmodule Telelem.Serve.FallbackTest do
   completes only if the backup's owner gets the credit.
 
   Requests run in their own process, the requester. Barriers are messages,
-  mailbox reads, `:sys.suspend/1` on the guards branch and monitors; no
+  mailbox reads, `:sys.suspend/1` on the guards branch (in A3 on the authority,
+  with `:erlang.suspend_process/1` on the attempt's owner) and monitors; no
   sleeps. `OwnerGuard.start/2` and `Handoff.submit_cancel/2` calls are counted
   with an isolated `:trace` session on the requester.
 
@@ -389,6 +400,136 @@ defmodule Telelem.Serve.FallbackTest do
     assert state in [:dispatched, :unresolved]
   end
 
+  @tag :capture_log
+  test "A1, authority killed before response headers: failed, nothing written, no backup; the successor refunds nothing",
+       ctx do
+    a = serving_port!(ctx, [:no_headers])
+    b = serving_port!(ctx, [event(1), stop(), @marker])
+    cfg = cfg!(ctx, %{"a" => a, "b" => b}, authority: ctx.inst)
+    :ok = Instance.subscribe(ctx.inst)
+    r = requester!()
+    tr = trace!(r)
+    go(r, run(cfg))
+
+    # The deployment has the whole request and is held before its first header.
+    assert_receive {:upstream_request, ^a, @body}, @io
+    {gid, owner} = dispatched!(ctx.auth)
+    second = successor!(ctx, gid)
+
+    assert_receive {:result, ^r, {:no_write, {:outcome, {:failed, :authority_down}}, ev, pv}}, @t
+
+    assert %{elected: false, header: :not_called, terminal: :none, cancel: :not_submitted} = ev
+    refute_received {:header, _}
+    assert written() == []
+
+    # With the coordinator gone, nothing can launch or record any more.
+    h = pv.handoff
+    hmon = Process.monitor(h)
+    assert_receive {:DOWN, ^hmon, :process, ^h, _}, @io
+    assert [{OwnerGuard, :start}] = calls(tr, r)
+
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:dispatch, 1, "a", :none, :possible},
+             {:authority_down, 0, :none, :none, :possible},
+             {:terminal, 0, :none, :failed, :possible}
+           ] = events!(ctx, ev.request_id)
+
+    unresolved!(second, gid, owner)
+  end
+
+  @tag :capture_log
+  test "A3, authority killed after a completed stream: still done, the receipt is not revised; the successor refunds nothing",
+       ctx do
+    a = serving_port!(ctx, [event(1), :gate, stop(), @marker])
+    b = serving_port!(ctx, [event(1), stop(), @marker])
+    cfg = cfg!(ctx, %{"a" => a, "b" => b}, authority: ctx.inst)
+    :ok = Instance.subscribe(ctx.inst)
+    r = requester!()
+    tr = trace!(r)
+    go(r, run(cfg))
+    assert_receive {:upstream_gate, upstream}, @io
+    assert_received {:upstream_request, ^a, @body}
+    {gid, owner} = dispatched!(ctx.auth)
+
+    # Stop the owner while it waits for the terminal decision. The stream still
+    # completes, but the coordinator, the receipt's one writer, stays to see the
+    # authority die (at most its 5 s cleanup limit; past that this test fails).
+    :ok = :sys.suspend(ctx.auth)
+    send(upstream, :go)
+    await_mail!(ctx.auth, &match?({:telelem_terminal_authorize, _, _}, &1), @io)
+    true = :erlang.suspend_process(owner)
+    :ok = :sys.resume(ctx.auth)
+
+    # The client's whole stream, its end and the receipt all precede the kill.
+    assert_receive {:result, ^r, {:complete, ev, pv}}, @io
+    assert %{chunks: 2, terminal: :written, outcome: :done, cancel: :not_submitted} = ev
+    assert written() == [event(1), stop(), @marker]
+    before = receipt!(ctx, ev.request_id)
+    assert %{observed_outcome: :done, exposure: :possible} = before
+
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:dispatch, 1, "a", :none, :possible},
+             {:commit, 1, "a", :none, :possible},
+             {:terminal, 0, :none, :done, :possible}
+           ] = events!(ctx, ev.request_id)
+
+    h = pv.handoff
+    hmon = Process.monitor(h)
+    assert %{outcome: {:done, _}, authority: :up} = Handoff.status(h)
+    second = successor!(ctx, gid)
+    await_lost!(h, now() + @t)
+    assert receipt!(ctx, ev.request_id) == before
+
+    # Nor on the coordinator's way out; after it there is no writer left.
+    true = :erlang.resume_process(owner)
+    assert_receive {:DOWN, ^hmon, :process, ^h, :normal}, @io
+    assert receipt!(ctx, ev.request_id) == before
+    assert [{OwnerGuard, :start}] = calls(tr, r)
+
+    unresolved!(second, gid, owner)
+  end
+
+  # The one grant, dispatched under the first authority, and its owner.
+  defp dispatched!(auth) do
+    assert %{incarnation: 1, grants: grants} = Authority.snapshot(auth)
+    assert [{gid, %{state: :dispatched, owner: owner}}] = Map.to_list(grants)
+    {gid, owner}
+  end
+
+  # Kills the pinned authority; its successor holds the dispatched grant.
+  defp successor!(%{auth: first} = ctx, gid) do
+    mon = Process.monitor(first)
+    Process.exit(first, :kill)
+    assert_receive {:DOWN, ^mon, :process, ^first, :killed}, @t
+    assert_receive {:telelem_admission, _, {:fenced, 2, %{released: [], held: [^gid]}}}, @t
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+    assert second != first and Instance.authority(ctx.inst) == second
+    second
+  end
+
+  # Once its owner is gone the grant frees the slot, not the units, and it is
+  # refused.
+  defp unresolved!(auth, gid, owner) do
+    assert_receive {:telelem_admission, _, {:owner_down, ^owner, [{^gid, {:ok, ^gid}}]}}, @io
+    assert Authority.authorize(auth, gid) == {:error, :stale_incarnation}
+    snap = Authority.snapshot(auth)
+    assert %{active: 0, encumbered_units: @units, spent_units: 0, available_units: 0} = snap
+    assert [{^gid, %{state: :unresolved}}] = Map.to_list(snap.grants)
+  end
+
+  # Bounded re-read of the live coordinator's status; no sleep.
+  defp await_lost!(h, until) do
+    assert %{outcome: {:done, _}, authority: authority} = Handoff.status(h)
+
+    cond do
+      authority == :lost -> :ok
+      now() >= until -> flunk("the coordinator did not see the authority die")
+      true -> await_lost!(h, until)
+    end
+  end
+
   # ── requests ────────────────────────────────────────────────────────────
 
   defp run(cfg, client \\ :here) do
@@ -606,8 +747,13 @@ defmodule Telelem.Serve.FallbackTest do
 
   # ── evidence and generic helpers ────────────────────────────────────────
 
-  defp events!(ctx, id) do
+  defp receipt!(ctx, id) do
     assert {:ok, %Receipt{completeness: :complete} = r} = Store.lookup(ctx.store, @reader, id)
+    r
+  end
+
+  defp events!(ctx, id) do
+    r = receipt!(ctx, id)
     for e <- r.events, do: {e.kind, e.attempt, e.deployment_id, e.outcome, e.exposure}
   end
 
