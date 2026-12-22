@@ -6,7 +6,7 @@
 # loads this file directly.
 #
 # Every check returns :ok / {:ok, _} (inputs_with_material/1: {:ok, summary, material,
-# bindings})
+# bindings}; inputs_with_auth/1: that plus the authentication choice)
 # or {:error, code}, where code is an atom from the closed set in @codes. No error ever
 # carries file contents, paths, key material or a raw exception: main.exs prints only
 # the code.
@@ -43,6 +43,12 @@
 #               Separately, it returns the Sandbox Bindings this check accepted (the
 #               struct Bootstrap built, with the pinned CA certificates; no key
 #               material), for the caller's listener-disabled composition.
+#   inputs_with_auth/1  the same checks, and the only entry point that also accepts
+#               manifest v2: the four roles plus client_token_sha256, the SHA-256 of a
+#               client bearer token as 64 lowercase hex characters (never the token).
+#               It returns the authentication choice as a separate fifth value. Nothing
+#               calls it: no launcher, entry or foreground path reads v2, and inputs/1
+#               and inputs_with_material/1 refuse it.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -88,6 +94,7 @@ defmodule RouteStore.BootCheck do
   import Bitwise
 
   @manifest_version "telelem.route_store.boot_manifest.v1"
+  @manifest_version_v2 "telelem.route_store.boot_manifest.v2"
   @manifest_name "manifest.json"
   @manifest_max 4096
   @file_max 65_536
@@ -99,8 +106,12 @@ defmodule RouteStore.BootCheck do
     "downstream_cert" => "downstream-cert.pem",
     "downstream_key" => "downstream-key.pem"
   }
-  @role_set MapSet.new(Map.keys(@roles))
-  @dir_listing Enum.sort([@manifest_name | Map.values(@roles)])
+  @token_role "client_token_sha256"
+  # version => its exact roles. An entry point names the versions it accepts.
+  @version_roles %{
+    @manifest_version => @roles,
+    @manifest_version_v2 => Map.put(@roles, @token_role, "client-token.sha256")
+  }
   @manifest_keys MapSet.new(~w(version tenant_id store_root files))
   @entry_keys MapSet.new(~w(bytes sha256))
 
@@ -153,7 +164,8 @@ defmodule RouteStore.BootCheck do
             bootstrap_not_json bootstrap_tenant bootstrap_store_root bootstrap_ca_source
             bootstrap_rejected bootstrap_ca_not_pinned
             downstream_cert_invalid downstream_cert_is_ca downstream_key_invalid
-            downstream_key_unsupported downstream_key_mismatch)a
+            downstream_key_unsupported downstream_key_mismatch
+            client_token_digest_invalid)a
 
   @doc false
   def codes, do: @codes
@@ -354,7 +366,7 @@ defmodule RouteStore.BootCheck do
   downstream certificate's DER, not of its PEM file), never key material.
   """
   def inputs(opts) do
-    with {:ok, summary, _material, _bindings} <- verify(opts), do: {:ok, summary}
+    with {:ok, summary, _material, _bindings} <- inputs_with_material(opts), do: {:ok, summary}
   end
 
   @doc """
@@ -366,9 +378,21 @@ defmodule RouteStore.BootCheck do
   accepted (the very struct, not rebuilt or re-read). Errors are the same
   `{:error, code}`.
   """
-  def inputs_with_material(opts), do: verify(opts)
+  def inputs_with_material(opts) do
+    with {:ok, summary, material, bindings, :deny_all} <- verify(opts, [@manifest_version]),
+         do: {:ok, summary, material, bindings}
+  end
 
-  defp verify(opts) do
+  @doc """
+  `inputs_with_material/1`'s checks for a v1 or v2 manifest, returning
+  `{:ok, summary, material, bindings, auth}`. `auth` is `:deny_all` for v1 and
+  `{:bearer_sha256, digest}` for v2, where `digest` is the 32 raw bytes named by the
+  `client_token_sha256` role. The digest is in neither the summary nor the material.
+  Errors are the same `{:error, code}`. Not called by any production path.
+  """
+  def inputs_with_auth(opts), do: verify(opts, [@manifest_version, @manifest_version_v2])
+
+  defp verify(opts, versions) do
     sb = Keyword.fetch!(opts, :sandbox_root)
     boot = Keyword.fetch!(opts, :boot_dir)
     store = Keyword.fetch!(opts, :store_dir)
@@ -380,11 +404,14 @@ defmodule RouteStore.BootCheck do
          :ok <- expect(PathPolicy.safe_root(sb) == :ok, :boot_dir_unsafe),
          :ok <-
            expect(match?({:ok, _}, PathPolicy.walk_below(sb, boot, :directory)), :boot_dir_unsafe),
-         :ok <- closed_listing(boot),
+         {:ok, names} <- closed_listing(boot, versions),
          {:ok, mbin} <- read_pinned(boot, @manifest_name, @manifest_max, :manifest),
          :ok <- expect(sha256(mbin) == want, :manifest_digest_mismatch),
-         {:ok, man} <- manifest(mbin, tenant, store),
-         {:ok, files} <- read_roles(boot, man["files"]),
+         {:ok, man} <- manifest(mbin, tenant, store, versions),
+         # With several accepted versions, the listing must be this version's own.
+         :ok <- expect(names == dir_listing(man["version"]), :boot_dir_not_closed),
+         {:ok, files} <- read_roles(boot, man["files"], @version_roles[man["version"]]),
+         {:ok, auth} <- auth(man["version"], files),
          {:ok, bindings} <- bootstrap(files, sb, boot, store, tenant),
          {:ok, material} <- downstream(files["downstream_cert"], files["downstream_key"]) do
       {:ok,
@@ -394,7 +421,7 @@ defmodule RouteStore.BootCheck do
          deployments: bindings.fixture_targets |> Map.keys() |> Enum.sort(),
          fixture_ca_sha256: sha256(files["fixture_ca"]),
          downstream_cert_sha256: sha256(material.cert)
-       }, material, bindings}
+       }, material, bindings, auth}
     end
   end
 
@@ -409,23 +436,30 @@ defmodule RouteStore.BootCheck do
     expect(ok, :boot_dir_policy)
   end
 
-  # Exactly the manifest and one file per role: no route.rec, no stray or hidden files.
-  defp closed_listing(boot) do
-    case File.ls(boot) do
-      {:ok, names} -> expect(Enum.sort(names) == @dir_listing, :boot_dir_not_closed)
-      _ -> {:error, :boot_dir_not_closed}
-    end
+  # Exactly the manifest and one file per role of an accepted version: no route.rec, no
+  # stray or hidden files. Returns the sorted names, listed once.
+  defp closed_listing(boot, versions) do
+    with {:ok, names} <- File.ls(boot) |> or_error(:boot_dir_not_closed),
+         names = Enum.sort(names),
+         :ok <- expect(Enum.any?(versions, &(names == dir_listing(&1))), :boot_dir_not_closed),
+         do: {:ok, names}
   end
 
-  defp manifest(bin, tenant, store) do
+  defp dir_listing(version), do: Enum.sort([@manifest_name | Map.values(@version_roles[version])])
+
+  defp manifest(bin, tenant, store, versions) do
     case JSON.decode(bin) do
       {:ok, %{} = m} ->
         with :ok <- expect(keys(m) == @manifest_keys, :manifest_keys),
-             :ok <- expect(m["version"] == @manifest_version, :manifest_version),
+             :ok <- expect(m["version"] in versions, :manifest_version),
              :ok <-
                expect(Id.valid?(m["tenant_id"]) and m["tenant_id"] == tenant, :manifest_tenant),
              :ok <- expect(m["store_root"] == store, :manifest_store_root),
-             :ok <- expect(is_map(m["files"]) and keys(m["files"]) == @role_set, :manifest_roles),
+             :ok <-
+               expect(
+                 is_map(m["files"]) and keys(m["files"]) == keys(@version_roles[m["version"]]),
+                 :manifest_roles
+               ),
              :ok <- expect(Enum.all?(Map.values(m["files"]), &entry?/1), :manifest_entry),
              do: {:ok, m}
 
@@ -441,8 +475,8 @@ defmodule RouteStore.BootCheck do
 
   defp entry?(_), do: false
 
-  defp read_roles(boot, entries) do
-    @roles
+  defp read_roles(boot, entries, roles) do
+    roles
     |> Enum.sort()
     |> Enum.reduce_while({:ok, %{}}, fn {role, name}, {:ok, acc} ->
       %{"bytes" => n, "sha256" => h} = entries[role]
@@ -455,6 +489,15 @@ defmodule RouteStore.BootCheck do
         err -> {:halt, err}
       end
     end)
+  end
+
+  # v2's digest file is exactly 64 lowercase hex characters, with no newline.
+  defp auth(@manifest_version, _files), do: {:ok, :deny_all}
+
+  defp auth(@manifest_version_v2, %{@token_role => hex}) do
+    if hex64?(hex),
+      do: {:ok, {:bearer_sha256, Base.decode16!(hex, case: :lower)}},
+      else: {:error, :client_token_digest_invalid}
   end
 
   # One open per file by this module: walk without symlinks, open raw, the handle must
