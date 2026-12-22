@@ -5,8 +5,11 @@
 # pinned Bandit over TLS on 127.0.0.1 port 0, with exactly one value replaced: the
 # composition's own deny-all `authenticate` becomes a Telelem.Serve.Bearer callback.
 # Everything else (FileStore, Instance and authority, receipts store, tree, Primary,
-# HTTP, Requester, guarded Upstream) is what Composition.start/1 built. The listener
-# options, the SNI credential holder and its callback are HTTPSLoopbackChild's.
+# HTTP, Requester, guarded Upstream) is what Composition.start/1 built. The product
+# Telelem.Serve.Listener owns the listener and the SNI credential holder: start/4 starts
+# both (one-shot permit, and a second Diagnostics check inside the listen callback; this
+# VM is not the artifact, so the full RuntimeGate cannot pass here) and
+# stop/1 stops both. The production bind step still selects no listener.
 #
 # Stdin: line 1 is Base64 of the term {token_sha256, upstream_port, upstream_ca_pem,
 # listener_cert_der, listener_key}; line 2 is `receipt <request id>`. The raw token and
@@ -28,8 +31,7 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
   alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{Bearer, Diagnostics, LoggerContainment}
-  alias Telelem.Test.Serve.HTTPSLoopbackChild, as: Loopback
+  alias Telelem.Serve.{Bearer, Diagnostics, HTTP, Listener, LoggerContainment}
 
   @prefix "telelem-first-request "
   @tenant "local"
@@ -73,19 +75,17 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     {:ok, bearer} = Bearer.new([{digest, @tenant, "caller", [:dispatch]}])
     http = put_in(comp.http.primary.ingress.authenticate, bearer).http
 
-    {:ok, holder} = Loopback.SNI.start_link([%{cert: cert, key: key}])
     plug_init = [primary: http.primary, path: http.path, requester: http.requester]
-    options = Loopback.bandit_options(plug_init, Loopback.tls_options())
     :ok = Diagnostics.check()
-    {:ok, listener} = Bandit.start_link(options)
-    {:ok, {{127, 0, 0, 1}, port}} = ThousandIsland.listener_info(listener)
+    material = %{cert: cert, key: key}
+    {:ok, listener} = Listener.start(material, {HTTP, plug_init}, 0, &Diagnostics.check/0)
+    {:ok, {{127, 0, 0, 1}, port}} = ThousandIsland.listener_info(listener.server)
     line("ready #{port}")
 
     "receipt " <> id = next_line()
     line("receipt " <> receipt(comp.receipts, id))
 
-    :ok = ThousandIsland.stop(listener, @stop_ms)
-    :ok = Loopback.SNI.stop(holder, @stop_ms)
+    :ok = Listener.stop(listener)
     :ok = Composition.stop(comp)
     :ok = FileStore.stop(store, @stop_ms)
     line("stopped")
