@@ -34,6 +34,29 @@ defmodule Telelem.Serve.Primary.Config do
         }
 end
 
+defmodule Telelem.Serve.Primary.Backup do
+  @moduledoc """
+  The one prepared, not started backup attempt of a request whose plan has a
+  backup. Opaque: only `Telelem.Serve.Primary.launch_backup/1` uses it, in the
+  requester process, after the coordinator's `{:fallback, :backup}`.
+
+  Built and validated by `Telelem.Serve.Primary.start/4` before any process
+  exists. `guard_opts` holds the exact launch, so (unlike the rest of the
+  handle) it contains the request body and the backup target pinned by
+  Ingress; `Inspect` shows only the deployment id.
+  """
+  @enforce_keys [:deployment_id, :guards, :deadline_ms, :guard_opts]
+  @derive {Inspect, only: [:deployment_id]}
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          deployment_id: String.t(),
+          guards: pid(),
+          deadline_ms: integer(),
+          guard_opts: keyword()
+        }
+end
+
 defmodule Telelem.Serve.Primary.Handle do
   @moduledoc """
   What a successful `Telelem.Serve.Primary.start/4` returns: identities only.
@@ -45,13 +68,16 @@ defmodule Telelem.Serve.Primary.Handle do
       handle (the guard is a child of the pinned `:guards` branch). Observer
       reports carry `ref`; controller messages carry `owner`.
     * `deadline_ms`: the one pinned system deadline `D`.
+    * `backup`: `nil`, or the prepared `Telelem.Serve.Primary.Backup` when the
+      plan has a backup. Nothing of it is started.
 
-  No body, authentication input, principal or target. Success means only
+  No body, authentication input, principal or target, except inside `backup`
+  (see there; not shown by `Inspect`). Success means only
   that the coordinator's activation was confirmed and the one GO was sent to
   `owner`, never that anything was admitted, dialed or served.
   """
   @enforce_keys [:request_id, :handoff, :guard, :owner, :witness, :ref, :deadline_ms]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [backup: nil]
 
   @type t :: %__MODULE__{
           request_id: String.t(),
@@ -60,7 +86,8 @@ defmodule Telelem.Serve.Primary.Handle do
           owner: pid(),
           witness: pid(),
           ref: reference(),
-          deadline_ms: integer()
+          deadline_ms: integer(),
+          backup: Telelem.Serve.Primary.Backup.t() | nil
         }
 end
 
@@ -73,16 +100,44 @@ defmodule Telelem.Serve.Primary do
   receipts), and one guarded `Telelem.Wire.Upstream` owner launched by
   `Telelem.Wire.OwnerGuard` on the pinned `:guards` branch. It opens no
   socket itself, starts no listener, retries nothing, kills nothing and never
-  selects a second attempt.
+  selects or decides a second attempt (see "Backup").
 
       config(opts) -> {:ok, Config} | {:error, {:invalid, field}}
       start(config, auth_input, body_reader, opts \\\\ []) -> {:ok, Handle} | {:error, reason}
+      launch_backup(handle.backup) -> {:ok, owner} | {:error, launch_why}
 
   `start/4` must run in the **requester** process (the downstream owner): it
   becomes the coordinator's requester and the guard monitors it. After
   `{:ok, handle}` the caller runs the requester side of the `Telelem.Handoff`
   protocol (`{:telelem_handoff, handle.handoff, msg}`, `terminal_written/2`,
-  credit to `handle.owner`); nothing here does that.
+  credit to the elected attempt's owner); nothing here does that.
+
+  ## Backup (only for a plan with one)
+
+  Ingress returns a plan with a backup only when its trusted configuration
+  accepts two-attempt revisions (`max_attempts: 2`). `start/4` then:
+
+    * starts the coordinator with `coordinator_grant: {:refusal_backup,
+      units}` and the receipt metadata naming both deployments;
+    * preflights a second payload, `id: :backup`, equal to the primary's
+      except for its target: Ingress's pinned `backup_target`. Each payload is
+      built only if its target's `deployment_id` is exactly the one the
+      receipt metadata names for that attempt, else `{:preflight,
+      :upstream}`, with nothing started. So the backup dials the same plan's
+      `backup_deployment_id`, and nothing is resolved again later;
+    * returns it, not started, as `handle.backup`.
+
+  `launch_backup/1` runs **one** `OwnerGuard.start(pins.guards, opts)` with
+  that payload, in the requester process and with the same pins, `D` and
+  budgets. Call it at most once, only on the coordinator's
+  `{:fallback, :backup}`; the coordinator refuses a backup it did not open.
+  It submits no cancel: after an error that is the caller's. `{:error, why}`
+  is `:deadline_exceeded` or one of the `:launch` reasons below; only
+  `:unconfirmed` leaves open whether a GO was sent.
+
+  **It blocks the requester**, at most until `A = min(now + activation_ms,
+  D)` (a clock check, as every bound here). `Telelem.Serve.Requester` states
+  what that means for noticing a client disconnect.
 
   ## Trusted setup (`config/1`, once)
 
@@ -129,9 +184,11 @@ defmodule Telelem.Serve.Primary do
        :before_coordinator}`. Then `S = min(t1 + coordinator_ms, D)`.
     5. **One** `CoordinatorStart.start(pins.coordinators, S, opts)` with
        `admission_authority`, `terminal_deadline: D`, `coordinator_grant:
-       {:one_primary, units}`, `receipts: [store:, producer:, store_mode:
+       {:one_primary, units}` (`{:refusal_backup, units}` for a plan with a
+       backup), `receipts: [store:, producer:, store_mode:
        :sandbox, meta:]` and `register_timeout: D - t1`. Its own fixed
-       options add `requester: self()`, `attempts: [:primary]`,
+       options add `requester: self()`, `attempts: [:primary]`
+       (`[:primary, :backup]` with a backup),
        `terminal_ack: true`, `activation_limit: S`. Every wait in it is
        bounded by `S`. The registration timer is armed only at activation,
        at or after `t1`, so it fires **no earlier than `D`**.
@@ -241,9 +298,10 @@ defmodule Telelem.Serve.Primary do
   alias Telelem.Admission.Authority
   alias Telelem.Handoff
   alias Telelem.Receipts.{Producer, Store}
+  alias Telelem.Sandbox.VerifiedTarget
   alias Telelem.Serve.{CoordinatorStart, Ingress, Tree}
   alias Telelem.Serve.Ingress.Prepared
-  alias Telelem.Serve.Primary.{Config, Handle}
+  alias Telelem.Serve.Primary.{Backup, Config, Handle}
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.{Limits, OwnerGuard, Upstream}
 
@@ -384,14 +442,16 @@ defmodule Telelem.Serve.Primary do
     with {:ok, %Prepared{} = p} <- prepare(cfg, auth_input, body_reader),
          {:ok, meta} <- receipt_meta(p),
          d = p.deadline_ms,
-         {:ok, payload} <- preflight_payload(cfg, p, d, roles),
+         {:ok, payload} <-
+           preflight_payload(cfg, p, d, roles, {:primary, meta.deployment_id, p.target}),
+         {:ok, backup} <- preflight_backup(cfg, p, d, roles, meta),
          {:ok, guard_opts} <- preflight_guard(cfg, roles),
          {:ok, t1} <- before_coordinator(d) do
       s = min(t1 + cfg.coordinator_ms, d)
       id = p.gateway_id
 
       case coordinator(cfg, meta, d, s, d - t1) do
-        {:ok, h} -> launch(cfg, id, h, d, payload, guard_opts)
+        {:ok, h} -> launch(cfg, id, h, d, {payload, backup}, guard_opts)
         {:error, why, h, activation} -> coordinator_failed(why, id, h, activation)
       end
     end
@@ -414,15 +474,17 @@ defmodule Telelem.Serve.Primary do
   # The exact payload of the real launch, validated by the launcher's own
   # check with the caller standing in for the not-yet-started coordinator
   # (only `is_pid/1` and locality depend on it). The coordinator pid is put
-  # in afterwards; nothing else changes.
-  defp preflight_payload(cfg, p, d, roles) do
+  # in afterwards; nothing else changes. The target must be the one of the
+  # deployment the receipts name for this attempt, so evidence and dial
+  # cannot name different deployments.
+  defp preflight_payload(cfg, p, d, roles, {id, dep, %VerifiedTarget{deployment_id: dep} = t}) do
     payload = [
       handoff: self(),
-      id: :primary,
+      id: id,
       controller: roles.controller,
       body: p.body,
       limits: cfg.limits,
-      gate: [target: p.target, deadline: d],
+      gate: [target: t, deadline: d],
       terminal_deadline: d
     ]
 
@@ -431,6 +493,18 @@ defmodule Telelem.Serve.Primary do
       _ -> {:error, {:preflight, :upstream}}
     end
   end
+
+  defp preflight_payload(_cfg, _p, _d, _roles, _lane), do: {:error, {:preflight, :upstream}}
+
+  # `nil`, or `{deployment_id, payload}` exactly when the receipt metadata
+  # (and so the plan) names a backup.
+  defp preflight_backup(cfg, p, d, roles, %{backup_deployment_id: dep}) do
+    with {:ok, payload} <- preflight_payload(cfg, p, d, roles, {:backup, dep, p.backup_target}),
+         do: {:ok, {dep, payload}}
+  end
+
+  defp preflight_backup(_cfg, %Prepared{backup_target: nil}, _d, _roles, _meta), do: {:ok, nil}
+  defp preflight_backup(_cfg, _p, _d, _roles, _meta), do: {:error, {:preflight, :upstream}}
 
   # OwnerGuard's own option rules for everything except `:upstream`.
   defp preflight_guard(cfg, roles) do
@@ -461,10 +535,12 @@ defmodule Telelem.Serve.Primary do
   # `register_timeout` is `D - t1`, armed at activation (at or after t1), so
   # it fires no earlier than D.
   defp coordinator(cfg, meta, d, s, register_ms) do
+    mode = if is_map_key(meta, :backup_deployment_id), do: :refusal_backup, else: :one_primary
+
     opts = [
       admission_authority: cfg.authority,
       terminal_deadline: d,
-      coordinator_grant: {:one_primary, cfg.units},
+      coordinator_grant: {mode, cfg.units},
       receipts: [store: cfg.store, producer: cfg.producer, store_mode: :sandbox, meta: meta],
       register_timeout: register_ms
     ]
@@ -510,9 +586,9 @@ defmodule Telelem.Serve.Primary do
   end
 
   # From here on the coordinator's activation is confirmed.
-  defp launch(cfg, id, h, d, payload, guard_opts) do
+  defp launch(cfg, id, h, d, {payload, backup}, guard_opts) do
     if now() < d do
-      opts = [{:upstream, Keyword.put(payload, :handoff, h)} | guard_opts]
+      opts = launch_opts(payload, h, guard_opts)
 
       case launch_result(fn -> OwnerGuard.start(cfg.tree.guards, opts) end) do
         {:go_sent, %{guard: g, owner: o, witness: w, ref: ref}} ->
@@ -524,7 +600,8 @@ defmodule Telelem.Serve.Primary do
              owner: o,
              witness: w,
              ref: ref,
-             deadline_ms: d
+             deadline_ms: d,
+             backup: backup(backup, cfg, h, d, guard_opts)
            }}
 
         {:not_sent, why} ->
@@ -535,6 +612,37 @@ defmodule Telelem.Serve.Primary do
       end
     else
       launch_failed(:deadline_exceeded, :not_sent, id, h)
+    end
+  end
+
+  defp launch_opts(payload, h, guard_opts),
+    do: [{:upstream, Keyword.put(payload, :handoff, h)} | guard_opts]
+
+  defp backup(nil, _cfg, _h, _d, _guard_opts), do: nil
+
+  defp backup({dep, payload}, cfg, h, d, guard_opts),
+    do: %Backup{
+      deployment_id: dep,
+      guards: cfg.tree.guards,
+      deadline_ms: d,
+      guard_opts: launch_opts(payload, h, guard_opts)
+    }
+
+  @doc """
+  Launches the prepared backup once, from the requester process that called
+  `start/4`. See "Backup". `{:ok, owner}`: the one GO was sent to `owner`,
+  never that anything was admitted, dialed or served.
+  """
+  @spec launch_backup(Backup.t()) :: {:ok, pid()} | {:error, launch_why()}
+  def launch_backup(%Backup{} = b) do
+    if now() < b.deadline_ms do
+      case launch_result(fn -> OwnerGuard.start(b.guards, b.guard_opts) end) do
+        {:go_sent, %{owner: owner}} -> {:ok, owner}
+        {:not_sent, why} -> {:error, why}
+        :unconfirmed -> {:error, :unconfirmed}
+      end
+    else
+      {:error, :deadline_exceeded}
     end
   end
 

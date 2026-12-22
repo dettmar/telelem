@@ -145,13 +145,20 @@ defmodule Telelem.Serve.Requester do
 
   ## Protocol (one request, `D = handle.deadline_ms`)
 
-    * `{:elected, id}`: informational; recorded, nothing written.
+    * `{:fallback, :backup}`: the coordinator proved the primary's connect
+      refusal and opened the backup. `Telelem.Serve.Primary.launch_backup/1`
+      runs once with `handle.backup`, here in the requester process (see "The
+      backup launch blocks"). Nothing was written before it (the coordinator
+      sends it only while no attempt ever had a send permission).
+    * `{:elected, id}`: informational for the writer; recorded, nothing
+      written. It decides which owner gets credit.
     * `{:data, chunk}`: `chunk` must be a non-empty binary (else no write,
       cancel, `{:data, :invalid}`). Before the header (first write only) a
       clock check `now < D`, then `header(state, handle.request_id)`; then
       a separate clock check `now < D`, then `chunk/2`. Only on its
       `{:ok, _}` is exactly `{:telelem_wire_credit, h, byte_size(chunk)}`
-      sent to `handle.owner`.
+      sent to the elected attempt's owner: the launched backup's after
+      `{:elected, :backup}`, else `handle.owner`.
       No credit for the header, the marker, a failed or unconfirmed write,
       and none initially.
     * `{:terminal, marker, deadline}`: valid only for a non-empty binary
@@ -176,13 +183,38 @@ defmodule Telelem.Serve.Requester do
   several clamped waits), and `:receive_timeout` is taken only after a clock
   read at or after the absolute bound (an earlier wake-up waits again).
 
-  **The one cancel.** On a local header/data failure, an invalid chunk, a
+  **The backup launch blocks** the requester, at most until
+  `min(now + activation_ms, D)`. It does not delay noticing a client
+  disconnect:
+
+    * With or without a fallback, a disconnect is noticed here only by a
+      failed downstream write (the pinned Bandit does not read the socket
+      during a plug call). The backup owner can act only after its GO, which
+      is the last step of the launch, so there is never a byte to write while
+      the requester is blocked.
+    * If no byte ever comes, the request ends by `D + stream_grace_ms`, with
+      or without a fallback, since the launch ends by `D`. **That is the
+      bound on noticing a disconnect before the first write.**
+    * The death of the requester process itself is noticed by the
+      coordinator's and OwnerGuard's own monitors, also during the launch.
+
+  An outcome (or the exact `:DOWN`) already delivered when the fallback is
+  handled, such as an authority loss right after it, wins: nothing is
+  launched. One delivered during a launch that then fails wins over that
+  failure, with no cancel. One delivered during a launch that succeeds is
+  handled next, and the backup's own attach is refused. Otherwise a failed
+  launch submits the one cancel (`Primary.cancel_reason/0`) and ends
+  `{:fallback, launch_why}`, `launch_why` a `Primary.launch_why()`, or
+  `:not_prepared` for a handle without a backup.
+
+  **The one cancel.** On a failed backup launch, a local header/data
+  failure, an invalid chunk, a
   failed clock check before a data write, or the stream wait expiring, the
   requester submits exactly one `Handoff.submit_cancel(h, reason)` (one
   request, abandoned at once, never awaited) and returns. Reasons are fixed
   atoms (`:deadline`, `:header_failed`, `:header_unconfirmed`,
   `:write_failed`, `:write_unconfirmed`, `:invalid_chunk`,
-  `:receive_timeout`). `cancel: :submitted` means only that it was sent.
+  `:receive_timeout`, `:launch_failed`). `cancel: :submitted` means only that it was sent.
 
   **After the terminal report** the outcome is observed with one explicit
   bounded wait of `observe_ms` (default 1_000) from the report's return:
@@ -211,7 +243,7 @@ defmodule Telelem.Serve.Requester do
 
   alias Telelem.Handoff
   alias Telelem.Serve.Primary
-  alias Telelem.Serve.Primary.Handle
+  alias Telelem.Serve.Primary.{Backup, Handle}
 
   @tag :telelem_handoff
   @run_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
@@ -353,6 +385,9 @@ defmodule Telelem.Serve.Requester do
       h: h,
       mon: mon,
       owner: owner,
+      # The prepared backup until its one launch, then its owner.
+      backup: handle.backup,
+      backup_owner: nil,
       d: d,
       mod: mod,
       # Handed to `header/2` exactly as the handle states it.
@@ -384,6 +419,9 @@ defmodule Telelem.Serve.Requester do
 
   defp stream(%{h: h, mon: mon} = s) do
     receive do
+      {@tag, ^h, {:fallback, :backup}} ->
+        fallback(s)
+
       {@tag, ^h, {:elected, id}} ->
         stream(%{put_ev(s, :elected, true) | pv: %{s.pv | elected: id}})
 
@@ -408,6 +446,41 @@ defmodule Telelem.Serve.Requester do
     end
   end
 
+  # ── Fallback ────────────────────────────────────────────────────────────
+
+  # At most one launch: the prepared backup is dropped before it is used. A
+  # request that already ended is never launched for, and its real ending is
+  # preferred to a launch that failed because of it.
+  defp fallback(s) do
+    {backup, s} = {s.backup, %{s | backup: nil}}
+
+    with nil <- settled(s),
+         {:ok, owner} <- launch_backup(backup) do
+      stream(%{s | backup_owner: owner})
+    else
+      {:error, why} -> settled(s) || cancel_end(s, Primary.cancel_reason(), {:fallback, why})
+      disposition -> disposition
+    end
+  end
+
+  defp launch_backup(nil), do: {:error, :not_prepared}
+  defp launch_backup(%Backup{} = b), do: Primary.launch_backup(b)
+
+  # The disposition of an ending already in the mailbox (the outcome precedes
+  # the coordinator's :DOWN: one sender), else nil. No wait.
+  defp settled(%{h: h, mon: mon} = s) do
+    receive do
+      {@tag, ^h, {kind, _} = outcome} when kind in [:done, :incomplete, :failed] ->
+        s = observed(s, outcome)
+        ended(s, {:outcome, s.ev.outcome})
+
+      {:DOWN, ^mon, :process, _, _} ->
+        ended(s, :handoff_down)
+    after
+      0 -> nil
+    end
+  end
+
   # ── Data ────────────────────────────────────────────────────────────────
 
   defp data(s, chunk) when is_binary(chunk) and byte_size(chunk) > 0 do
@@ -416,7 +489,7 @@ defmodule Telelem.Serve.Requester do
       case write(s, chunk) do
         {:ok, s} ->
           n = byte_size(chunk)
-          send(s.owner, {:telelem_wire_credit, s.h, n})
+          send(elected_owner(s), {:telelem_wire_credit, s.h, n})
           stream(%{s | ev: %{s.ev | chunks: s.ev.chunks + 1, credit: s.ev.credit + n}})
 
         {fail, s} ->
@@ -430,6 +503,10 @@ defmodule Telelem.Serve.Requester do
   end
 
   defp data(s, _chunk), do: cancel_end(s, :invalid_chunk, {:data, :invalid})
+
+  # The backup can be elected only after this process launched it.
+  defp elected_owner(%{pv: %{elected: :backup}, backup_owner: o}) when is_pid(o), do: o
+  defp elected_owner(s), do: s.owner
 
   # The header before the first data chunk, behind its own clock check.
   defp data_header(%{ev: %{header: :ok}} = s), do: {:ok, s}
@@ -636,8 +713,8 @@ defmodule Telelem.Serve.Requester do
 
   # ── Checks ──────────────────────────────────────────────────────────────
 
-  defp check_handle(%Handle{handoff: h, owner: o, deadline_ms: d})
-       when is_pid(h) and is_pid(o) and is_integer(d) do
+  defp check_handle(%Handle{handoff: h, owner: o, deadline_ms: d, backup: b})
+       when is_pid(h) and is_pid(o) and is_integer(d) and (is_nil(b) or is_struct(b, Backup)) do
     if node(h) == node() and node(o) == node() and Handoff.deadline_in_range?(d),
       do: :ok,
       else: {:no_write, {:invalid, :handle}}
