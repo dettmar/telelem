@@ -1,8 +1,9 @@
 """Ephemeral local trust: a throwaway CA and a loopback server certificate.
 
-Nothing here is ever committed. Keys are generated in memory at fixture start,
-written to a private state directory only because ``ssl.SSLContext.load_cert_chain``
-needs files, and removed again when the fixture stops.
+Nothing here is ever committed. By default keys are generated in memory at fixture
+start, written to a private state directory only because
+``ssl.SSLContext.load_cert_chain`` needs files, and removed again when the fixture
+stops. ``load`` instead reads the same three files from a directory the caller owns.
 """
 
 from __future__ import annotations
@@ -37,6 +38,16 @@ def _new_key(key_type: str):
     if key_type == "rsa":
         return rsa.generate_private_key(public_exponent=65537, key_size=2048)
     raise ValueError(f"unknown key_type {key_type!r} (expected 'ec' or 'rsa')")
+
+
+def load(trust_dir: Path) -> TrustFiles:
+    """Read-only: use the caller's ``ca.pem``, ``server.pem`` and unencrypted ``server.key``."""
+    ca_file, cert_file, key_file = (trust_dir / n for n in ("ca.pem", "server.pem", "server.key"))
+    for p in (cert_file, key_file):  # load_cert_chain does not name a file it cannot open
+        p.open("rb").close()
+    ca_cert = x509.load_pem_x509_certificate(ca_file.read_bytes())
+    fp = ca_cert.fingerprint(hashes.SHA256()).hex()
+    return TrustFiles(ca_file=ca_file, cert_file=cert_file, key_file=key_file, ca_fingerprint_sha256=fp)
 
 
 def generate(state_dir: Path, key_type: str = "ec", hosts: tuple[str, ...] = ("127.0.0.1", "::1", "localhost")) -> TrustFiles:

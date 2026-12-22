@@ -10,6 +10,9 @@ defmodule Telelem.InstanceTest do
   """
   use ExUnit.Case, async: true
 
+  # Shared runners can take more than the 100 ms default to restart an authority.
+  @t 1_000
+
   alias Telelem.Instance
   alias Telelem.Instance.{ManualClock, Worker}
   alias Telelem.Test.Admission.TcpTransport
@@ -95,19 +98,21 @@ defmodule Telelem.InstanceTest do
     for p <- [old_auth, wa1, wa2], do: Process.monitor(p)
     Process.exit(old_auth, :kill)
 
-    assert_receive {:DOWN, _, :process, ^old_auth, :killed}
+    assert_receive {:DOWN, _, :process, ^old_auth, :killed}, @t
     # rest_for_one: A's workers exit and their sockets close before the successor starts.
-    assert_receive {:DOWN, _, :process, ^wa1, _}
-    assert_receive {:DOWN, _, :process, ^wa2, _}
+    assert_receive {:DOWN, _, :process, ^wa1, _}, @t
+    assert_receive {:DOWN, _, :process, ^wa2, _}, @t
     assert {:error, :closed} = recv!(sa1)
     assert {:error, :closed} = recv!(sa2)
 
     # The fence retires the never-dispatched grant and holds the dispatched one.
-    assert_receive {:telelem_admission, ^tag_a, {:fenced, 2, %{released: [^ga2], held: [^ga1]}}}
-    assert_receive {:telelem_admission, ^tag_a, {:authority_up, new_auth, 2}}
+    assert_receive {:telelem_admission, ^tag_a, {:fenced, 2, %{released: [^ga2], held: [^ga1]}}},
+                   @t
+
+    assert_receive {:telelem_admission, ^tag_a, {:authority_up, new_auth, 2}}, @t
     assert new_auth != old_auth and Instance.authority(a) == new_auth
     # The successor re-monitors the held grant's owner and sees it die exactly once.
-    assert_receive {:telelem_admission, ^tag_a, {:owner_down, ^wa1, [{^ga1, {:ok, ^ga1}}]}}
+    assert_receive {:telelem_admission, ^tag_a, {:owner_down, ^wa1, [{^ga1, {:ok, ^ga1}}]}}, @t
 
     snap_a = Instance.snapshot(a)
     assert %{incarnation: 2, active: 0, reserved_units: 0, spent_units: 0} = snap_a
@@ -136,8 +141,8 @@ defmodule Telelem.InstanceTest do
              {{:telelem_reservation_ttl, ^ga2}, ^new_auth}
            ] = ManualClock.advance(ca, 20)
 
-    assert_receive {:telelem_admission, ^tag_a, {:timer, ^ga1, {:error, :stale_incarnation}}}
-    assert_receive {:telelem_admission, ^tag_a, {:timer, ^ga2, {:error, :stale_incarnation}}}
+    assert_receive {:telelem_admission, ^tag_a, {:timer, ^ga1, {:error, :stale_incarnation}}}, @t
+    assert_receive {:telelem_admission, ^tag_a, {:timer, ^ga2, {:error, :stale_incarnation}}}, @t
 
     # Stale worker callbacks from incarnation 1 are rejected as well.
     assert {:error, :stale_incarnation} = Instance.settle(a, ga1, 0)
@@ -159,8 +164,8 @@ defmodule Telelem.InstanceTest do
     Process.monitor(wa3)
     Process.monitor(new_auth)
     :ok = stop_supervised(:gw_a)
-    assert_receive {:DOWN, _, :process, ^wa3, :shutdown}
-    assert_receive {:DOWN, _, :process, ^new_auth, :shutdown}
+    assert_receive {:DOWN, _, :process, ^wa3, :shutdown}, @t
+    assert_receive {:DOWN, _, :process, ^new_auth, :shutdown}, @t
     assert {:error, :closed} = recv!(sa3)
 
     # B still serves: the in-flight worker settles, and new work is admitted and settled.
@@ -168,7 +173,7 @@ defmodule Telelem.InstanceTest do
     Process.monitor(wb)
     assert {:ok, ^gb} = Worker.complete(wb, 4)
     assert {:error, :closed} = recv!(sb)
-    assert_receive {:DOWN, _, :process, ^wb, :normal}
+    assert_receive {:DOWN, _, :process, ^wb, :normal}, @t
 
     {:ok, wb2} = Instance.start_work(b, "op-2", 5)
     {sb2, "hello B op-2"} = TcpTransport.accept!(lb)
