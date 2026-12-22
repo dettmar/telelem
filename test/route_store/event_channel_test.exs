@@ -22,21 +22,42 @@ defmodule RouteStore.EventChannelTest do
   @refused {:error, :stdout_unexpected}
 
   # Every child starts with this: the entry's modules, its channel, and a noise function
-  # that prints in every ordinary way, a crash report included.
+  # that prints in every ordinary way, a crash report on fd 1 and on fd 2 included. It
+  # returns only after all of that was written.
   @prelude ~S"""
   for f <- ~w(store_lock boot_check foreground),
       do: Code.require_file("scripts/route-store/#{f}.ex")
 
   alias RouteStore.Foreground, as: F
 
+  # The default logger handler writes a crash report to fd 1; this one also to fd 2.
+  :ok = :logger.add_handler(:on_stderr, :logger_std_h, %{config: %{type: :standard_error}})
+
+  # And this one tells this process that a report is being handled.
+  defmodule Seen do
+    def log(%{level: :error}, %{config: %{to: pid}}), do: send(pid, :reported)
+    def log(_event, _config), do: :ok
+  end
+
+  :ok = :logger.add_handler(:seen, Seen, %{config: %{to: self()}})
+
   noise = fn ->
     IO.puts("NOISE-io")
     IO.puts(:stderr, "NOISE-stderr")
     :io.put_chars(:user, "NOISE-user\n")
     :erlang.display(:"NOISE-display")
-    {pid, ref} = spawn_monitor(fn -> raise "NOISE-crash" end)
-    receive do: ({:DOWN, ^ref, :process, ^pid, _} -> :ok)
-    :logger_std_h.filesync(:default)
+
+    # The emulator sends a crash report to the logger proxy and does not wait for it. The
+    # proxy handles one report at a time: when the second is seen, all handlers have the
+    # first. filesync then returns once a handler has written what it has.
+    for _ <- 1..2 do
+      {pid, ref} = spawn_monitor(fn -> raise "NOISE-crash" end)
+      receive do: ({:DOWN, ^ref, :process, ^pid, _} -> :ok)
+      receive do: (:reported -> :ok)
+    end
+
+    :ok = :logger_std_h.filesync(:default)
+    :ok = :logger_std_h.filesync(:on_stderr)
   end
 
   # An event whose line, newline included, is exactly `size` bytes.
@@ -82,15 +103,22 @@ defmodule RouteStore.EventChannelTest do
     assert child(@sunk, [], code) == {~s({"event":"ready"}\n{"event":"stopped"}\n), 0}
   end
 
-  test "control: with fd 1 left on the pipe the same output arrives, and the sink refuses" do
+  # The same noise on fds that are not sunk: fd 1 on the pipe, fd 2 on a file. So in the test
+  # above, either fd left on the pipe would add to the two events, a crash report included.
+  test "control: with fd 1 left on the pipe the same output arrives, and the sink refuses", %{
+    tmp_dir: d
+  } do
     code = ~S"""
     {:error, :stdout_unexpected} = F.stdout_sink("/proc/self/fd/1", "/dev/null", events)
     noise.()
     System.halt(0)
     """
 
-    assert {out, 0} = child(~S|exec "$@" 3>&1 2>/dev/null|, [], code)
+    file = Path.join(d, "stderr")
+    assert {out, 0} = child(~S|err=$1; shift; exec "$@" 3>&1 2>"$err"|, [file], code)
+    err = File.read!(file)
     for n <- ~w(io user display crash), do: assert(out =~ "NOISE-" <> n, n)
+    for n <- ~w(stderr crash), do: assert(err =~ "NOISE-" <> n, n)
   end
 
   ## nothing follows a failed event -------------------------------------------------------

@@ -268,8 +268,11 @@ defmodule RouteStore.ArtifactEntryTest do
           /bin/ls /proc/self/fd >"$5.after"
           echo shell-1
           echo shell-3 >&3
+          # stat first, echo second: dash applies a redirection to its own fd 1 while the
+          # command runs, so `stat ... >&3` would see fd 3 there.
           exec /bin/sh -c 'echo child-1
-          /usr/bin/stat -L -c "%t:%T" "/proc/$$/fd/1" >&3
+          fd1=$(/usr/bin/stat -L -c "%t:%T" "/proc/$$/fd/1")
+          echo "$fd1" >&3
           echo child-3 >&3'
         fi
         /bin/ls /proc/self/fd >"$5.after"
