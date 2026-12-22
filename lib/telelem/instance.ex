@@ -145,8 +145,16 @@ defmodule Telelem.Instance do
 
   @doc "Handle for a started instance supervisor."
   @spec handle(pid()) :: t()
-  def handle(sup) when is_pid(sup) do
-    table = GenServer.call(child!(sup, :authority), :table)
+  def handle(sup) when is_pid(sup),
+    do: handle(sup, Supervisor.which_children(sup), 5_000)
+
+  @doc "`handle/1` with `timeout` (ms) on each of its two calls; exits when one expires."
+  @spec handle(pid(), pos_integer()) :: t()
+  def handle(sup, timeout) when is_pid(sup) and is_integer(timeout) and timeout > 0,
+    do: handle(sup, GenServer.call(sup, :which_children, timeout), timeout)
+
+  defp handle(sup, children, timeout) do
+    table = GenServer.call(find_child!(children, :authority), :table, timeout)
     meta = Directory.meta(table)
     %__MODULE__{sup: sup, table: table, tag: meta.tag, instance_id: meta.instance_id}
   end
@@ -224,8 +232,10 @@ defmodule Telelem.Instance do
     end
   end
 
-  defp child!(sup, id) do
-    case List.keyfind(Supervisor.which_children(sup), id, 0) do
+  defp child!(sup, id), do: find_child!(Supervisor.which_children(sup), id)
+
+  defp find_child!(children, id) do
+    case List.keyfind(children, id, 0) do
       {^id, pid, _, _} when is_pid(pid) -> pid
       other -> raise "instance child #{inspect(id)} unavailable: #{inspect(other)}"
     end

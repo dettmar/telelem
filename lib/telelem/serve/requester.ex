@@ -85,7 +85,8 @@ defmodule Telelem.Serve.Requester do
       `failure` map removed and every detail projected: `:invalid_config`,
       `{:invalid, :opts}`, `{:ingress, atom}` (`{:target_denied, _}` and
       `{:deadline_exceeded, _}` keep only their tag), `{:preflight, atom}`,
-      `{:deadline_exceeded, :before_coordinator}`, `{:coordinator,
+      `:authority_unavailable`, `{:deadline_exceeded, :before_coordinator}`,
+      `{:coordinator,
       {:not_sent, :expired | :start_refused | :start_unconfirmed |
       :handoff_down | :other}}`, `{:coordinator, {:refused, atom}}` (Handoff's
       activation refusals, else `:other`), `{:coordinator, :unconfirmed |
@@ -684,6 +685,7 @@ defmodule Telelem.Serve.Requester do
   defp start_why({:ingress, _}), do: {:ingress, :other}
   defp start_why({:preflight, r}) when r in @preflight, do: {:preflight, r}
   defp start_why({:preflight, _}), do: {:preflight, :other}
+  defp start_why(:authority_unavailable), do: :authority_unavailable
   defp start_why({:deadline_exceeded, :before_coordinator} = r), do: r
   defp start_why({:coordinator, c, _failure}), do: {:coordinator, coordinator_why(c)}
   defp start_why({:launch, w, _failure}) when w in @launch_whys, do: {:launch, w}

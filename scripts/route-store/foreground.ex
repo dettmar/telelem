@@ -45,8 +45,8 @@
 #        0. the composition, which itself opens no listener, once (io.compose, production
 #           RouteStore.Foreground.Composition.start/1, above): the exact store pid,
 #           tenant, route and the step-7 Bindings and authentication choice
-#           (retained, not re-read) -> a spool-free Instance with its exact authority
-#           pin, a bounded receipts store, a Serve.Tree, the Ops.Context over that
+#           (retained, not re-read) -> a spool-free Instance, which may restart its
+#           authority, a bounded receipts store, a Serve.Tree, the Ops.Context over that
 #           exact store, the Primary config and inert HTTP plug options. No socket,
 #           listener, dial or request. A composition that does not start has stopped
 #           what it started itself; then the store close and internal (exit 1), never
@@ -94,8 +94,10 @@
 #      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
 #      composition stop -> "store_down" -> exit 1; the DOWN of one of the
 #      composition's or the listener's exact monitors -> the teardown -> internal, exit
-#      1. Nothing is restarted, rebound, re-resolved or reselected on any path: there is
-#      one composition, one store and at most one listen per VM life.
+#      1. Nothing monitored is restarted, rebound, re-resolved or reselected on any path:
+#      there is one composition, one store and at most one listen per VM life. An
+#      authority exit alone is not such a loss: its instance restarts it within a limit
+#      (Composition), and only the instance's own exit gets here.
 #
 # Readiness is not atomic. Steps 13a and 14 read the mailbox and the store's liveness
 # at one moment each, and G3 is a snapshot of separate reads; a SIGTERM (whose stop
@@ -309,18 +311,18 @@ defmodule RouteStore.Foreground.Composition do
   #                                   than @min_token_chars is refused.
   #      Any other choice is a failure. Nothing here logs a credential;
   #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
-  #      spool_dir, max_restarts: 0, no worker is ever started);
-  #   2. the exact authority pin: one which_children snapshot of that instance (5000
-  #      ms), its :authority child;
+  #      spool_dir, no worker is ever started) that may restart its authority up to
+  #      @authority_restarts times within @authority_restart_s seconds;
+  #   2. that instance's handle (two calls, 5000 ms each);
   #   3. a bounded Telelem.Receipts.Store (mode :sandbox, the contract defaults);
   #   4. a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
   #      step-0 callback and max_attempts: 2 (a route revision with two attempts and
   #      fallback_on_refusal gets one backup, only after a proved connect refusal; a
-  #      one-attempt revision gets none); Primary.config/1 over the exact authority,
-  #      receipts store and tree root (it resolves the tree pins once and the canonical
-  #      producer); the result must name exactly those pids;
+  #      one-attempt revision gets none); Primary.config/1 over that instance handle and
+  #      the exact receipts store and tree root (it resolves the tree pins once and the
+  #      canonical producer); the result must name exactly those;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
   #      @receipts_path (it pins the same receipts store): plug options that nothing
   #      here runs a request through. Only the v2 bind step gives them to a listener (a
@@ -332,11 +334,18 @@ defmodule RouteStore.Foreground.Composition do
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
   # started pid is flushed and the earlier trap_exit flag restored before start/1
   # returns. The runner therefore keeps no link to any component, and a component exit
-  # reaches it only as the DOWN of an exact monitor: of the instance, the pinned
-  # authority, the receipts store, the tree root or either pinned branch. Nothing is
-  # ever restarted, re-resolved or reselected here: the instance allows zero restarts
-  # (an authority or worker-branch exit takes the whole instance down, with no successor
-  # authority), the tree allows zero restarts, the store has no supervisor.
+  # reaches it only as the DOWN of an exact monitor: of the instance, the receipts store,
+  # the tree root or either pinned branch. None of these is ever restarted, re-resolved
+  # or reselected: the tree allows zero restarts, the store has no supervisor.
+  #
+  # Authority loss: the instance starts a successor, and nothing here acts on it. Every
+  # request pins the authority that is current when it enters, before its body is read,
+  # and never moves to a successor (Telelem.Serve.Primary, "Authority successor"). The
+  # successor starts from the instance's ledger: it releases holds that were never
+  # dispatched, keeps the units of dispatched ones, and refuses every earlier grant. So
+  # a restart gives back no dispatch (@units). The receipts store is not touched. One
+  # exit beyond the limit takes the instance down: a loss like any other above. The limit
+  # is a rate, not a total for the VM's life.
   #
   # stop/1: GenServer.stop/3 (:normal) on exactly the tree root, then the receipts
   # store, then the instance (reverse start order), each bounded by @stop_timeout_ms
@@ -364,12 +373,11 @@ defmodule RouteStore.Foreground.Composition do
 
   # No Inspect override: the only non-pid field, http, is a Telelem.Serve.HTTP.Opts,
   # whose own Inspect shows only the path. It holds no TLS material.
-  @enforce_keys [:instance, :authority, :receipts, :tree, :http, :monitors]
+  @enforce_keys [:instance, :receipts, :tree, :http, :monitors]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
           instance: pid(),
-          authority: pid(),
           receipts: pid(),
           tree: Pins.t(),
           http: HTTP.Opts.t(),
@@ -381,8 +389,12 @@ defmodule RouteStore.Foreground.Composition do
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
   # One unit per attempt and one in all. A refused primary gives its unit back, so its
-  # backup fits; a dispatched attempt keeps it, so this VM dispatches at most once.
+  # backup fits; a dispatched attempt keeps it, also across an authority restart, so this
+  # VM dispatches at most once.
   @units 1
+  # Telelem.Instance's own defaults, stated because the foreground relies on them.
+  @authority_restarts 3
+  @authority_restart_s 5
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]
   # The shortest token68 (an alphabet of 68 characters) that can carry 128 bits. A
@@ -391,6 +403,9 @@ defmodule RouteStore.Foreground.Composition do
 
   @doc false
   def stop_timeout_ms, do: @stop_timeout_ms
+
+  @doc false
+  def authority_restarts, do: @authority_restarts
 
   @doc false
   # The authentication callback for :deny_all: every credential is refused, unread.
@@ -422,7 +437,8 @@ defmodule RouteStore.Foreground.Composition do
       # No worker is ever started, so this transport is never called.
       transport: {:telelem_no_transport, nil},
       reserve_ttl: nil,
-      max_restarts: 0
+      max_restarts: @authority_restarts,
+      max_seconds: @authority_restart_s
     ]
   end
 
@@ -467,22 +483,21 @@ defmodule RouteStore.Foreground.Composition do
   # pid started so far (most recent first: the stop order) and every monitor.
   defp steps(store, tenant, route, b_auth, starters, acc) do
     with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
-         {:ok, auth, acc} <- authority(inst, acc),
+         {:ok, handle} <- handle(inst, acc),
          {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox], acc),
          {:ok, root, acc} <- launch(starters.tree, [], acc) do
-      configured(store, route, b_auth, {inst, auth, rcpt, root}, acc)
+      configured(store, route, b_auth, {handle, rcpt, root}, acc)
     end
   end
 
-  defp configured(store, route, b_auth, {inst, auth, rcpt, root}, acc) do
-    with {:ok, cfg} <- primary(store, route, b_auth, auth, rcpt, root),
+  defp configured(store, route, b_auth, {handle, rcpt, root}, acc) do
+    with {:ok, cfg} <- primary(store, route, b_auth, handle, rcpt, root),
          {:ok, http} <- http(cfg) do
       acc = acc |> watch(cfg.tree.coordinators) |> watch(cfg.tree.guards)
 
       {:ok,
        %__MODULE__{
-         instance: inst,
-         authority: auth,
+         instance: handle.sup,
          receipts: rcpt,
          tree: cfg.tree,
          http: http,
@@ -506,21 +521,15 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  # One bounded snapshot of the instance's own children: exactly one :authority worker.
-  defp authority(inst, acc) do
-    case contained(fn -> GenServer.call(inst, :which_children, @call_timeout_ms) end) do
-      {:returned, children} when is_list(children) ->
-        case for({:authority, a, :worker, _} <- children, is_pid(a), do: a) do
-          [a] when a != inst and node(a) == node() -> {:ok, a, watch(acc, a)}
-          _ -> {:error, acc}
-        end
-
-      _ ->
-        {:error, acc}
+  # The handle of exactly the instance started above.
+  defp handle(inst, acc) do
+    case contained(fn -> Instance.handle(inst, @call_timeout_ms) end) do
+      {:returned, %Instance{sup: ^inst} = handle} -> {:ok, handle}
+      _ -> {:error, acc}
     end
   end
 
-  defp primary(store, route, {b, authenticate}, auth, rcpt, root) do
+  defp primary(store, route, {b, authenticate}, handle, rcpt, root) do
     ingress = [
       authenticate: authenticate,
       context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
@@ -533,7 +542,7 @@ defmodule RouteStore.Foreground.Composition do
     ]
 
     primary = [
-      authority: auth,
+      authority: handle,
       store: rcpt,
       tree: root,
       units: @units,
@@ -546,7 +555,7 @@ defmodule RouteStore.Foreground.Composition do
     with {:returned, {:ok, ing}} <- contained(fn -> Ingress.config(ingress) end),
          {:returned, {:ok, %Primary.Config{} = cfg}} <-
            contained(fn -> Primary.config([{:ingress, ing} | primary]) end),
-         true <- cfg.authority == auth and cfg.store == rcpt and cfg.tree.root == root do
+         true <- cfg.authority == handle and cfg.store == rcpt and cfg.tree.root == root do
       {:ok, cfg}
     else
       _ -> :error

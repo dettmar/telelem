@@ -131,6 +131,7 @@ defmodule Telelem.Serve.RequesterTest do
     {bindings, target} = bindings!(dir)
 
     %{
+      inst: inst,
       auth: auth,
       root: root,
       pins: pins,
@@ -254,6 +255,22 @@ defmodule Telelem.Serve.RequesterTest do
     assert Enum.any?(mb, &match?({:telelem_handoff, ^h, {:failed, ^reason}}, &1))
     assert Enum.any?(mb, &match?({:telelem_handoff, ^h, {:closed, _}}, &1))
     :ok = :sys.resume(ctx.pins.guards)
+  end
+
+  test "no current authority: a closed start reason, no evidence, nothing written", ctx do
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :authority, ctx.inst))
+    :ok = stop_supervised(:serve_requester_gw)
+    test = self()
+    rd = reader(@body)
+    r = owner!()
+    go(r, fn -> Requester.run(cfg, @auth, rd, writer(test)) end)
+    assert_receive {:result, ^r, res}, @t
+
+    assert res ==
+             {:no_write, {:start, :authority_unavailable}, %{}, %{start: :authority_unavailable}}
+
+    refute_received {:writer, _, _, _}
+    assert DynamicSupervisor.count_children(ctx.pins.coordinators) == @empty
   end
 
   test "invalid writer or options: nothing prepared, started or sent", ctx do

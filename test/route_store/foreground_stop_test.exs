@@ -9,9 +9,9 @@ defmodule RouteStore.ForegroundStopTest do
   each step. That VM covers one healthy store and one store held at the
   store's existing `:cas_synced` barrier, each with the production
   listener-disabled composition (`RouteStore.Foreground.Composition`) over
-  that exact store, and one composed store whose pinned authority is killed
-  after the ready decision (the loop's `await/2`: internal, nothing restarted,
-  the store closed).
+  that exact store, and one composed store whose authority is killed after the
+  ready decision, up to its instance's restart limit (still live) and once more
+  (the loop's `await/2`: internal, the store closed).
 
   The test checks that a healthy close keeps the decision
   (stopped/sigterm/closed, exit 0) and that the store terminates `:normal`
@@ -20,9 +20,10 @@ defmodule RouteStore.ForegroundStopTest do
   while the store is still alive (nothing killed it) and the caller's
   mailbox is empty. It shows that the held write still lands after that
   timeout: a timed-out close proves neither quiescence nor rollback.
-  Finally, an authority loss after readiness ends in the fixed internal
-  output with no successor authority, every composition pid gone and the
-  store closed and reopenable.
+  Finally, an authority loss after readiness leaves the composition live
+  with a successor authority. One loss beyond the limit ends in the fixed
+  internal output with no further successor, every composition pid gone and
+  the store closed and reopenable.
 
   Not covered: the artifact VM, `main/1`, `real_io/1`, the signal handler,
   the halt itself, and a store held any other way (a hung disk, a scheduler
@@ -48,6 +49,7 @@ defmodule RouteStore.ForegroundStopTest do
              "healthy closed ok",
              "held timeout internal ok",
              "held late write ok",
+             "authority successor ok",
              "loss internal ok",
              "done"
            ]
