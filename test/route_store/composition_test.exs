@@ -7,7 +7,8 @@ defmodule RouteStore.CompositionTest do
   `Telelem.Ops.FileStore` (provisioned under the test's tmp dir), a spool-free
   `Telelem.Instance`, a `Telelem.Receipts.Store`, a `Telelem.Serve.Tree` and the
   real `Primary`/`Ingress`/`HTTP` configuration. Listener-free: no socket, no
-  listener, no dial, no request through `Telelem.Serve.HTTP`.
+  listener, no dial; only C7 runs requests through `Telelem.Serve.HTTP`, on Plug's
+  test adapter.
 
     * C1 positive: the exact pins, the retained bindings (the same term), the
       exact store in the ops context, deny-all authentication, no link to the
@@ -23,6 +24,10 @@ defmodule RouteStore.CompositionTest do
     * C5 invalid spec: nothing is started.
     * C6 a bearer digest: its token alone is accepted, as one dispatch-only
       principal; anything else is refused before any store or body read.
+    * C7 the receipt route: on, over the composition's own receipts store, and
+      closed to both authentication choices (401, and 403 for the dispatch-only
+      principal); a `:receipt_read` principal, which only the test makes, reads
+      its own tenant's receipt, and a foreign one is the same 404 as a missing one.
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -34,10 +39,10 @@ defmodule RouteStore.CompositionTest do
   alias RouteStore.Foreground.Composition, as: C
   alias Telelem.Admission.Authority
   alias Telelem.Ops.{Context, FileStore}
-  alias Telelem.Receipts.{Producer, Store}
+  alias Telelem.Receipts.{Event, Producer, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal}
-  alias Telelem.Serve.{HTTP, Ingress, Primary, Tree}
+  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Tree}
   alias Telelem.Serve.Tree.Pins
 
   @moduletag :tmp_dir
@@ -139,8 +144,10 @@ defmodule RouteStore.CompositionTest do
     assert b === ctx.bindings
     assert cfg.ingress.authenticate == (&C.deny_all/1)
 
-    # Inert plug options: the configured path, no requester options.
+    # Inert plug options: the configured path, no requester options, the receipt route
+    # over exactly this composition's receipts store.
     assert %HTTP.Opts{path: "/v1/chat/completions", requester: [], primary: ^cfg} = c.http
+    assert c.http.receipts == %{prefix: "/v1/receipts", store: c.receipts}
 
     # PID ownership: no link to any component, trap_exit restored, nothing queued.
     {:links, links} = Process.info(self(), :links)
@@ -433,7 +440,69 @@ defmodule RouteStore.CompositionTest do
     end
   end
 
+  test "C7: the receipt route is on, refuses both authentication choices and reads only its tenant",
+       ctx do
+    id = "rq-composition"
+
+    {:ok, denied} = C.start(spec(ctx))
+    seed!(denied, id)
+    assert {401, _} = get_receipt(denied.http, id, @token)
+    assert C.stop(denied) == :ok
+
+    {:ok, c} = C.start(spec(ctx, %{auth: bearer(@token)}))
+    seed!(c, id)
+    assert {401, _} = get_receipt(c.http, id, @token <> "x")
+    assert {403, _} = get_receipt(c.http, id, @token)
+
+    # Controls: the same options with the test's own readers. No composition makes these.
+    {:ok, readers} =
+      Bearer.new([
+        {:crypto.hash(:sha256, "own"), @tenant, "reader", [:receipt_read]},
+        {:crypto.hash(:sha256, "foreign"), "other", "reader", [:receipt_read]}
+      ])
+
+    %{http: http} = put_in(c.http.primary.ingress.authenticate, readers)
+
+    assert {200, body} = get_receipt(http, id, "own")
+    assert %{"request_id" => ^id, "events" => [%{"kind" => "ingress"}]} = JSON.decode!(body)
+
+    assert {404, missing} = get_receipt(http, "rq-missing", "own")
+    assert get_receipt(http, id, "foreign") == {404, missing}
+
+    assert C.stop(c) == :ok
+  end
+
   ## helpers
+
+  # One ingress event of the tenant, through the composition's canonical producer.
+  defp seed!(c, id) do
+    {:ok, w} = Writer.open(c.http.primary.producer, @tenant, id)
+
+    event = %Event{
+      tenant_id: @tenant,
+      request_id: id,
+      route_rev: 1,
+      attempt: 0,
+      deployment_id: :none,
+      at_ms: 0,
+      kind: :ingress,
+      outcome: :none,
+      exposure: :none
+    }
+
+    {:ok, _} = Writer.record(w, event)
+    :ok
+  end
+
+  # {status, body} of one GET on Plug's test adapter: no socket.
+  defp get_receipt(http, id, token) do
+    conn =
+      Plug.Test.conn(:get, "/v1/receipts/" <> id)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> token)
+      |> HTTP.call(http)
+
+    {conn.status, conn.resp_body}
+  end
 
   defp victim_pid(c, :root), do: c.tree.root
   defp victim_pid(c, :guards), do: c.tree.guards

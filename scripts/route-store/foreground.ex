@@ -229,9 +229,12 @@ defmodule RouteStore.Foreground.Composition do
   #      step-0 callback; Primary.config/1 over the exact authority,
   #      receipts store and tree root (it resolves the tree pins once and the canonical
   #      producer); the result must name exactly those pids;
-  #   6. Telelem.Serve.HTTP.init/1 over that config: plug options that no listener
-  #      holds and no request is run through (a request without an accepted credential
-  #      would get :unauthenticated before any route read).
+  #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
+  #      @receipts_path (it pins the same receipts store): plug options that no
+  #      listener holds and no request is run through (a request without an accepted
+  #      credential would get :unauthenticated before any route or receipt read). The
+  #      route needs :receipt_read, which no step-0 principal has: it would refuse
+  #      the @client_subject principal as :forbidden.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -282,6 +285,7 @@ defmodule RouteStore.Foreground.Composition do
         }
 
   @path "/v1/chat/completions"
+  @receipts_path "/v1/receipts"
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
   @units 1
@@ -455,7 +459,9 @@ defmodule RouteStore.Foreground.Composition do
   end
 
   defp http(cfg) do
-    case contained(fn -> HTTP.init(primary: cfg, path: @path, requester: []) end) do
+    opts = [primary: cfg, path: @path, requester: [], receipts: @receipts_path]
+
+    case contained(fn -> HTTP.init(opts) end) do
       {:returned, %HTTP.Opts{} = opts} -> {:ok, opts}
       _ -> :error
     end
