@@ -74,6 +74,21 @@ Example: prefer `b` against revision `1`; plan the proposal, apply with the same
 
 Hash the compact UTF-8 JSON array `["telelem.ops.route_plan/1",tenant_id,route_id,expected_rev,preferred,proposed_revision_digest]` using SHA-256, rendered in lowercase hex. Recompute it on apply and compare-and-write atomically against both the observed revision number and its digest. Apply is not an idempotency API: after a lost reply, read back and compare `last_plan_digest`. A match confirms the current applied plan; a mismatch cannot establish that the write never landed because a later write may have superseded it.
 
+**HTTP adapter (opt-in, off by default).** `Telelem.Serve.HTTP` with `ops: "/v1/ops"` accepts `POST /v1/ops/plan`, `/apply` and `/read` on the existing listener, with the same bearer check and the same store context as serving. No composition enables it yet. The path is compared as raw bytes; any other path is the usual 404. The request needs HTTP/1.1, no `expect` or `transfer-encoding`, one `content-length` of at most 4096 and one `authorization`. The principal is authenticated before any body byte is read. The body then goes unchanged to the JSON CLI adapter, once, and that adapter's JSON comes back unchanged. The handler makes every permission, mode and tenant check.
+
+| CLI exit | Meaning | HTTP |
+| --- | --- | --- |
+| 0 | ok | 200 |
+| 1 | conflict | 409 |
+| 2 | invalid | 400 |
+| 3 | denied | 403 |
+| 4 | not found | 404 |
+| 5 | apply outcome unknown | 504 |
+| 69 | unavailable, nothing written | 503 |
+| 70 | internal, nothing written | 500 |
+
+A request refused before the handler gets the fixed `{"error":"..."}` body instead, including 401 for a missing or refused credential. If the handler fails in any undocumented way, or its answer cannot be sent, the connection is aborted without a status, because an apply may already have committed. The gateway never retries. After a 504, or any missing or incomplete response to an apply, read back and compare `last_plan_digest` as above.
+
 The one editable field is `preferred`; other controls remain fixed in this slice. CLI/JSON first. MCP and the single-field UI wait for day two and may not be dropped to hit the timebox.
 
 ## First assignments and ownership

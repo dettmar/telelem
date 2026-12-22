@@ -134,6 +134,30 @@ defmodule Telelem.Serve.HTTPTest.ReadTimeout do
   defexception message: "read timeout", plug_status: :request_timeout
 end
 
+defmodule Telelem.Serve.HTTPTest.OpsStore do
+  @moduledoc false
+  # Wraps a real `Telelem.Ops.RevisionStore`. The arg is `{module, server, test,
+  # script}`: every call is reported to the test, with its tenant, before it is
+  # made. `script` may hold `:fetch` / `:cas` functions that get a thunk for
+  # the real call and decide what the caller sees.
+  @behaviour Telelem.Ops.RevisionStore
+
+  @impl true
+  def fetch({mod, server, test, script}, tenant, route) do
+    send(test, {:store, :fetch, tenant, route})
+    Map.get(script, :fetch, & &1.()).(fn -> mod.fetch(server, tenant, route) end)
+  end
+
+  @impl true
+  def compare_and_write({mod, server, test, script}, tenant, route, expected, new, digest) do
+    send(test, {:store, :cas, tenant, route})
+
+    Map.get(script, :cas, & &1.()).(fn ->
+      mod.compare_and_write(server, tenant, route, expected, new, digest)
+    end)
+  end
+end
+
 defmodule Telelem.Serve.HTTPTest do
   @moduledoc """
   W2e `Telelem.Serve.HTTP`, listener-free and offline.
@@ -177,6 +201,12 @@ defmodule Telelem.Serve.HTTPTest do
       and the closed JSON shape, events included; the partial-stream case
       also rebuilds each event's canonical encoding from the wire, and an
       evicting store shows its loss next to the events that remain.
+    * **Route operations (opt-in POST).** `{HTTP, opts}` over the real
+      `Telelem.Ops.CLI` and `Telelem.Ops.MemoryStore`, compared byte for byte
+      with `CLI.run/3` on a twin store; a real `Telelem.Ops.FileStore` for the
+      race. `HTTPTest.OpsStore` reports each store call and scripts lost
+      replies. Only the "handler raises or returns an unknown shape" cases use
+      a substitute handler, through `HTTP.serve/4`.
 
   The recorded bytes are what Bandit handed to the transport module, not
   evidence of TCP/TLS behaviour, framing on a real socket or peer receipt.
@@ -189,13 +219,13 @@ defmodule Telelem.Serve.HTTPTest do
   import ExUnit.CaptureLog
 
   alias Telelem.{Handoff, Instance}
-  alias Telelem.Ops.{Context, MemoryStore}
+  alias Telelem.Ops.{CLI, Context, FileStore, MemoryStore}
   alias Telelem.Receipts.{Event, Receipt, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
-  alias Telelem.Serve.{HTTP, Ingress, Primary, Requester, Tree}
+  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Requester, Tree}
   alias Telelem.Serve.HTTP.Aborted
-  alias Telelem.Serve.HTTPTest.{Adapter, ReadTimeout, Transport}
+  alias Telelem.Serve.HTTPTest.{Adapter, OpsStore, ReadTimeout, Transport}
   alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Wire.Limits
@@ -227,6 +257,17 @@ defmodule Telelem.Serve.HTTPTest do
   @serving_auth "Bearer SERVING-MARKER-e4f1"
   @seeded "rq-seeded"
   @seeded_dep "depMARKER77"
+  # The opt-in operations route, its principals, and the status for each exit
+  # code of `CLI.run/3`, written out here rather than read from the adapter.
+  @ops "/v1/ops"
+  @op_auth "Bearer OPERATOR-MARKER-7c1d"
+  @op_read_auth "Bearer ROUTE-READ-MARKER-2f90"
+  @op_write_auth "Bearer ROUTE-WRITE-MARKER-83aa"
+  @op_foreign_auth "Bearer FOREIGN-OP-MARKER-c65b"
+  @op_serving_auth "Bearer SERVING-OP-MARKER-19e4"
+  @statuses %{0 => 200, 1 => 409, 2 => 400, 3 => 403, 4 => 404, 5 => 504, 69 => 503, 70 => 500}
+  @read_chat ~s({"route_id":"chat"})
+  @plan_b ~s({"route_id":"chat","expected_rev":1,"preferred":"b"})
 
   setup %{tmp_dir: dir} do
     isup =
@@ -1415,6 +1456,609 @@ defmodule Telelem.Serve.HTTPTest do
     refute inspect(ctx.ropts) =~ "receipts"
   end
 
+  # ── Route operations: opt-in POST route ─────────────────────────────────
+
+  test "operations route disabled by default: unknown paths, no authentication, no handler; control: opted in, only the three exact paths exist",
+       ctx do
+    assert ctx.opts.ops == nil
+    assert ctx.ropts.ops == nil
+    oopts = ops_opts(ctx)
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Ingress, :authenticate, 2}])
+
+    unknown = undate(get!(o, ctx.opts, head(cl: 0, path: "/nowhere")))
+
+    for opts <- [ctx.opts, ctx.ropts], verb <- ["plan", "apply", "read"] do
+      out = get!(o, opts, ops_head(verb, cl: byte_size(@read_chat)))
+      assert_fixed!(out, :not_found)
+      assert undate(out) == unknown
+    end
+
+    for path <- [
+          @ops,
+          @ops <> "/",
+          @ops <> "/delete",
+          @ops <> "/PLAN",
+          @ops <> "/plan/",
+          @ops <> "//plan",
+          @ops <> "/plan/x",
+          @ops <> "/pl%61n",
+          @ops <> "x/plan",
+          "/V1/ops/plan"
+        ] do
+      out = get!(o, oopts, head(cl: byte_size(@read_chat), path: path, auth: @op_auth))
+      assert undate(out) == unknown, path
+    end
+
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+
+    # Control: the same request on the opted-in options. Query ignored.
+    for verb <- ["read", "read?route_id=other"] do
+      assert {200, body} = post!(o, oopts, verb, @read_chat)
+      assert %{"ok" => true, "effective_revision" => %{"rev" => 1}} = JSON.decode!(body)
+    end
+
+    p = principal!(@op_auth)
+
+    assert [
+             {Ingress, :authenticate, [_, @op_auth]},
+             {CLI, :run, [["read", @read_chat], ^p, %Context{mode: :sandbox}]},
+             {Ingress, :authenticate, [_, @op_auth]},
+             {CLI, :run, [["read", @read_chat], ^p, %Context{mode: :sandbox}]}
+           ] = traced(tr, o)
+
+    # The other two routes of the same options are unchanged.
+    seed!(ctx, @seeded)
+    assert {"HTTP/1.1 200 OK", _, _} = split(get!(o, oopts, get_head(rpath(@seeded))))
+    assert_fixed!(get!(o, oopts, get_head(@path)), :method_not_allowed)
+  end
+
+  test "plan, apply and read answer with exactly the bytes CLI.run/3 returns and the status for its exit code",
+       ctx do
+    twin = start_supervised!(MemoryStore, id: :twin_routes)
+    :ok = MemoryStore.seed(twin, @tenant, rev1())
+    oopts = ops_opts(ctx)
+    o = owner!()
+    zeros = String.duplicate("0", 64)
+
+    # Runs one request on both: the route on the setup's store, the CLI on
+    # its twin, which has seen exactly the same operations.
+    both = fn verb, json, auth ->
+      {exit, bytes} = CLI.run([verb, json], principal!(auth), ops_context(twin))
+      assert {status, body} = post!(o, oopts, verb, json, auth)
+      assert {status, body} == {Map.fetch!(@statuses, exit), bytes}
+      {status, JSON.decode!(body)}
+    end
+
+    assert {200, %{"plan_digest" => d, "proposed" => %{"rev" => 2, "preferred" => "b"}}} =
+             both.("plan", @plan_b, @op_auth)
+
+    for {verb, json, auth, status, error} <- [
+          {"apply", apply_b(zeros), @op_auth, 409, "conflict"},
+          {"apply", apply_b("short"), @op_auth, 400, "invalid"},
+          {"plan", ~s({"route_id":"chat","expected_rev":9,"preferred":"b"}), @op_auth, 409,
+           "conflict"},
+          {"plan", ~s({"route_id":"chat","expected_rev":1,"preferred":"z"}), @op_auth, 400,
+           "invalid"},
+          {"plan", ~s({"route_id":"chat","expected_rev":1,"preferred":"b","deadline_ms":1}),
+           @op_auth, 400, "invalid"},
+          {"read", ~s({"route_id":"chat","tenant_id":"other"}), @op_auth, 400, "invalid"},
+          {"read", "{", @op_auth, 400, "invalid"},
+          {"read", "", @op_auth, 400, "invalid"},
+          {"read", ~s({"route_id":"nochat"}), @op_auth, 404, "not_found"},
+          {"plan", @plan_b, @op_read_auth, 403, "denied"}
+        ] do
+      assert {^status, %{"ok" => false, "error" => ^error}} = both.(verb, json, auth), json
+    end
+
+    # Nothing above wrote; the matching digest does, once.
+    assert {200, %{"last_plan_digest" => nil, "effective_revision" => %{"rev" => 1}}} =
+             both.("read", @read_chat, @op_auth)
+
+    assert {200, %{"plan_digest" => ^d, "effective_revision" => %{"rev" => 2}}} =
+             both.("apply", apply_b(d), @op_auth)
+
+    assert {409, %{"reason" => "stale_revision", "current_rev" => 2, "last_plan_digest" => ^d}} =
+             both.("apply", apply_b(d), @op_auth)
+
+    assert {200, %{"last_plan_digest" => ^d, "effective_revision" => %{"preferred" => "b"}}} =
+             both.("read", @read_chat, @op_auth)
+  end
+
+  test "each operation needs its own permission in the context's mode; a denied one never reaches the store",
+       ctx do
+    oopts = ops_opts(ctx, watched(ctx))
+    o = owner!()
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+    bodies = [{"plan", @plan_b}, {"read", @read_chat}, {"apply", apply_b(d)}]
+
+    for {auth, allowed, reason} <- [
+          # Dispatch only, as the SDK client; receipt read only.
+          {@auth, [], "missing_permission"},
+          {@read_auth, [], "missing_permission"},
+          {@op_serving_auth, [], "mode_mismatch"},
+          {@op_read_auth, ["read"], "missing_permission"},
+          # Last: this one applies.
+          {@op_write_auth, ["plan", "apply"], "missing_permission"}
+        ],
+        {verb, json} <- bodies do
+      {status, body} = post!(o, oopts, verb, json, auth)
+
+      if verb in allowed do
+        assert {200, %{"ok" => true}} = {status, JSON.decode!(body)}, inspect({auth, verb})
+        assert [{:fetch, @tenant, "chat"} | _] = store_calls()
+      else
+        assert {status, JSON.decode!(body)} ==
+                 {403, %{"ok" => false, "op" => verb, "error" => "denied", "reason" => reason}},
+               inspect({auth, verb})
+
+        assert store_calls() == []
+      end
+    end
+
+    assert {:ok, %{revision: %{rev: 2, preferred: "b"}, last_plan_digest: ^d}} =
+             MemoryStore.fetch(ctx.routes, @tenant, "chat")
+  end
+
+  test "tenant isolation: another tenant's operator gets the missing route's bytes, and the store is asked only about that operator's own tenant",
+       ctx do
+    oopts = ops_opts(ctx, watched(ctx))
+    o = owner!()
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+
+    for {verb, json} <- [{"read", @read_chat}, {"plan", @plan_b}, {"apply", apply_b(d)}] do
+      foreign = post!(o, oopts, verb, json, @op_foreign_auth)
+      assert store_calls() == [{:fetch, "other", "chat"}]
+      missing = post!(o, oopts, verb, String.replace(json, "chat", "nochat"), @op_auth)
+      assert store_calls() == [{:fetch, @tenant, "nochat"}]
+      assert {404, body} = foreign
+      assert foreign == missing
+      assert JSON.decode!(body) == %{"ok" => false, "op" => verb, "error" => "not_found"}
+    end
+
+    # Naming the tenant in the request does not help.
+    json = ~s({"route_id":"chat","tenant_id":"#{@tenant}"})
+    assert {400, body} = post!(o, oopts, "read", json, @op_foreign_auth)
+    assert %{"error" => "invalid", "field" => "tenant_id"} = JSON.decode!(body)
+    assert store_calls() == []
+
+    # Control: the same apply by the route's own operator lands.
+    assert {200, _} = post!(o, oopts, "apply", apply_b(d))
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+  end
+
+  test "operations framing: refused before authentication, a refused credential before any body byte; never the handler or the store",
+       ctx do
+    oopts = ops_opts(ctx, watched(ctx))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Ingress, :authenticate, 2}, {Plug.Conn, :read_body, 2}])
+    n = byte_size(@read_chat)
+
+    cases = [
+      {[cl: n, version: "HTTP/1.0"], :version_not_supported},
+      {[method: "GET"], :method_not_allowed},
+      {[cl: n, method: "PUT"], :method_not_allowed},
+      {[cl: n, extra: [{"expect", "100-continue"}]], :expectation_failed},
+      {[extra: [{"transfer-encoding", "chunked"}]], :bad_request},
+      {[], :length_required},
+      {[cl: "#{n}, #{n}"], :bad_request},
+      {[cl: 4097], :payload_too_large},
+      {[cl: n, auth: nil], :unauthenticated},
+      {[cl: n, extra: [{"authorization", @op_auth}]], :unauthenticated}
+    ]
+
+    for verb <- ["plan", "apply", "read"], {over, code} <- cases do
+      out = get!(o, oopts, ops_head(verb, over))
+      assert_fixed!(out, code)
+      assert out =~ "\r\nallow: POST\r\n" == (code == :method_not_allowed), inspect(code)
+      refute out =~ "MARKER"
+    end
+
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+
+    # A refused credential: one authentication, no read.
+    for verb <- ["plan", "apply", "read"] do
+      out = get!(o, oopts, ops_head(verb, cl: n, auth: "Bearer nope"))
+      assert_fixed!(out, :unauthenticated)
+      assert out =~ "\r\nwww-authenticate: Bearer\r\n"
+      assert [{Ingress, :authenticate, [_, "Bearer nope"]}] = traced(tr, o)
+    end
+
+    assert store_calls() == []
+
+    # Control: exactly 4096 bytes is accepted, read once and handled once.
+    assert {200, _} = post!(o, oopts, "read", String.pad_trailing(@read_chat, 4096))
+
+    assert [
+             {Ingress, :authenticate, [_, @op_auth]},
+             {Plug.Conn, :read_body, [_, [length: 4096, read_length: 4096, read_timeout: 5_000]]},
+             {CLI, :run, [["read", <<_::binary-size(4096)>>], _, _]}
+           ] = traced(tr, o)
+
+    assert store_calls() == [{:fetch, @tenant, "chat"}]
+  end
+
+  test "the real Bearer callback decides: its configured token reads, any other token is 401 with no body read",
+       ctx do
+    token = "synthetic-operator-token-0001"
+    digest = :crypto.hash(:sha256, token)
+    {:ok, authenticate} = Bearer.new([{digest, @tenant, "operator", [:route_read]}], 22)
+    oopts = ops_opts(ctx, watched(ctx), authenticate: authenticate)
+    o = owner!()
+
+    assert {200, body} = post!(o, oopts, "read", @read_chat, "Bearer " <> token)
+    refute body =~ token
+    assert store_calls() == [{:fetch, @tenant, "chat"}]
+    assert {403, _} = post!(o, oopts, "plan", @plan_b, "Bearer " <> token)
+
+    for auth <- ["Bearer " <> token <> "x", "Basic " <> token, token] do
+      out = get!(o, oopts, ops_head("read", cl: byte_size(@read_chat), auth: auth))
+      assert_fixed!(out, :unauthenticated)
+    end
+
+    assert store_calls() == []
+  end
+
+  test "a short, closed or timed-out body is a fixed 400 or 408 after one read; the handler never runs",
+       ctx do
+    oopts = ops_opts(ctx, watched(ctx))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Plug.Conn, :read_body, 2}])
+    n = byte_size(@read_chat)
+    <<part::binary-size(5), _::binary>> = @read_chat
+
+    for {recv, code} <- [
+          {[:timeout, :timeout], :request_timeout},
+          {[part, :timeout, :timeout], :request_timeout},
+          {[:closed], :bad_request},
+          {[part, :closed], :bad_request}
+        ] do
+      sock = Transport.new(recv)
+      head = ops_head("apply", cl: n)
+      {res, []} = in_owner!(o, fn -> pipeline(sock, head, {HTTP, oopts}) end)
+      assert {:ok, _} = res, inspect(recv)
+      assert_fixed!(Transport.log(sock).out, code)
+      assert [{Plug.Conn, :read_body, _}] = traced(tr, o)
+    end
+
+    # A read that returns another length than announced (no-I/O adapter): the
+    # answer uses the conn the read returned.
+    test = self()
+    handler = fn _, _, _ -> send(test, :handler_called) end
+
+    for script <- [{:ok, "ab"}, {:more, "ab"}] do
+      headers = hdrs(3, auth: @op_auth)
+      conn = Adapter.conn(test, [script], headers, path: @ops <> "/apply")
+      assert %Plug.Conn{state: :sent} = HTTP.serve(conn, oopts, &Requester.run/5, handler)
+      assert_receive {:adapter, :read, 0, [length: 3, read_length: 3, read_timeout: 5_000]}
+      assert_receive {:adapter, :send_resp, 1, 400, _, body}
+      assert {400, body} == HTTP.responses().bad_request
+      refute_received {:adapter, :read, _, _}
+    end
+
+    refute_received :handler_called
+    assert store_calls() == []
+  end
+
+  test "a lost compare-and-write reply is 504 outcome unknown after exactly one write attempt; read-back settles it",
+       ctx do
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+
+    lost = fn real ->
+      real.()
+      exit(:reply_lost)
+    end
+
+    oopts = ops_opts(ctx, watched(ctx, %{cas: lost}))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}])
+
+    assert {504, body} = post!(o, oopts, "apply", apply_b(d))
+
+    assert JSON.decode!(body) == %{
+             "ok" => false,
+             "op" => "apply",
+             "error" => "apply_outcome_unknown",
+             "cause" => "store_unavailable",
+             "expected_rev" => 1,
+             "plan_digest" => d,
+             "resolve" => "read_and_compare_last_plan_digest"
+           }
+
+    refute body =~ "reply_lost"
+    # Not retried: one handler call, one fetch, one compare-and-write.
+    assert [{CLI, :run, [["apply", _], _, _]}] = traced(tr, o)
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+
+    assert {200, body} = post!(o, oopts, "read", @read_chat)
+    assert %{"last_plan_digest" => ^d, "effective_revision" => %{"rev" => 2}} = JSON.decode!(body)
+  end
+
+  test "a store that cannot be read is 503 and a malformed record 500, for every verb, with the CLI's own bytes and no write",
+       ctx do
+    o = owner!()
+    zeros = String.duplicate("0", 64)
+
+    for {fetch, status, exit, error} <- [
+          {fn _real -> exit(:store_gone) end, 503, 69, "unavailable"},
+          {fn _real -> {:ok, :garbage} end, 500, 70, "internal"}
+        ],
+        {verb, json} <- [{"plan", @plan_b}, {"apply", apply_b(zeros)}, {"read", @read_chat}] do
+      store = watched(ctx, %{fetch: fetch})
+      assert {^status, body} = post!(o, ops_opts(ctx, store), verb, json)
+      assert store_calls() == [{:fetch, @tenant, "chat"}]
+      assert %{"ok" => false, "error" => ^error} = JSON.decode!(body)
+      context = %Context{mode: :sandbox, store: store, revisions: Revision}
+      assert CLI.run([verb, json], principal!(@op_auth), context) == {exit, body}
+      assert store_calls() == [{:fetch, @tenant, "chat"}]
+    end
+
+    assert {:ok, %{revision: %{rev: 1}}} = MemoryStore.fetch(ctx.routes, @tenant, "chat")
+  end
+
+  test "a handler that raises, exits, throws or returns an unknown shape aborts: no status, no byte, one call, even after its write landed",
+       ctx do
+    oopts = ops_opts(ctx)
+    test = self()
+
+    run = fn handler, json ->
+      sock = Transport.new([json])
+
+      counted = fn argv, principal, context ->
+        send(test, :handler_called)
+        handler.(argv, principal, context)
+      end
+
+      plug = {fn conn, opts -> HTTP.serve(conn, opts, &Requester.run/5, counted) end, oopts}
+      res = pipeline(sock, ops_head("apply", cl: byte_size(json)), plug)
+      assert_received :handler_called
+      refute_received :handler_called
+      {res, Transport.log(sock)}
+    end
+
+    for handler <- [
+          fn _, _, _ -> raise "handler boom" end,
+          fn _, _, _ -> exit(:handler_exit) end,
+          fn _, _, _ -> throw(:handler_throw) end,
+          fn _, _, _ -> :ok end,
+          fn _, _, _ -> {99, "{}"} end,
+          fn _, _, _ -> {"0", "{}"} end,
+          fn _, _, _ -> {0, nil} end,
+          fn _, _, _ -> {0, ["{}"]} end
+        ] do
+      assert {{:error, %Aborted{message: "telelem response aborted"}}, log} = run.(handler, "{}")
+      assert log.sends == []
+      assert log.out == ""
+    end
+
+    # The write landed and only then the handler raised.
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+
+    late = fn argv, principal, context ->
+      {0, _} = CLI.run(argv, principal, context)
+      raise "after the write"
+    end
+
+    assert {{:error, %Aborted{}}, %{sends: [], out: ""}} = run.(late, apply_b(d))
+
+    assert {:ok, %{revision: %{rev: 2}, last_plan_digest: ^d}} =
+             MemoryStore.fetch(ctx.routes, @tenant, "chat")
+
+    # Control: the same path with the real handler answers.
+    assert {{:ok, _}, log} = run.(&CLI.run/3, apply_b(d))
+    assert {409, _} = ops_reply!(log.out)
+  end
+
+  test "an apply whose answer cannot be sent aborts after one send attempt; the write stands and is not repeated",
+       ctx do
+    oopts = ops_opts(ctx, watched(ctx))
+    {:ok, %{plan_digest: d}} = plan_b!(ctx)
+    json = apply_b(d)
+    sock = Transport.new([json], [{:error, :closed}])
+    res = pipeline(sock, ops_head("apply", cl: byte_size(json)), {HTTP, oopts})
+    assert {:error, %Aborted{message: "telelem response aborted"}} = res
+    log = Transport.log(sock)
+    assert [{{:error, :closed}, _}] = log.sends
+    assert log.out == ""
+    assert store_calls() == [{:fetch, @tenant, "chat"}, {:cas, @tenant, "chat"}]
+
+    assert {200, body} = post!(owner!(), oopts, "read", @read_chat)
+    assert %{"last_plan_digest" => ^d, "effective_revision" => %{"rev" => 2}} = JSON.decode!(body)
+  end
+
+  test "two concurrent applies on a real FileStore, both past their read: one 200, one 409, revision 2 on disk",
+       %{tmp_dir: tmp} = ctx do
+    dir = Path.join(tmp, "ops-store")
+    File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
+    :ok = FileStore.provision(dir, @tenant, rev1())
+    name = :"http_ops_#{System.unique_integer([:positive])}"
+    file_opts = [name: name, dir: dir, tenant_id: @tenant, route_id: "chat"]
+    start_supervised!({FileStore, file_opts}, id: :ops_file_store)
+    main = Path.join(dir, FileStore.main_name())
+    assert File.read!(main) == FileStore.encode(@tenant, rev1(), nil)
+
+    {test, gate} = {self(), make_ref()}
+
+    # Holds each applier between its read and its compare-and-write.
+    held = fn real ->
+      send(test, {:at_write, gate, self()})
+      receive do: ({:write, ^gate} -> real.())
+    end
+
+    oopts = ops_opts(ctx, {OpsStore, {FileStore, name, test, %{cas: held}}})
+    owners = [owner!(), owner!()]
+    assert {200, body} = post!(hd(owners), oopts, "plan", @plan_b)
+    %{"plan_digest" => d} = JSON.decode!(body)
+    json = apply_b(d)
+
+    socks =
+      for o <- owners do
+        sock = Transport.new([json])
+        req = ops_head("apply", cl: byte_size(json))
+        send(o, {:go, fn -> pipeline(sock, req, {HTTP, oopts}) end})
+        sock
+      end
+
+    # Both have read revision 1 before either may write.
+    for o <- owners, do: assert_receive({:at_write, ^gate, ^o}, @t)
+    assert File.read!(main) == FileStore.encode(@tenant, rev1(), nil)
+    for o <- owners, do: send(o, {:write, gate})
+    for o <- owners, do: assert_receive({:owner_result, ^o, {:ok, _}, []}, @t)
+
+    replies = for sock <- socks, do: ops_reply!(Transport.log(sock).out)
+    assert [{200, won}, {409, lost}] = Enum.sort(replies)
+    assert %{"plan_digest" => ^d, "effective_revision" => %{"rev" => 2}} = JSON.decode!(won)
+
+    assert %{"error" => "conflict", "reason" => "stale_revision", "current_rev" => 2} =
+             JSON.decode!(lost)
+
+    {:ok, rev2} = Revision.with_preferred(rev1(), "b")
+    assert File.read!(main) == FileStore.encode(@tenant, rev2, d)
+    refute File.exists?(Path.join(dir, FileStore.temp_name()))
+  end
+
+  test "an operation touches only the route store: no Requester, authority or receipts store; the next request serves the applied revision",
+       ctx do
+    oopts = ops_opts(ctx)
+    o = owner!()
+    read = fn _max, _remaining -> {:ok, @body} end
+
+    assert {:ok, %Prepared{revision: %{rev: 1}, plan: %{primary: "a"}}} =
+             Ingress.prepare(oopts.primary.ingress, @auth, read)
+
+    tr =
+      trace!(o, [
+        {Requester, :run, 5},
+        {Store, :lookup, 3},
+        {GenServer, :call, 2},
+        {GenServer, :call, 3}
+      ])
+
+    assert {200, body} = post!(o, oopts, "plan", @plan_b)
+    %{"plan_digest" => d} = JSON.decode!(body)
+    assert {200, _} = post!(o, oopts, "apply", apply_b(d))
+    assert {200, _} = post!(o, oopts, "read", @read_chat)
+
+    calls = traced(tr, o)
+    assert for({m, _, _} = c <- calls, m != GenServer, do: c) == []
+    called = for({GenServer, :call, [pid | _]} <- calls, do: pid)
+    # Plan and read fetch once; apply fetches and writes.
+    assert Enum.count(called, &(&1 === ctx.routes)) == 4
+    refute ctx.auth in called
+    refute ctx.store in called
+
+    # Serving reads the same store: its next preparation picks the new lane.
+    assert {:ok, %Prepared{revision: %{rev: 2}, plan: %{primary: "b"}}} =
+             Ingress.prepare(oopts.primary.ingress, @auth, read)
+
+    # Control for the trace: a primary request in this owner is seen.
+    sock = Transport.new([@body])
+
+    {res, []} = in_owner!(o, fn -> pipeline(sock, head(cl: byte_size(@body)), {HTTP, oopts}) end)
+
+    assert {:ok, _} = res
+    assert Enum.any?(traced(tr, o), &match?({Requester, :run, _}, &1))
+  end
+
+  test "operations init: opt-in prefix normalized, overlapping neither the primary path nor the receipt prefix",
+       ctx do
+    init = fn extra -> HTTP.init([primary: ctx.cfg, path: @path] ++ extra) end
+
+    for p <- ["", "/", "v1", "/v1/ops/", "//v1", "/v1//o", "/v1/./o", "/v1/%2e", "/v1 o"] do
+      assert_raise ArgumentError, fn -> init.(ops: p) end
+    end
+
+    for p <- [@path, "/v1/chat", "/v1", @path <> "/ops"] do
+      assert_raise ArgumentError, fn -> init.(ops: p) end
+    end
+
+    for p <- [@prefix, @prefix <> "/ops", "/v1"] do
+      assert_raise ArgumentError, fn -> init.(receipts: @prefix, ops: p) end
+    end
+
+    for v <- [nil, true, ~c"/v1/ops", ["/v1/ops"]] do
+      assert_raise ArgumentError, fn -> init.(ops: v) end
+    end
+
+    assert_raise ArgumentError, fn -> init.(ops: @ops, ops: "/v1/o2") end
+
+    # Controls: alone, next to the receipt prefix, and that prefix itself when
+    # no receipt route is on.
+    assert %HTTP.Opts{ops: @ops, receipts: nil} = init.(ops: @ops)
+    assert %HTTP.Opts{ops: @ops, receipts: %{}} = opts = init.(receipts: @prefix, ops: @ops)
+    assert %HTTP.Opts{ops: @prefix} = init.(ops: @prefix)
+    refute inspect(opts) =~ "ops"
+    assert HTTP.ops_headers() == HTTP.receipt_headers()
+  end
+
+  # ── helpers: route operations ───────────────────────────────────────────
+
+  # Plug options with both opt-in routes on, over `store` (default: the
+  # setup's route store itself).
+  defp ops_opts(ctx, store \\ nil, extra \\ []) do
+    context = %{ops_context(ctx.routes) | store: store || {MemoryStore, ctx.routes}}
+    {:ok, ingress} = Ingress.config(ingress_opts(ctx, [context: context] ++ extra))
+    cfg = primary!(ctx, ingress: ingress)
+    HTTP.init(primary: cfg, path: @path, receipts: @prefix, ops: @ops)
+  end
+
+  defp ops_context(routes),
+    do: %Context{mode: :sandbox, store: {MemoryStore, routes}, revisions: Revision}
+
+  # The setup's route store, with every call reported (`store_calls/0`).
+  defp watched(ctx, script \\ %{}), do: {OpsStore, {MemoryStore, ctx.routes, self(), script}}
+
+  defp store_calls do
+    receive do
+      {:store, call, tenant, route} -> [{call, tenant, route} | store_calls()]
+    after
+      0 -> []
+    end
+  end
+
+  defp plan_b!(ctx) do
+    p = principal!(@op_auth)
+    Telelem.Ops.Route.plan(p, ops_context(ctx.routes), "chat", 1, "b")
+  end
+
+  defp apply_b(digest),
+    do: ~s({"route_id":"chat","expected_rev":1,"preferred":"b","plan_digest":"#{digest}"})
+
+  defp ops_head(verb, o), do: head(Keyword.merge([path: @ops <> "/" <> verb, auth: @op_auth], o))
+
+  # One operation through the production entry in the response owner `o`:
+  # returns its status and body. At most one receive, for exactly the body.
+  defp post!(o, opts, verb, json, auth \\ @op_auth) do
+    n = byte_size(json)
+    sock = Transport.new([json])
+    req = ops_head(verb, cl: n, auth: auth)
+    {res, keys} = in_owner!(o, fn -> pipeline(sock, req, {HTTP, opts}) end)
+    assert {:ok, _} = res
+    assert keys == []
+    log = Transport.log(sock)
+    assert log.recvs == if(n == 0, do: [], else: [{n, 5_000}])
+    ops_reply!(log.out)
+  end
+
+  # Status and body of an answer that carries the handler's JSON, after
+  # checking its exact header set.
+  defp ops_reply!(out) do
+    {<<"HTTP/1.1 ", status::binary-size(3), " ", _::binary>>, headers, body} = split(out)
+
+    assert headers -- [{"vary", "accept-encoding"}] == [
+             {"cache-control", "no-store, no-transform"},
+             {"connection", "close"},
+             {"content-length", "#{byte_size(body)}"},
+             {"content-type", "application/json"}
+           ]
+
+    refute out =~ "MARKER"
+    {String.to_integer(status), body}
+  end
+
   # ── helpers: pipeline ───────────────────────────────────────────────────
 
   defp pipeline(agent, head, plug) do
@@ -1839,6 +2483,20 @@ defmodule Telelem.Serve.HTTPTest do
 
   defp principal_for(@serving_auth),
     do: Principal.new(@tenant, "reader", :serving, [:receipt_read])
+
+  defp principal_for(@op_auth),
+    do: Principal.new(@tenant, "operator", :sandbox, [:route_read, :route_write])
+
+  defp principal_for(@op_read_auth), do: Principal.new(@tenant, "viewer", :sandbox, [:route_read])
+
+  defp principal_for(@op_write_auth),
+    do: Principal.new(@tenant, "writer", :sandbox, [:route_write])
+
+  defp principal_for(@op_foreign_auth),
+    do: Principal.new("other", "operator", :sandbox, [:route_read, :route_write])
+
+  defp principal_for(@op_serving_auth),
+    do: Principal.new(@tenant, "operator", :serving, [:route_read, :route_write])
 
   defp principal_for(_), do: :denied
 
