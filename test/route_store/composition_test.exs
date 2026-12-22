@@ -35,8 +35,9 @@ defmodule RouteStore.CompositionTest do
       one-attempt revision with none, and the mixed forms are refused.
     * C9 authority successor: an authority's exit is no loss. The successor released
       the hold that was never dispatched, kept the dispatched one's unit, and refuses
-      both old grants; a request then gets 503 at admission. The earlier receipt is
-      still read, and the stop is `:ok`.
+      both old grants. With the rest of the budget dispatched too, a request gets 503
+      at admission. The earlier receipt is still read, and the stop is `:ok`.
+      (`dispatch_budget_test.exs` spends the whole budget on requests.)
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -62,6 +63,8 @@ defmodule RouteStore.CompositionTest do
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
+  # The composition's fixed dispatch budget, written out here rather than read from it.
+  @budget 512
 
   setup %{tmp_dir: dir} do
     sb = Path.join(dir, "sbx")
@@ -140,6 +143,9 @@ defmodule RouteStore.CompositionTest do
     snap = Authority.snapshot(authority)
     assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
     assert snap.incarnation == 1
+
+    # One attempt at a time, the whole budget unspent; each attempt costs one unit (below).
+    assert %{limits: %{slots: 1, units: @budget}, available_units: @budget} = snap
 
     # Bounded sandbox receipts store at the contract ceilings, canonical producer.
     cfg = c.http.primary
@@ -559,14 +565,23 @@ defmodule RouteStore.CompositionTest do
     for f <- [&Authority.authorize/2, &Authority.cancel/2],
         do: assert(f.(third, sent) == {:error, :stale_incarnation})
 
-    # The budget is one unit, so an ordinary request is refused at admission, by a
-    # coordinator that ran (its receipt), and nothing is refunded for it.
+    # Exactly that one unit is gone. Dispatch all the others.
+    last = spawn(fn -> receive do: (:never -> :ok) end)
+    on_exit(fn -> Process.exit(last, :kill) end)
+    assert Authority.reserve(third, "all", last, @budget) == {:error, :insufficient_units}
+    {:ok, rest} = Authority.reserve(third, "rest", last, @budget - 1)
+    {:ok, ^rest} = Authority.authorize(third, rest)
+    kill!(last)
+    assert_receive {:telelem_admission, _, {:owner_down, ^last, [{^rest, {:ok, ^rest}}]}}, @t
+
+    # The slot is free and the budget is spent, so an ordinary request is refused at
+    # admission, by a coordinator that ran (its receipt), and nothing is refunded for it.
     assert {503, _} = post_chat(c.http)
     assert %{receipts: 2} = Store.stats(c.receipts)
     snap = Authority.snapshot(third)
-    assert %{active: 0, encumbered_units: 1, available_units: 0} = snap
-    assert Map.keys(snap.grants) |> Enum.sort() == Enum.sort([held, sent])
-    assert snap.grants[sent].state == :unresolved
+    assert %{active: 0, encumbered_units: @budget, spent_units: 0, available_units: 0} = snap
+    assert Map.keys(snap.grants) |> Enum.sort() == Enum.sort([held, sent, rest])
+    assert snap.grants[sent].state == :unresolved and snap.grants[rest].state == :unresolved
 
     # The receipts store outlived both; the composition lost nothing.
     assert {200, _} = get_receipt(c.http, "rq-before", @token)
