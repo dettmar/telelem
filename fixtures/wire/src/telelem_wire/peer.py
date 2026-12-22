@@ -1,0 +1,138 @@
+"""SDK peer: both upstream lanes plus one stock-SDK stream through a gateway, in one process.
+
+    python -m telelem_wire.peer --trust-dir DIR --port a=18443 --port b=18444 \\
+        --base-url https://127.0.0.1:PORT/v1 --token-file FILE
+
+Prints one JSON line. Exit 0: every check passed. 1: a check failed (see "checks"), or the
+peer could not start (no JSON line). 2: bad arguments or token file, nothing was started.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import traceback
+import warnings
+from typing import Any
+
+from .cli import _parse_port
+from .client import run_stream, sdk_client
+from .server import WireFixture
+
+LANES = ("a", "b")
+# token68 (RFC 9110), at least 128 bits of base64: the gateway refuses anything shorter.
+_TOKEN = re.compile(rb"([A-Za-z0-9._~+/-]{22,1000}=*)\n?")
+_RID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Numeric, so that no resolver decides where the token goes.
+_BASE_URL = re.compile(r"https://127\.0\.0\.1:([0-9]{1,5})(?:/[A-Za-z0-9._~/-]*)?")
+
+
+def _loopback_url(s: str) -> str:
+    m = _BASE_URL.fullmatch(s)
+    if m is None or not 1 <= int(m[1]) <= 65535:
+        raise ValueError
+    return s
+
+
+class _Lanes(WireFixture):
+    """Keeps the bytes of every request: the records leave out queries, repeated headers and long bodies."""
+
+    def __init__(self, **options: Any):
+        super().__init__(**options)
+        self.raw: list[bytes] = []
+
+    def _parse_head(self, head: bytes) -> Any:
+        self.raw.append(head)
+        return super()._parse_head(head)
+
+    def _read_body(self, conn: Any, headers: dict[str, str]) -> bytes:
+        body = super()._read_body(conn, headers)
+        self.raw.append(body)
+        return body
+
+
+def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int]) -> dict[str, Any]:
+    """One request, never retried or redirected. The gateway's certificate must be valid for the
+    host in ``base_url`` and chain to ``trust_dir``'s ca.pem."""
+    sends: list[str] = []
+    responses: list[Any] = []
+    hooks = {"request": [lambda r: sends.append(r.method)], "response": [responses.append]}
+    # Library warnings and logging can quote what the gateway sent. pydantic also shortens it, and a
+    # shortened token is not recognised below. So this text is caught and only its presence is reported;
+    # "always" keeps an ambient "error" filter from turning it into a reported exception.
+    with (contextlib.redirect_stderr(io.StringIO()) as err,
+          warnings.catch_warnings(action="always", category=UserWarning),
+          _Lanes(lanes=LANES, ports=ports, trust_dir=trust_dir) as fx):
+        with sdk_client(base_url, fx.ca_file, api_key=token, event_hooks=hooks, follow_redirects=False) as client:
+            seen = run_stream(client)
+        settled = fx.wait_settled()
+        records = {name: fx.requests(name) for name in LANES}
+        lanes = {name: {**fx.counts(name),
+                        "authorization_headers": sum("authorization" in r["headers"] for r in records[name])}
+                 for name in LANES}
+        raw = b"\n".join(fx.raw).decode("latin-1")
+    seen["status"] = [r.status_code for r in responses]
+    seen["x_telelem_rid"] = [v for r in responses for v in r.headers.get_list("x-telelem-rid")]
+
+    # Where the gateway could have put the credential, reported or not. The parsed records are here
+    # as well as the bytes because JSON may escape a "/".
+    evidence = json.dumps([seen, lanes, records, [r.headers.multi_items() for r in responses]]) + raw + err.getvalue()
+    checks = {
+        "one_send": len(sends) == 1,
+        "status_200": seen["status"] == [200],
+        "no_exception": seen["exception"] is None,
+        "finish_reason_stop": seen["finish_reason"] == "stop",
+        "lane_a_text": seen["content"] == "Hello from lane a.",
+        "one_rid": [bool(_RID.fullmatch(v)) for v in seen["x_telelem_rid"]] == [True],
+        "token_not_echoed": token not in evidence,
+        "no_stderr": err.getvalue() == "",
+        "settled": settled,
+        "lane_a_one_complete_request": (lanes["a"]["tcp_accepts"], lanes["a"]["by_path"], lanes["a"]["outcomes"])
+        == (1, {"POST /v1/chat/completions": 1}, {"complete": 1}),
+        "lane_b_untouched": lanes["b"]["tcp_accepts"] == 0,
+        "no_authorization_upstream": all(ln["authorization_headers"] == 0 for ln in lanes.values()),
+    }
+    report = {"ok": all(checks.values()), "checks": checks, "sends": len(sends), "sdk": seen, "lanes": lanes}
+    return json.loads(json.dumps(report).replace(token, "<token>"))  # all of it: by_path holds upstream paths
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m telelem_wire.peer", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--trust-dir", required=True, help="ca.pem, server.pem, server.key; read only")
+    p.add_argument("--port", action="append", type=_parse_port, required=True, metavar="LANE=PORT",
+                   help="give both lanes, a and b")
+    p.add_argument("--base-url", type=_loopback_url, required=True, help="the gateway: https://127.0.0.1:PORT[/path]")
+    p.add_argument("--token-file", required=True, help="the bearer token, on one line")
+    a = p.parse_args(argv)
+    ports = dict(a.port)
+    if len(a.port) != len(LANES) or set(ports) != set(LANES):
+        p.error("--port: give a=PORT and b=PORT once each")
+    try:
+        with open(a.token_file, "rb") as fh:
+            token = _TOKEN.fullmatch(fh.read(2048))
+    except OSError as e:
+        p.error(f"--token-file: {e.strerror}")
+    if token is None:  # never show what the file held
+        p.error("--token-file: not one line with a bearer token of at least 22 characters")
+
+    # No ambient SDK headers or logging, and no TLS key log. openai is not imported and no TLS context exists yet.
+    for name in [n for n in os.environ if n.startswith("OPENAI_") or n == "SSLKEYLOGFILE"]:
+        del os.environ[name]
+    secret = token[1].decode("ascii")
+    try:
+        result = run_peer(a.base_url, secret, a.trust_dir, ports)
+    except Exception:
+        sys.stderr.write(traceback.format_exc().replace(secret, "<token>"))
+        return 1
+    print(json.dumps(result, separators=(",", ":")), flush=True)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
