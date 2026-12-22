@@ -174,7 +174,9 @@ defmodule Telelem.Serve.HTTPTest do
       byte-identical 404s. Separate cases cover the disabled default,
       framing, raw-path matching, stale/dead and suspended pins, replies the
       real store never gives (a fake reply process in hand-built options)
-      and the closed JSON shape.
+      and the closed JSON shape, events included; the partial-stream case
+      also rebuilds each event's canonical encoding from the wire, and an
+      evicting store shows its loss next to the events that remain.
 
   The recorded bytes are what Bandit handed to the transport module, not
   evidence of TCP/TLS behaviour, framing on a real socket or peer receipt.
@@ -188,7 +190,7 @@ defmodule Telelem.Serve.HTTPTest do
 
   alias Telelem.{Handoff, Instance}
   alias Telelem.Ops.{Context, MemoryStore}
-  alias Telelem.Receipts.{Receipt, Store, Writer}
+  alias Telelem.Receipts.{Event, Receipt, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
   alias Telelem.Serve.{HTTP, Ingress, Primary, Requester, Tree}
@@ -499,10 +501,29 @@ defmodule Telelem.Serve.HTTPTest do
 
     assert body ==
              ~s({"request_id":"#{rid}","completeness":"complete","gaps":[],) <>
-               ~s("observed_outcome":"incomplete","exposure":"#{r.exposure}","usage":"unknown"})
+               ~s("observed_outcome":"incomplete","exposure":"#{r.exposure}",) <>
+               ~s("usage":"unknown","events":[#{Enum.map_join(r.events, ",", &wire/1)}]})
 
-    assert body |> JSON.decode!() |> Map.keys() |> Enum.sort() ==
-             ~w(completeness exposure gaps observed_outcome request_id usage)
+    decoded = JSON.decode!(body)
+
+    assert decoded |> Map.keys() |> Enum.sort() ==
+             ~w(completeness events exposure gaps observed_outcome request_id usage)
+
+    assert for(e <- decoded["events"], do: {e["kind"], e["attempt"], e["deployment_id"]}) ==
+             [{"ingress", 0, nil}, {"dispatch", 1, "a"}, {"commit", 1, "a"}, {"terminal", 0, nil}]
+
+    # The reader's own tenant and the receipt's id complete each event: its
+    # canonical encoding follows from the response alone, within the ceiling.
+    rebuilt =
+      for e <- decoded["events"] do
+        JSON.encode!(
+          [Event.version(), @tenant, decoded["request_id"]] ++
+            for(k <- ~w(route_rev attempt deployment_id at_ms kind outcome exposure), do: e[k])
+        )
+      end
+
+    assert rebuilt == Enum.map(r.events, &Event.encode/1)
+    assert Enum.all?(rebuilt, &(byte_size(&1) <= 512))
 
     for x <- [~s("#{@tenant}"), "operator", "reader", "caller", "MARKER", @body, ctx.target.host],
         do: refute(out =~ x, x)
@@ -928,9 +949,11 @@ defmodule Telelem.Serve.HTTPTest do
 
       assert body ==
                ~s({"request_id":"#{@seeded}","completeness":"complete","gaps":[],) <>
-                 ~s("observed_outcome":"done","exposure":"none","usage":"unknown"})
-
-      refute out =~ @seeded_dep
+                 ~s("observed_outcome":"done","exposure":"none","usage":"unknown","events":[) <>
+                 ~s({"route_rev":1,"attempt":0,"deployment_id":null,"at_ms":0,) <>
+                 ~s("kind":"ingress","outcome":"none","exposure":"none"},) <>
+                 ~s({"route_rev":1,"attempt":1,"deployment_id":"#{@seeded_dep}","at_ms":0,) <>
+                 ~s("kind":"terminal","outcome":"done","exposure":"none"}]})
     end
 
     assert [
@@ -1162,6 +1185,8 @@ defmodule Telelem.Serve.HTTPTest do
           {{:ok, %{good | request_id: "rq-other"}}, :internal},
           {{:ok, %{good | usage: 3}}, :internal},
           {{:ok, %{good | gaps: [:loss]}}, :internal},
+          {{:ok, %{good | events: [event("rq-other")]}}, :internal},
+          {{:ok, %{good | events: [event(@seeded, tenant_id: "other")]}}, :internal},
           {{:ok, Map.from_struct(good)}, :internal},
           {{:error, {:denied, :missing_permission}}, :internal},
           {:weird, :internal},
@@ -1190,12 +1215,39 @@ defmodule Telelem.Serve.HTTPTest do
     assert Transport.log(sock).out == ""
   end
 
-  test "receipt_json/1: exactly six fields in order, only closed values and the receipt invariants; no tenant, events or payload",
+  test "an evicted event: the read shows the events that remain and the gaps, never a complete receipt",
+       ctx do
+    small = start_supervised!({Store, mode: :sandbox, max_retained: 2}, id: :small_store)
+    cfg = %{ctx.cfg | store: small, producer: Store.producer(small)}
+    opts = HTTP.init(primary: cfg, path: @path, receipts: @prefix)
+
+    record!(cfg.producer, @seeded, [
+      [],
+      [kind: :dispatch, attempt: 1, deployment_id: "a", exposure: :possible],
+      [kind: :terminal, outcome: :done, exposure: :possible]
+    ])
+
+    out = get!(owner!(), opts, get_head(rpath(@seeded)))
+    assert {"HTTP/1.1 200 OK", _, body} = split(out)
+
+    assert %{
+             "completeness" => "incomplete",
+             "gaps" => ["missing_sequence", "no_ingress", "evicted"],
+             "observed_outcome" => "done",
+             "exposure" => "unknown",
+             "events" => [%{"kind" => "dispatch"}, %{"kind" => "terminal"}]
+           } = JSON.decode!(body)
+  end
+
+  test "receipt_json/1: exactly seven fields in order, only closed values, the receipt invariants and this receipt's own contract events; no tenant or payload",
        _ctx do
+    ev = event("rq1", tenant_id: "tenantMARKER")
+    named_none = %{ev | kind: :dispatch, attempt: 1, deployment_id: "none", at_ms: -7}
+
     base = %Receipt{
       tenant_id: "tenantMARKER",
       request_id: "rq1",
-      events: [%{tenant_id: "tenantMARKER", deployment_id: @seeded_dep}],
+      events: [ev, named_none],
       completeness: :complete,
       gaps: [],
       observed_outcome: :done,
@@ -1225,9 +1277,37 @@ defmodule Telelem.Serve.HTTPTest do
                "gaps" => Enum.map(r.gaps, &Atom.to_string/1),
                "observed_outcome" => Atom.to_string(r.observed_outcome),
                "exposure" => Atom.to_string(r.exposure),
-               "usage" => "unknown"
+               "usage" => "unknown",
+               "events" => [
+                 %{
+                   "route_rev" => 1,
+                   "attempt" => 0,
+                   "deployment_id" => nil,
+                   "at_ms" => 0,
+                   "kind" => "ingress",
+                   "outcome" => "none",
+                   "exposure" => "none"
+                 },
+                 %{
+                   "route_rev" => 1,
+                   "attempt" => 1,
+                   "deployment_id" => "none",
+                   "at_ms" => -7,
+                   "kind" => "dispatch",
+                   "outcome" => "none",
+                   "exposure" => "none"
+                 }
+               ]
              }
     end
+
+    # The events keep the receipt's order. Only the two ids the reader already
+    # has are left out of the contract's field list.
+    assert {:ok, json} = HTTP.receipt_json(%{base | events: [named_none, ev]})
+    assert String.ends_with?(json, ~s("events":[#{wire(named_none)},#{wire(ev)}]}))
+
+    assert Event.fields() ==
+             ~w(tenant_id request_id route_rev attempt deployment_id at_ms kind outcome exposure)a
 
     inc = %{base | completeness: :incomplete, gaps: [:loss], exposure: :unknown}
 
@@ -1245,6 +1325,14 @@ defmodule Telelem.Serve.HTTPTest do
           %{inc | gaps: :loss},
           %{base | request_id: "bad id"},
           %{base | request_id: nil},
+          %{base | events: nil},
+          %{base | events: [Map.from_struct(ev)]},
+          %{base | events: [ev, %{ev | tenant_id: "other"}]},
+          %{base | events: [ev, %{ev | request_id: "rq2"}]},
+          %{base | events: [%{ev | kind: :note}]},
+          %{base | events: [%{ev | deployment_id: "http://payload"}]},
+          %{base | events: [%{ev | kind: :terminal}]},
+          %{base | events: [Map.put(ev, :body, "payload")]},
           Map.from_struct(base),
           nil
         ] do
@@ -1355,31 +1443,50 @@ defmodule Telelem.Serve.HTTPTest do
   # A complete receipt (ingress, terminal :done) for `@tenant` in the
   # setup's store, written through the canonical producer as its owner.
   defp seed!(ctx, request_id) do
-    {:ok, w} = Writer.open(ctx.cfg.producer, @tenant, request_id)
+    record!(ctx.cfg.producer, request_id, [
+      [],
+      [kind: :terminal, attempt: 1, deployment_id: @seeded_dep, outcome: :done]
+    ])
+  end
 
-    for {kind, attempt, dep, outcome} <- [
-          {:ingress, 0, :none, :none},
-          {:terminal, 1, @seeded_dep, :done}
-        ],
-        reduce: w do
-      w ->
-        ev = %{
-          tenant_id: @tenant,
-          request_id: request_id,
-          route_rev: 1,
-          attempt: attempt,
-          deployment_id: dep,
-          at_ms: 0,
-          kind: kind,
-          outcome: outcome,
-          exposure: :none
-        }
+  # Publishes one event per list of overrides (see `event/2`), in order,
+  # through one writer owned by the calling process.
+  defp record!(producer, request_id, overrides) do
+    {:ok, w} = Writer.open(producer, @tenant, request_id)
 
-        assert {:ok, w} = Writer.record(w, ev)
-        w
-    end
+    Enum.reduce(overrides, w, fn over, w ->
+      assert {:ok, w} = Writer.record(w, event(request_id, over))
+      w
+    end)
 
     :ok
+  end
+
+  # An ingress event of `@tenant`, with any field replaced.
+  defp event(request_id, over \\ []) do
+    struct!(
+      %Event{
+        tenant_id: @tenant,
+        request_id: request_id,
+        route_rev: 1,
+        attempt: 0,
+        deployment_id: :none,
+        at_ms: 0,
+        kind: :ingress,
+        outcome: :none,
+        exposure: :none
+      },
+      over
+    )
+  end
+
+  # The exact bytes of one event in a receipt read.
+  defp wire(%Event{} = e) do
+    dep = if e.deployment_id == :none, do: "null", else: ~s("#{e.deployment_id}")
+
+    ~s({"route_rev":#{e.route_rev},"attempt":#{e.attempt},"deployment_id":#{dep},) <>
+      ~s("at_ms":#{e.at_ms},"kind":"#{e.kind}","outcome":"#{e.outcome}",) <>
+      ~s("exposure":"#{e.exposure}"})
   end
 
   # A process that answers exactly one `Store.lookup/3` call with `reply`

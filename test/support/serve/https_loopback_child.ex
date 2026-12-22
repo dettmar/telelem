@@ -17,7 +17,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     3. Generates a disposable in-memory test PKI (`:public_key.pkix_test_data/1`,
        a root and a `localhost` leaf). The key never leaves this VM and is
        never written to disk or output.
-    4. Starts the one SNI holder (`__MODULE__.SNI`, see below) with the
+    4. Starts the one SNI holder (`Telelem.Serve.Listener.SNI`) with the
        generated leaf certificate and key.
     5. Checks that the inert primary configuration below is refused by
        `Telelem.Serve.Primary.start/4` as `:invalid_config`, and builds the
@@ -26,7 +26,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
        plug (`{Telelem.Serve.HTTP, init_opts}`; Bandit runs `init/1` and
        serves through `call/2`), `ip: {127, 0, 0, 1}`, `port: 0` and TLS
        `transport_options`, which are exactly `tls_options/0`:
-       `[sni_fun: &__MODULE__.SNI.sni/1]` and no certificate, key or other
+       `Telelem.Serve.Listener.tls_options/0` and no certificate, key or other
        credential option.
     6. Calls the unchanged `Telelem.Serve.Diagnostics.check/0`; anything but
        `:ok` stops here, before any bind. Between this check and the bind
@@ -48,9 +48,10 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   `:unrecognized`, which OTP `ssl` turns into a fatal `unrecognized_name`
   alert. A ClientHello without SNI never reaches `sni/1` and has no
   certificate to use; the pinned `ssl` refuses it with `illegal_parameter`.
-  The holder is a process registered under its module name in this child
-  VM only; it is started before the Diagnostics check and stopped only
-  after `ThousandIsland.stop/2` returned, so it outlives the listener.
+  The holder is a process registered under its module name. This child
+  starts it itself before the Diagnostics check and stops it only after
+  `ThousandIsland.stop/2` returned, so it outlives the listener; in the
+  owner modes below `Telelem.Serve.Listener` does both, in the same order.
 
   Every output line is fixed text starting with `telelem-loopback `, except
   the port number and the public root DER on the `ready` line, the port
@@ -88,7 +89,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   ## One-shot listen permit modes (permit tests only)
 
   `main(:permit)`, `main(:revoked)` and `main(:busy)` run the same steps 1-6
-  with three additions, and bind through `Telelem.Test.Serve.OneShotSSL` (the
+  with three additions, and bind through `Telelem.Serve.OneShotSSL` (the
   pinned SSL transport behind a one-shot listen permit) instead of the
   default SSL transport:
 
@@ -97,8 +98,9 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       `OneShotSSL.listen/2`, `ThousandIsland.Transports.SSL.listen/2` and
       `:ssl.listen/2`, printed by the fixed `listen calls` line. These count
       calls independently of the permit's own state;
-    * after `inert`, `OneShotSSL.Permit.arm/0` (`permit ok`), the one launch
-      permit of this VM;
+    * after `inert`, `OneShotSSL.Permit.arm/1` (`permit ok`), the one launch
+      permit of this VM, with `Diagnostics.check/0` as its final check (this
+      VM is not the artifact, so the full `RuntimeGate` cannot pass here);
     * the Bandit options are `permit_options/1`: `bandit_options/4` with only
       `thousand_island_options` `transport_module: OneShotSSL` and
       `handshake_timeout: handshake_ms()` added, the same `tls_options/0`.
@@ -124,11 +126,11 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   ## Unpublished bind mode (abort test only)
 
   `main(:unpublished)` runs the permit modes' prelude (the observer and one
-  `OneShotSSL.Permit.arm/0`), then Diagnostics, and then starts Bandit with
+  `OneShotSSL.Permit.arm/1`), then Diagnostics, and then starts Bandit with
   `unpublished_options/0`: `permit_options(0)` with only the transport module
   replaced by `Telelem.Test.Serve.HeldListenSSL`, the same `handshake_timeout`
   and `tls_options/0`. That transport calls `OneShotSSL.listen/2` (permit
-  claim, then the real delegated listen) and, once it has succeeded, prints
+  claim, final check, then the real delegated listen) and, once it has succeeded, prints
   the `listen calls` counter line and then `listen held <port> <os pid>` (the
   bound 127.0.0.1 port and this VM's OS PID, both decimal), and holds inside
   the listener's `init/1`. `Bandit.start_link/1` therefore never returns, the address is
@@ -194,7 +196,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   ## Accepted keep-alive teardown mode (accepted test only)
 
   `main(:accepted)` runs the permit modes' prelude (the observer and one
-  `OneShotSSL.Permit.arm/0`), then Diagnostics and, with nothing in between
+  `OneShotSSL.Permit.arm/1`), then Diagnostics and, with nothing in between
   but `diagnostics ok`, the bind with `accepted_options/0`: `permit_options(0)`
   with only the plug replaced by the fixture-only `__MODULE__.Fixed` (one
   fixed length-delimited `GET` response, `Telelem.Serve.HTTP` is not used)
@@ -216,6 +218,26 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   retry or restart would show; none is attempted). The VM stays up; the next
   control line must be `stop`, which stops the holder (`stopped`, status 0).
 
+  ## Production owner modes (owned tests only)
+
+  `main(:owned)` and `main(:owned_refused)` run the prelude without its
+  holder and `arm/1`, then `Telelem.Serve.Listener.start/4` itself (which does
+  both) with the generated leaf as material, the inert `HTTP` plug and port 0.
+  The calling process does not trap exits, so a remaining link would end it.
+  The injected final check reports its process and the permit, then runs
+  `Diagnostics.check/0`.
+
+  `:owned` prints `ready` only if that check ran in the Thousand Island
+  listener process with the permit already claimed. On `stop`,
+  `Listener.stop/1` must return `:ok` with the holder gone (`stopped`,
+  status 0). On `crash` (a control line only in this mode) it kills exactly
+  the Thousand Island listener process, waits for the supervisor's `DOWN`,
+  and checks that `lost?/1` is true, that `stop/1` is `:error` but ends the
+  holder, and that a second `start/4` is refused; then `crash contained` and
+  the counters, and waits for `stop`. `:owned_refused` attaches a telemetry
+  handler first: the start must be `:error` with no holder left (`start
+  refused`), then the counters and `stopped`.
+
   ## The inert primary configuration
 
   `HTTP.init/1` requires a `Primary.Config` with an ingress `max_body_bytes`.
@@ -227,9 +249,11 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   refused by `Primary.start/4` as `:invalid_config` before ingress runs.
   """
 
-  alias Telelem.Serve.{Diagnostics, HTTP, Ingress, ListenerSpec, LoggerContainment, Primary}
-  alias Telelem.Test.Serve.{HeldListenSSL, OneShotSSL}
-  alias Telelem.Test.Serve.OneShotSSL.Permit
+  alias Telelem.Serve.{Diagnostics, HTTP, Ingress, Listener, ListenerSpec, LoggerContainment}
+  alias Telelem.Serve.{OneShotSSL, Primary}
+  alias Telelem.Serve.Listener.SNI
+  alias Telelem.Serve.OneShotSSL.Permit
+  alias Telelem.Test.Serve.HeldListenSSL
 
   @path "/v1/chat/completions"
   @max_body 1024
@@ -238,7 +262,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   @handshake_ms 1_000
   @cancel_ms 2_000
   @coordinator {__MODULE__, :owner_exit_coordinator}
-  @modes [:run, :held, :permit, :revoked, :busy, :unpublished, :owner_exit, :accepted]
+  @modes ~w(run held permit revoked busy unpublished owner_exit accepted owned owned_refused)a
   @observed [
     {OneShotSSL, :listen, 2},
     {ThousandIsland.Transports.SSL, :listen, 2},
@@ -332,7 +356,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     end
   end
 
-  # The permit prelude (one `arm/0`) and Diagnostics, then a start through
+  # The permit prelude (one `arm/1`) and Diagnostics, then a start through
   # `HeldListenSSL`, which does not return after a successful
   # `OneShotSSL.listen/2` (see the moduledoc). A start that returns at all is
   # refused.
@@ -401,6 +425,114 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       end
     end
   end
+
+  defp run(:owned) do
+    with {:ok, material, ca} <- owned_prelude(),
+         {:ok, %Listener{} = l} <- owned_start(material),
+         :ok <- owned_checked(l.server) do
+      line("ready #{l.port} #{Base.encode64(ca)}")
+
+      receive do
+        :stop -> if Listener.stop(l) == :ok, do: owned_stopped(), else: stop_refused()
+        :crash -> owned_crash(l, material)
+      end
+    else
+      _ -> unexpected(:owned)
+    end
+  end
+
+  defp run(:owned_refused) do
+    event = [:bandit, :request, :stop]
+
+    with {:ok, material, _ca} <- owned_prelude(),
+         :ok <- :telemetry.attach(__MODULE__, event, &__MODULE__.ignore/4, nil),
+         :error <- owned_start(material),
+         nil <- Process.whereis(SNI) do
+      line("start refused")
+      listen_calls()
+      owned_stopped()
+    else
+      _ -> unexpected(:owned_refused)
+    end
+  end
+
+  defp owned_prelude do
+    Process.flag(:trap_exit, false)
+
+    with :ok <- step(start_apps(), "apps"),
+         :ok <- step(LoggerContainment.contain(), "contain"),
+         :ok <- step(observe(), "observer"),
+         {:ok, server, ca} <- pki(),
+         :ok <- step(inert_refused(), "inert") do
+      {:ok, %{cert: Keyword.fetch!(server, :cert), key: Keyword.fetch!(server, :key)}, ca}
+    end
+  end
+
+  defp owned_start(material) do
+    main = self()
+
+    # `revoke/0` changes nothing once the permit is claimed; before, it would deny it.
+    check = fn ->
+      send(main, {:final_check, self(), Permit.revoke()})
+      Diagnostics.check()
+    end
+
+    Listener.start(material, {HTTP, [primary: inert_config(), path: @path]}, 0, check)
+  end
+
+  defp owned_checked(server) do
+    listener = owned_listener(server)
+
+    receive do
+      {:final_check, ^listener, {:error, :listen_permit_consumed}} -> :ok
+      {:final_check, _, _} -> :error
+    after
+      @cancel_ms -> :error
+    end
+  end
+
+  defp owned_listener(server) do
+    [listener] = for {:listener, pid, _, _} <- Supervisor.which_children(server), do: pid
+    listener
+  end
+
+  defp owned_crash(%Listener{server: server} = l, material) do
+    ref = Process.monitor(server)
+    Process.exit(owned_listener(server), :kill)
+
+    down =
+      receive do
+        {:DOWN, ^ref, :process, ^server, _} -> true
+      after
+        @cancel_ms -> false
+      end
+
+    with true <- down and Listener.lost?(l),
+         :error <- Listener.stop(l),
+         nil <- Process.whereis(SNI),
+         :error <- owned_start(material) do
+      line("crash contained")
+      listen_calls()
+
+      receive do
+        :stop -> owned_stopped()
+      end
+    else
+      _ -> unexpected(:owned)
+    end
+  end
+
+  defp owned_stopped do
+    if Process.whereis(SNI) do
+      stop_refused()
+    else
+      line("stopped")
+      0
+    end
+  end
+
+  @doc false
+  def ignore(_event, _measurements, _metadata, _config), do: :ok
 
   # The listener's hand-off, verified and monitored; see the moduledoc.
   # Anything else first is unexpected. Bounded by the watchdog.
@@ -557,7 +689,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
          {:ok, server, ca} <- pki(),
          {:ok, holder} <- start_holder(server),
          :ok <- step(inert_refused(), "inert"),
-         :ok <- step(Permit.arm(), "permit") do
+         :ok <- step(Permit.arm(&Diagnostics.check/0), "permit") do
       {:ok, holder, ca}
     end
   end
@@ -861,17 +993,13 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     end
   end
 
-  @doc """
-  The listener's TLS `transport_options`: only the SNI callback, as an
-  external function with no captured environment. No certificate, key or
-  other credential material.
-  """
-  def tls_options, do: [sni_fun: &__MODULE__.SNI.sni/1]
+  @doc "The production listener owner's TLS options: only its external `sni_fun`."
+  def tls_options, do: Listener.tls_options()
 
   defp start_holder(server) do
     certs_keys = [%{cert: Keyword.fetch!(server, :cert), key: Keyword.fetch!(server, :key)}]
 
-    case __MODULE__.SNI.start_link(certs_keys) do
+    case SNI.start_link(certs_keys) do
       {:ok, holder} ->
         line("holder ok")
         {:ok, holder}
@@ -903,7 +1031,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   end
 
   defp stop_holder(holder) do
-    case __MODULE__.SNI.stop(holder, @stop_wait_ms) do
+    case SNI.stop(holder, @stop_wait_ms) do
       :ok ->
         line("stopped")
         0
@@ -939,6 +1067,10 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
       "unbind\n" when mode == :accepted ->
         send(main, :unbind)
+        control_loop(main, mode)
+
+      "crash\n" when mode == :owned ->
+        send(main, :crash)
         control_loop(main, mode)
 
       "stop\n" ->
@@ -984,54 +1116,5 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       do: Plug.Conn.send_resp(conn, 200, @body)
 
     def call(conn, _path), do: Plug.Conn.send_resp(conn, 404, "")
-  end
-
-  defmodule SNI do
-    @moduledoc """
-    Test-only SNI holder and callback for `Telelem.Test.Serve.HTTPSLoopbackChild`.
-
-    One process, registered under this module's name and started only by
-    the child VM, holds the generated `certs_keys`. `sni/1` is the listener's
-    `sni_fun`: for exactly `~c"localhost"` it fetches them with a call
-    bounded by `@lookup_ms`; every other name, and any lookup failure
-    (no holder, timeout, holder exit), answers `:unrecognized`. It never
-    raises, so OTP `ssl` never logs a crashed or erroneous `sni_fun`.
-    Nowhere else in this repository starts the holder.
-    """
-    use GenServer
-
-    @host ~c"localhost"
-    @lookup_ms 1_000
-
-    @doc "Starts the holder, linked to the caller."
-    def start_link([_ | _] = certs_keys),
-      do: GenServer.start_link(__MODULE__, certs_keys, name: __MODULE__)
-
-    @doc "Stops the holder within `timeout` ms; `:ok` or `:error`."
-    def stop(holder, timeout) do
-      GenServer.stop(holder, :normal, timeout)
-    catch
-      :exit, _ -> :error
-    end
-
-    @doc "The listener's `sni_fun`; see the moduledoc."
-    def sni(@host) do
-      GenServer.call(__MODULE__, :certs_keys, @lookup_ms)
-    catch
-      :exit, _ -> :unrecognized
-    end
-
-    def sni(_name), do: :unrecognized
-
-    @impl true
-    def init(certs_keys), do: {:ok, certs_keys}
-
-    @impl true
-    def handle_call(:certs_keys, _from, certs_keys),
-      do: {:reply, [certs_keys: certs_keys], certs_keys}
-
-    # Replaces the `:state` field (the held `certs_keys`) with `:redacted`.
-    @impl true
-    def format_status(status), do: Map.replace(status, :state, :redacted)
   end
 end

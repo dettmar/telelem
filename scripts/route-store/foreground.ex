@@ -53,12 +53,15 @@
 #        b. G3: a fresh RuntimeGate pass (its last read is a fresh Diagnostics.check/0);
 #        c. on exactly :ok, at once (no I/O, mailbox read or log in between), the bind
 #           step io.bind.(material): in production a constant that ignores the
-#           material, returns :ok and binds nothing. It must return exactly :ok.
+#           material, returns :ok and binds nothing. It must return exactly :ok, or
+#           {:ok, %Telelem.Serve.Listener{}} from a step that binds (none is selected
+#           here): the ctx then owns that listener, and "ready" says listener "bound".
+#           Such a step must pass this same gate (b) as the listener's final check, which
+#           runs again in the listen callback, right before the listen.
 #      A G3 refusal with known codes (a proper, non-empty list) is the runtime refusal
-#      (exit 6); any other G3 result, or a bind result other than :ok, is internal
+#      (exit 6); any other G3 result, or any other bind result, is internal
 #      (exit 1). Each is reported only after the teardown returned :ok, else
-#      internal (exit 1), never "ready". Step 14 runs only when G3 and the bind step
-#      both returned exactly :ok.
+#      internal (exit 1), never "ready". Step 14 runs only when both succeeded.
 #  14. the final readiness decision (ready_decision/2), made immediately before the
 #      "ready" write with nothing in between, keyed to the exact monitored store
 #      (monitor ref and pid) and the composition's exact monitors:
@@ -128,6 +131,18 @@
 # both returned :ok; otherwise the fixed internal output, exit 1. On store_down the
 # composition is stopped the same way (its result does not change store_down) and the
 # store is not closed. At most 3 x 1000 + 5000 ms.
+#
+# A listener in the ctx (step 13c; never in production) is stopped before the
+# composition on each of these paths (Listener.stop/1, at most 1000 + 250 ms more, so
+# 9250 ms in all, under a 10 s host stop budget), with the same rule: its failure is
+# internal, except on store_down. A connection still draining after the 1000 ms (Thousand
+# Island allows 15 s) is such a failure. Its exact monitors count as the composition's do
+# in steps 14c and 15.
+#
+# Required gate before any bind step is selected: a runner-loss fence. It does not exist.
+# The store, the composition and a listener are not linked to the runner, so a runner that
+# dies without reaching the halt (for example killed) would leave a bound listener
+# accepting, with no owner, in a VM that still holds the store lock.
 #
 # Nothing in this VM bounds the composition's starts, G3 or the bind step, and the host
 # launcher (scripts/route-store/launch boot-artifact) has no startup deadline: it execs
@@ -484,7 +499,7 @@ defmodule RouteStore.Foreground do
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bindings, PathPolicy}
-  alias Telelem.Serve.RuntimeGate
+  alias Telelem.Serve.{Listener, RuntimeGate}
 
   @name :telelem_route_store
   @sandbox_root "/sbx"
@@ -522,6 +537,10 @@ defmodule RouteStore.Foreground do
     {Telelem.Serve.LoggerContainment, "telelem-0.1.0"},
     {Telelem.Serve.Diagnostics, "telelem-0.1.0"},
     {Telelem.Serve.RuntimeGate, "telelem-0.1.0"},
+    {Telelem.Serve.Listener, "telelem-0.1.0"},
+    {Telelem.Serve.Listener.SNI, "telelem-0.1.0"},
+    {Telelem.Serve.OneShotSSL, "telelem-0.1.0"},
+    {Telelem.Serve.OneShotSSL.Permit, "telelem-0.1.0"},
     {RouteStore.Foreground, "telelem-0.1.0"},
     {RouteStore.Foreground.Signals, "telelem-0.1.0"},
     {RouteStore.Foreground.Composition, "telelem-0.1.0"},
@@ -621,7 +640,10 @@ defmodule RouteStore.Foreground do
   # only a stop request, this store's own DOWN, or the DOWN of one of the composition's
   # exact monitors (ref and pid); any other message (for example a DOWN of another
   # monitor) stays queued and is never acted on. Returns {:exit, status, outputs}.
+  # A bound listener's exact monitors count as the composition's.
   def await(%{pid: pid, ref: ref, comp: %Composition{monitors: mons}} = ctx, io) do
+    mons = Map.merge(mons, listener_monitors(ctx))
+
     receive do
       {:stop, why} ->
         close(io, ctx, why)
@@ -655,7 +677,7 @@ defmodule RouteStore.Foreground do
     cond do
       io.pending_down.(ref, pid) -> store_lost(io, ctx)
       not io.alive.(pid) -> store_lost(io, ctx)
-      io.comp_lost.(comp) -> torn_then(io, ctx, {:exit, 1, internal()})
+      io.comp_lost.(comp) or listener_lost?(ctx) -> torn_then(io, ctx, {:exit, 1, internal()})
       true -> live_or_close(io.pending_stop.(), ctx, io)
     end
   end
@@ -672,21 +694,33 @@ defmodule RouteStore.Foreground do
     end
   end
 
-  # The store is gone (it cannot be closed): the composition is stopped (bounded, its
-  # result does not change the outcome), then "store_down".
-  defp store_lost(io, %{comp: comp}) do
+  # The store is gone (it cannot be closed): a bound listener, then the composition, is
+  # stopped (bounded, the results do not change the outcome), then "store_down".
+  defp store_lost(io, %{comp: comp} = ctx) do
+    _ = listener_stop(ctx)
     _ = io.comp_stop.(comp)
     {:exit, 1, store_down()}
   end
 
-  # The composition first (io.comp_stop, bounded), then the store (io.store_stop,
-  # bounded), each called exactly once whatever the other returned; :ok only if both
-  # returned exactly :ok.
-  defp teardown(io, %{pid: pid, comp: comp}) do
+  # A bound listener first, then the composition (io.comp_stop), then the store
+  # (io.store_stop), each bounded and called exactly once whatever the others returned;
+  # :ok only if all returned exactly :ok.
+  defp teardown(io, %{pid: pid, comp: comp} = ctx) do
+    l = listener_stop(ctx)
     c = io.comp_stop.(comp)
     s = io.store_stop.(pid)
-    if c == :ok and s == :ok, do: :ok, else: :error
+    if l == :ok and c == :ok and s == :ok, do: :ok, else: :error
   end
+
+  # Without a listener in the ctx (always so in production) there is nothing to do.
+  defp listener_stop(%{listener: %Listener{} = l}), do: Listener.stop(l)
+  defp listener_stop(_ctx), do: :ok
+
+  defp listener_lost?(%{listener: %Listener{} = l}), do: Listener.lost?(l)
+  defp listener_lost?(_ctx), do: false
+
+  defp listener_monitors(%{listener: %Listener{monitors: mons}}), do: mons
+  defp listener_monitors(_ctx), do: %{}
 
   @doc false
   # Consume a pending DOWN of exactly this monitor (ref and pid); never wait, never
@@ -779,6 +813,10 @@ defmodule RouteStore.Foreground do
   end
 
   defp after_bind({:bound, :ok}, ctx, _io), do: {:opened, ctx}
+
+  defp after_bind({:bound, {:ok, %Listener{} = l}}, ctx, _io),
+    do: {:opened, Map.merge(ctx, %{listener: l, ready: %{ctx.ready | listener: "bound"}})}
+
   # Any other bind result is discarded unread (it may hold the material): fixed internal.
   defp after_bind({:bound, _}, ctx, io), do: torn_then(io, ctx, {:exit, 1, internal()})
   # runtime/1 maps a known refusal to exit 6 and anything else to internal; either is
