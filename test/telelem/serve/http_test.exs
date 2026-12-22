@@ -139,7 +139,7 @@ defmodule Telelem.Serve.HTTPTest do
   W2e `Telelem.Serve.HTTP`, listener-free and offline.
 
     * **Pinned pipeline.** `Bandit.Pipeline.run/5` (Bandit 1.14.1, Plug
-      1.20.4) over the real `Bandit.HTTP1.Socket` with a no-I/O
+      1.21.0) over the real `Bandit.HTTP1.Socket` with a no-I/O
       `ThousandIsland.Socket` whose transport is an Agent
       (`HTTPTest.Transport`): real request parsing, `Bandit.Adapter`,
       `commit_response!` and the error path, with every byte handed to the

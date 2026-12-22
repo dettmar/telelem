@@ -24,14 +24,14 @@ defmodule Telelem.MixProject do
   # Exact pins; transitive versions and checksums live in mix.lock.
   # Cooldown (same policy as fixtures/wire): only Hex releases published
   # before 2026-11-17T00:00:00Z, except security fixes. Plug is pinned directly
-  # to 1.20.4 (2026-11-17), which fixes EEF-CVE-2026-120287 in 1.20.3. Mint 1.12.0
+  # to 1.21.0 (2026-12-22), which fixes EEF-CVE-2026-155471 in 1.20.4. Mint 1.12.0
   # (2026-12-12) and the locked hpax 1.1.1 (2026-12-11) are the first releases that
   # fix the advisories listed in docs/runner.md.
   defp deps do
     [
       {:mint, "== 1.12.0"},
       {:bandit, "== 1.14.1"},
-      {:plug, "== 1.20.4"},
+      {:plug, "== 1.21.0"},
       {:stream_data, "== 1.4.0", only: [:dev, :test]}
     ]
   end
