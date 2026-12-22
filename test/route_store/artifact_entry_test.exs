@@ -1,9 +1,10 @@
 defmodule RouteStore.ArtifactEntryTest do
   # The pre-BEAM checks of the compiled-artifact entry (boot_mounts.sh rs_env_exact,
-  # rs_artifact and rs_stderr_sink, used by scripts/route-store/artifact_entry.sh), run
-  # with the image's /bin/sh on synthetic inputs. Ordinary inputs only: a well-formed artifact layout,
-  # wrong independently supplied pins and missing or extra entries. No artifact is built
-  # or booted, and nothing here runs artifact_entry.sh itself.
+  # rs_artifact, rs_stdout_sink and rs_stderr_sink, used by
+  # scripts/route-store/artifact_entry.sh), run with the image's /bin/sh on synthetic
+  # inputs. Ordinary inputs only: a well-formed artifact layout, wrong independently
+  # supplied pins and missing or extra entries. No artifact is built or booted, and nothing
+  # here runs artifact_entry.sh itself.
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
@@ -227,6 +228,98 @@ defmodule RouteStore.ArtifactEntryTest do
       ])
 
     {status, out, File.read!(err), File.read!(fds <> ".before"), File.read!(fds <> ".after")}
+  end
+
+  ## rs_stdout_sink (step 5, right before the stderr sink)
+
+  test "artifact_entry.sh: the stdout sink runs right before the stderr sink" do
+    text = File.read!(@artifact_entry_sh)
+
+    assert text =~ """
+           rs_stdout_sink /dev/null || boot_refuse entry_stdout_unexpected
+           rs_stderr_sink /dev/null || boot_refuse entry_stderr_unexpected
+           """
+
+    # No other place in the script touches fd 1 or fd 3 permanently.
+    refute text =~ ~r/exec [13]?>/
+  end
+
+  # As sink/3, for rs_stdout_sink; prelude runs before it. System.cmd's stdout is a pipe,
+  # as the container's is. On success the shell and an exec'd child write to fd 1 and to
+  # fd 3; only fd 3 may arrive. Returns {status, stdout, stderr, fds before, after}.
+  defp stdout_sink(d, target, seam, prelude \\ "") do
+    err = Path.join(d, "err")
+    fds = Path.join(d, "fds")
+    File.write!(err, "")
+
+    script =
+      ~S"""
+      exec 2>"$1"
+      . "$2"
+      if [ "$4" = open_only ]; then rs_null_dev() { return 0; }; fi
+      """ <>
+        entry_boot_refuse() <>
+        "\n" <>
+        prelude <>
+        ~S"""
+
+        /bin/ls /proc/self/fd >"$5.before"
+        if rs_stdout_sink "$3"; then
+          /bin/ls /proc/self/fd >"$5.after"
+          echo shell-1
+          echo shell-3 >&3
+          exec /bin/sh -c 'echo child-1
+          /usr/bin/stat -L -c "%t:%T" "/proc/$$/fd/1" >&3
+          echo child-3 >&3'
+        fi
+        /bin/ls /proc/self/fd >"$5.after"
+        boot_refuse entry_stdout_unexpected
+        """
+
+    args = ["sh", err, @boot_mounts_sh, target, Atom.to_string(seam), fds]
+    {out, status} = System.cmd("/bin/sh", ["-c", script | args])
+    {status, out, File.read!(err), File.read!(fds <> ".before"), File.read!(fds <> ".after")}
+  end
+
+  test "rs_stdout_sink: fd 1 is the null device for all that follows; only fd 3 arrives", %{
+    tmp_dir: d
+  } do
+    for seam <- [:none, :open_only] do
+      assert {0, out, "", before, later} = stdout_sink(d, "/dev/null", seam)
+      assert out == "shell-3\n1:3\nchild-3\n"
+      # One descriptor more, fd 3 (`ls` opens the directory on the next free one).
+      assert String.split(later) -- String.split(before) == ["4"]
+      refute "9" in String.split(later)
+    end
+  end
+
+  @stdout_refusal "route-store: boot refused: entry_stdout_unexpected\n"
+
+  test "rs_stdout_sink: any failure is one fixed stderr line, nothing on stdout", %{tmp_dir: d} do
+    file = Path.join(d, "file")
+    File.write!(file, "keep")
+    missing = Path.join(d, "missing")
+    no_dir = Path.join([d, "no-dir", "null"])
+
+    cases =
+      for(t <- ["/dev/zero", file, d, missing], do: {t, :none}) ++
+        for(t <- [no_dir, d], do: {t, :open_only})
+
+    for {t, seam} <- cases do
+      assert {5, "", @stdout_refusal, before, before} = stdout_sink(d, t, seam), t
+    end
+
+    assert File.read!(file) == "keep"
+    refute File.exists?(missing)
+
+    # A stdout that is no pipe (a file, the null device) or is not open at all.
+    other = Path.join(d, "stdout-file")
+
+    for prelude <- ["exec 1>'#{other}'\n", "exec 1>/dev/null\n", "exec 1>&-\n"] do
+      assert {5, "", @stdout_refusal, _, _} = stdout_sink(d, "/dev/null", :none, prelude)
+    end
+
+    assert File.read!(other) == ""
   end
 
   @refusal "route-store: boot refused: entry_stderr_unexpected\n"
