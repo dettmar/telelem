@@ -482,6 +482,199 @@ defmodule RouteStore.BootCheckTest do
     assert refused(check(r, sha)) == :downstream_key_unsupported
   end
 
+  ## manifest v2 (inputs_with_auth/1)
+
+  # Written out, not read from BootCheck: boot_fixture.exs and later callers use these.
+  @v2 "telelem.route_store.boot_manifest.v2"
+  @token_role "client_token_sha256"
+  @token_file "client-token.sha256"
+
+  # Stage v1, then add the digest file and write a v2 manifest. `content` is the digest
+  # file's bytes and `man` edits the manifest last. Returns the manifest's SHA-256.
+  defp stage_v2(r, content, opts \\ []) do
+    {_, man} = stage(r, Keyword.take(opts, [:chain, :files]))
+    put_token_file(r, content)
+
+    man
+    |> Map.put("version", @v2)
+    |> put_in(["files", @token_role], entry(content))
+    |> Keyword.get(opts, :man, & &1).()
+    |> write_manifest(r)
+  end
+
+  defp put_token_file(r, content) do
+    path = Path.join(r.boot, @token_file)
+    File.write!(path, content)
+    File.chmod!(path, 0o600)
+  end
+
+  defp write_manifest(man, r) do
+    mbin = JSON.encode!(man)
+    File.write!(Path.join(r.boot, "manifest.json"), mbin)
+    hex(mbin)
+  end
+
+  defp entry(bin), do: %{"bytes" => byte_size(bin), "sha256" => hex(bin)}
+
+  defp check_auth(r, sha, over \\ []) do
+    BootCheck.inputs_with_auth(
+      Keyword.merge(
+        [
+          sandbox_root: r.sb,
+          boot_dir: r.boot,
+          store_dir: r.store,
+          tenant: "local",
+          manifest_sha256: sha
+        ],
+        over
+      )
+    )
+  end
+
+  test "auth: a v1 directory gives inputs_with_material/1's values and :deny_all",
+       %{tmp_dir: d} do
+    r = roots(d)
+    {sha, _} = stage(r)
+    assert {:ok, s, m, b} = check_material(r, sha)
+    assert check_auth(r, sha) == {:ok, s, m, b, :deny_all}
+  end
+
+  test "auth: v2 gives the raw digest, and only as the fifth value", %{tmp_dir: d} do
+    r = roots(d)
+    c = chain()
+    raw = :crypto.hash(:sha256, :crypto.strong_rand_bytes(32))
+    content = Base.encode16(raw, case: :lower)
+    sha = stage_v2(r, content, chain: c)
+
+    assert {:ok, s, m, b, {:bearer_sha256, ^raw}} = check_auth(r, sha)
+    assert m == %{cert: c.leaf, key: c.key}
+    assert Telelem.Sandbox.Bindings.check(b) == :ok
+
+    assert s |> Map.keys() |> Enum.sort() ==
+             [
+               :deployments,
+               :downstream_cert_sha256,
+               :fixture_ca_sha256,
+               :manifest_sha256,
+               :tenant_id
+             ]
+
+    # Neither the digest nor the digest file's own hash is in the other three values.
+    rest = :erlang.term_to_binary({s, m, b})
+    for x <- [raw, content, hex(content)], do: assert(:binary.match(rest, x) == :nomatch)
+  end
+
+  test "auth: inputs/1 and inputs_with_material/1 refuse v2", %{tmp_dir: d} do
+    r = roots(d)
+    sha = stage_v2(r, hex("t"))
+    assert {:ok, _, _, _, {:bearer_sha256, _}} = check_auth(r, sha)
+    assert refused(check(r, sha)) == :boot_dir_not_closed
+    assert refused(check_material(r, sha)) == :boot_dir_not_closed
+
+    # With v1's exact files, the version itself is refused.
+    File.rm!(Path.join(r.boot, @token_file))
+    assert refused(check(r, sha)) == :manifest_version
+    assert refused(check_material(r, sha)) == :manifest_version
+  end
+
+  test "auth: the directory holds exactly the manifest version's files", %{tmp_dir: d} do
+    r = roots(Path.join(d, "v1"))
+    {sha, _} = stage(r)
+    put_token_file(r, hex("t"))
+    assert refused(check_auth(r, sha)) == :boot_dir_not_closed
+    File.rm!(Path.join(r.boot, @token_file))
+    assert {:ok, _, _, _, :deny_all} = check_auth(r, sha)
+
+    r = roots(Path.join(d, "v2"))
+    sha = stage_v2(r, hex("t"))
+    File.rm!(Path.join(r.boot, @token_file))
+    assert refused(check_auth(r, sha)) == :boot_dir_not_closed
+    put_token_file(r, hex("t"))
+    assert {:ok, _, _, _, {:bearer_sha256, _}} = check_auth(r, sha)
+
+    for name <- ["route.rec", ".hidden", "client-token"] do
+      File.write!(Path.join(r.boot, name), "x")
+      assert refused(check_auth(r, sha)) == :boot_dir_not_closed, name
+      File.rm!(Path.join(r.boot, name))
+    end
+
+    File.rm!(Path.join(r.boot, "downstream-key.pem"))
+    assert refused(check_auth(r, sha)) == :boot_dir_not_closed
+  end
+
+  test "auth: each version has its own closed role set", %{tmp_dir: d} do
+    drop = fn role -> &update_in(&1, ["files"], fn f -> Map.delete(f, role) end) end
+
+    cases = [
+      {drop.(@token_role), :manifest_roles},
+      {drop.("downstream_key"), :manifest_roles},
+      {&put_in(&1, ["files", "route_record"], entry("x")), :manifest_roles},
+      {&Map.put(&1, "version", BootCheck.manifest_version()), :manifest_roles},
+      {&Map.put(&1, "version", "telelem.route_store.boot_manifest.v3"), :manifest_version},
+      {&Map.put(&1, "auth", "bearer"), :manifest_keys},
+      {&put_in(&1, ["files", @token_role, "bytes"], 0), :manifest_entry},
+      {&put_in(&1, ["files", @token_role, "path"], "/etc/passwd"), :manifest_entry}
+    ]
+
+    for {{edit, code}, i} <- Enum.with_index(cases) do
+      r = roots(Path.join(d, "c#{i}"))
+      sha = stage_v2(r, hex("t"), man: edit)
+      assert refused(check_auth(r, sha)) == code, "case #{i}"
+    end
+  end
+
+  test "auth: the digest file is exactly 64 lowercase hex characters", %{tmp_dir: d} do
+    good = hex("t")
+
+    bad = [
+      String.duplicate("A", 64),
+      good <> "\n",
+      "\n" <> binary_part(good, 0, 63),
+      binary_part(good, 0, 63),
+      good <> "0",
+      binary_part(good, 0, 63) <> "g",
+      :crypto.hash(:sha256, "t")
+    ]
+
+    # The manifest entry matches the bytes each time, so only the content is wrong.
+    for {content, i} <- Enum.with_index(bad) do
+      r = roots(Path.join(d, "b#{i}"))
+      sha = stage_v2(r, content)
+      assert check_auth(r, sha) == {:error, :client_token_digest_invalid}, "case #{i}"
+      assert :client_token_digest_invalid in BootCheck.codes()
+    end
+  end
+
+  test "auth: the digest file must match its manifest entry and be a plain file",
+       %{tmp_dir: d} do
+    r = roots(d)
+    sha = stage_v2(r, hex("t"))
+    put_token_file(r, hex("other"))
+    assert refused(check_auth(r, sha)) == :file_digest_mismatch
+    put_token_file(r, hex("t") <> "\n")
+    assert refused(check_auth(r, sha)) == :file_size_mismatch
+
+    path = Path.join(r.boot, @token_file)
+    real = Path.join(d, "real-digest")
+    put_token_file(r, hex("t"))
+    File.rename!(path, real)
+    File.ln_s!(real, path)
+    assert refused(check_auth(r, sha)) == :file_unsafe
+  end
+
+  test "auth: v2 keeps the shared refusals", %{tmp_dir: d} do
+    r = roots(Path.join(d, "args"))
+    sha = stage_v2(r, hex("t"))
+    zeros = String.duplicate("0", 64)
+    assert refused(check_auth(r, zeros)) == :manifest_digest_mismatch
+    assert refused(check_auth(r, nil)) == :bad_manifest_digest_arg
+    assert refused(check_auth(r, sha, tenant: "other")) == :manifest_tenant
+
+    r = roots(Path.join(d, "key"))
+    sha = stage_v2(r, hex("t"), files: %{"downstream_key" => pem([chain().key])})
+    assert refused(check_auth(r, sha)) == :downstream_key_mismatch
+  end
+
   ## environment
 
   defp good_env(root \\ "/usr/local/lib/erlang") do
