@@ -231,8 +231,12 @@ defmodule Telelem.Serve.RequesterTest do
 
     # Primary's typed error is handed back verbatim, privately; the log-safe
     # part keeps only closed categories and the request id (no pid).
-    assert {:no_write, {:start, {:launch, :expired}}, sev, %{start: start}} = res
-    assert {:launch, :expired, failure} = start
+    # The launcher and the witness both act at the limit; either may finish first.
+    assert {:no_write, {:start, {:launch, why}}, sev, %{start: start}} = res
+    assert why in [:expired, :witness_down]
+    assert {:launch, ^why, failure} = start
+    # Sent only on the witness's normal end, so a witness crash cannot pass as this.
+    await_mailbox!(r, &match?({:telelem_owner_witness, _, :activation_never_released}, &1))
     assert %{activation: :confirmed, go: :not_sent, cancel: :submitted, handoff: h} = failure
     assert map_size(failure) == 5
     assert is_pid(h)
