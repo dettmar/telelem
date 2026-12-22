@@ -72,9 +72,9 @@
 # store cleanly and exits 0. boot-artifact promises less. After RouteStore.Foreground
 # installed its handler (after init reported started), SIGTERM only requests an orderly
 # stop: startup can still refuse (its own exit status) before the request is consumed,
-# and if its teardown (the listener-disabled composition's bounded stop, at most
-# 3 x 1000 ms, then FileStore.stop/2 with a fixed 5000 ms timeout; foreground.ex)
-# fails or times out there is no "stopped" event (exit 1). While the VM runs
+# and if its teardown (a rehearsal listener's bounded stop, at most 1250 ms, then the
+# composition's, at most 3 x 1000 ms, then FileStore.stop/2 with a fixed 5000 ms timeout;
+# foreground.ex) fails or times out there is no "stopped" event (exit 1). While the VM runs
 # but before that handler is installed, OTP's default handling applies (init:stop; it
 # may exit 0 with no event). Nothing is promised for a signal before the BEAM starts
 # (pre-BEAM shell, lock wrapper) or for SIGINT.
@@ -86,8 +86,15 @@
 # entry (scripts/runtime/README.md, "Compiled foreground store entry"): the container
 # runs the artifact's code only, through the pinned pre-BEAM files, with no compiler and
 # no checkout source. It opens, fetches and holds a provisioned store, and composes
-# (in memory, listener-disabled) the serving components over it; it never
-# provisions, writes records, listens, serves or dials. Host side, before any container
+# (in memory) the serving components over it; it never provisions or writes records.
+# With a v1 boot manifest it never listens, serves or dials. A v2 manifest, selected only
+# by --boot-sha256 (this launcher does not read the version), is a synthetic rehearsal:
+# the VM listens on 127.0.0.1 inside the container, admits the one manifested client
+# token and dials the manifested loopback fixture targets. The container is the same for
+# both: --network none and no published port. For v2 the VM also refuses (exit 6,
+# network_not_loopback) if any interface but loopback is up. Throwaway credentials and
+# synthetic data only, and each such run needs its own authorization: nothing here can
+# check either. Host side, before any container
 # and in this order (first failure: exit 2, one "route-store:" line on stderr):
 #   0. TELELEM_IMAGE is not set (checked with the mode, before any argument).
 #   1. Closed argv: each flag once, every value non-empty; --image-id a full image ID;
@@ -142,9 +149,11 @@
 # "ready" ends the run with exit 1, and so does a failed "stopped".
 #
 # boot-artifact readiness and limits:
-#   - The only readiness signal is the JSON "ready" event on stdout. It means "store
-#     open under the lock" and nothing more: it carries listener "none" and serving
-#     "not_authorized" and authorizes no serving, binding or startup. Exit 0 is never
+#   - The only readiness signal is the JSON "ready" event on stdout. With v1 it means
+#     "store open under the lock" and nothing more: listener "none" and serving
+#     "not_authorized". With v2 it also means that the rehearsal listener is bound:
+#     listener "bound", listener_port (on the container's 127.0.0.1; the kernel assigns
+#     it) and serving "synthetic_rehearsal". Neither authorizes serving. Exit 0 is never
 #     readiness (see foreground.ex). Exit statuses as above, plus 6 runtime refused and
 #     1 internal or store_down (foreground.ex).
 #   - Startup deadline: none (--startup-deadline-ms was removed and is refused with exit

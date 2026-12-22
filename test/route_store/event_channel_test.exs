@@ -367,7 +367,7 @@ defmodule RouteStore.EventChannelTest do
     end
   end
 
-  # Static: main/1 and real_io/3 run only in the artifact VM.
+  # Static: main/1 and real_io/4 run only in the artifact VM.
   test "the entry opens the channel once, and nothing else in it writes to stdout" do
     src = File.read!(Path.join(@root, "scripts/route-store/foreground.ex"))
     code = Regex.replace(~r/^\s*#.*\n/m, src, "")

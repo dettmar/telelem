@@ -1,4 +1,4 @@
-# Compiled foreground store entry of the listener-free runtime artifact (M2a, TEL-015;
+# Compiled foreground store entry of the runtime artifact (M2a, TEL-015;
 # scripts/runtime). scripts/runtime/build compiles the commit's blob of this file, with
 # boot_check.ex and store_lock.ex, into the artifact's telelem app. It runs only in the
 # artifact VM that artifact_entry.sh starts:
@@ -9,9 +9,10 @@
 #
 # init calls main/1 after the boot script; main/1 spawns the runner and returns, so init
 # can finish booting. The runner waits (bounded) for init's {started, started}, swaps
-# OTP's SIGTERM handler, and then runs sequence/1 (below) on the real VM. It opens no
-# listener and dials nothing; it changes no Logger, telemetry or application state. It
-# starts one listener-disabled serving composition (step 13.0) and owns its pids.
+# OTP's SIGTERM handler, and then runs sequence/1 (below) on the real VM. It changes no
+# Logger, telemetry or application state. It starts one serving composition (step 13.0)
+# and owns its pids. With a v1 boot manifest it opens no listener. Only a valid v2 boot
+# directory makes it open one, on 127.0.0.1, for a synthetic rehearsal (below).
 #
 # Order (sequence/1). No FileStore call and no route-record access before step 11, and
 # no composition before the fetch (step 12) succeeded; the lock wrapper has already
@@ -32,6 +33,8 @@
 #      (BootCheck.inputs_with_auth/1: summary, material, the validated Sandbox
 #      Bindings and the manifest's authentication choice, below), the first read of
 #      key material                                                               -> 5
+#      v2 only, next: this network namespace is loopback-only (loopback_only/2,
+#      below), else network_not_loopback                                          -> 6
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -39,7 +42,7 @@
 #  12. monitor the returned pid; FileStore.fetch/3; on failure the opened store is
 #      closed (below)                                                              -> 3
 #  13. pre-bind, only after a successful fetch:
-#        0. the listener-disabled composition, once (io.compose, production
+#        0. the composition, which itself opens no listener, once (io.compose, production
 #           RouteStore.Foreground.Composition.start/1, above): the exact store pid,
 #           tenant, route and the step-7 Bindings and authentication choice
 #           (retained, not re-read) -> a spool-free Instance with its exact authority
@@ -55,12 +58,14 @@
 #           the teardown returned :ok (else exit 1). Each skips b and c;
 #        b. G3: a fresh RuntimeGate pass (its last read is a fresh Diagnostics.check/0);
 #        c. on exactly :ok, at once (no I/O, mailbox read or log in between), the bind
-#           step io.bind.(material): in production a constant that ignores the
-#           material, returns :ok and binds nothing. It must return exactly :ok, or
-#           {:ok, %Telelem.Serve.Listener{}} from a step that binds (none is selected
-#           here): the ctx then owns that listener, and "ready" says listener "bound".
-#           Such a step must pass this same gate (b) as the listener's final check, which
-#           runs again in the listen callback, right before the listen.
+#           step that the manifest's version selected in step 7:
+#             v1  io.bind.(material): in production a constant that ignores the
+#                 material, returns :ok and binds nothing. Only :ok is accepted;
+#             v2  io.rehearsal_bind.(material, composition's HTTP options): in production
+#                 rehearsal_bind/4, which is Telelem.Serve.Listener.start/4 with this same
+#                 gate (b) as the final check, behind a closed admission (below). That
+#                 gate runs again, in full, in the listen callback, right before the
+#                 listen. Only {:ok, %Listener{}} is accepted; the ctx then owns it.
 #      A G3 refusal with known codes (a proper, non-empty list) is the runtime refusal
 #      (exit 6); any other G3 result, or any other bind result, is internal
 #      (exit 1). Each is reported only after the teardown returned :ok, else
@@ -79,15 +84,18 @@
 #           internal, exit 1.
 #      Other messages, including DOWNs of other monitors, are left in the mailbox and
 #      do not affect the decision. A stop, store exit or component exit that arrives
-#      during a G3 and bind step that both returned :ok is caught here.
-#  15. "ready": the store is open under the lock and composed, listener "none",
-#      serving "not_authorized" (the event is unchanged by the composition). Then the
+#      during a G3 and bind step that both succeeded is caught here.
+#  15. "ready": the store is open under the lock and composed. v1: listener "none",
+#      serving "not_authorized". v2: listener "bound", listener_port (the port read back
+#      from the listener), serving "synthetic_rehearsal" (below). That write may block for
+#      any time ("Output", below), so v2 then makes the checks 14a to 14d again, with the
+#      same outcomes, and opens the admission only if all still pass. Then the
 #      foreground loop (await/2): a stop -> the teardown -> "stopped"/"closed" -> exit
 #      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
 #      composition stop -> "store_down" -> exit 1; the DOWN of one of the
-#      composition's exact monitors -> the teardown -> internal, exit 1. Nothing is
-#      restarted, re-resolved or reselected on any path: there is one composition
-#      and one store per VM life.
+#      composition's or the listener's exact monitors -> the teardown -> internal, exit
+#      1. Nothing is restarted, rebound, re-resolved or reselected on any path: there is
+#      one composition, one store and at most one listen per VM life.
 #
 # Readiness is not atomic. Steps 13a and 14 read the mailbox and the store's liveness
 # at one moment each, and G3 is a snapshot of separate reads; a SIGTERM (whose stop
@@ -98,22 +106,46 @@
 # nothing here can make it one. G3 and the bind step run while the store is open,
 # the route record has been read and the composition runs; neither touches the store
 # or the composition. A G3 pass binds nothing and authorizes nothing. The composition
-# is not an authorization either: its HTTP options are held by no listener.
+# is not an authorization either: with v1 its HTTP options are held by no listener.
 #
-# Authentication. The boot manifest's version alone selects it: v1 refuses every
-# credential; v2 names the SHA-256 of one rehearsal client token (Composition header).
-# v2 selects nothing else: the bind step, "ready" and every other step are the same for
-# both, so no manifest makes this entry listen. The token itself is never a boot input.
-# Its digest goes only to the composition: not to the ctx beside it, the bind step, the
-# ready event or any output.
+# Manifest version. It alone selects two things, together: v1 refuses every credential
+# and binds nothing; v2 names the SHA-256 of one rehearsal client token (Composition
+# header) and selects the listener. No argument, flag or environment variable does, and
+# anything but these two versions is refused in step 7. The token itself is never a boot
+# input. Its digest goes only to the composition: not to the ctx beside it, the bind
+# step, the ready event or any output.
+#
+# Synthetic rehearsal. "synthetic_rehearsal" names what v2 is for: throwaway credentials
+# and synthetic data on container loopback. It grants nothing, it is not a serving
+# authorization, and this VM cannot tell whether the data really is synthetic: that is
+# the operator's duty, and each run needs its own authorization.
+#
+# Admission (v2). The listener is bound before "ready", so its plug asks one cell first
+# (RouteStore.Foreground.Admission): closed until "ready" was written and everything was
+# checked once more (step 15), then open, then ended for good by the SIGTERM handler
+# itself, before it queues the stop, or by any teardown, before the listener's stop. A
+# SIGTERM that comes first wins: the cell then never opens. While it is not open every
+# request gets the fixed 503 `unavailable`, with nothing of it checked, authenticated,
+# read or dispatched. A request admitted before the end is not cut off by it; the
+# listener's bounded stop is its only limit. TLS handshakes and Bandit's own replies to
+# malformed HTTP are not requests here and are not gated.
+#
+# Network. launch runs this container with --network none and publishes no port. v2 checks
+# what this VM can see of that, before the store opens (loopback_only/2): `lo` is up and
+# every other interface is down. A bridged or host-network container has another
+# interface up, so it is refused, and without one a published port has nothing to forward
+# to. It is a check at one moment. It cannot see docker's own settings, or another
+# container that joined this network namespace: that one reaches the listener, as the
+# rehearsal client must. The listener binds 127.0.0.1 whatever this check saw.
 #
 # Material. Step 7 also returns the validated downstream cert DER and key PEM entry
 # {tag, der} (BootCheck.inputs_with_auth/1; never re-read by path). The runner
 # keeps it as a separate argument from step 7 to the bind step 13c and passes it only
 # there, only after an exact fresh G3 :ok. It is not in the readiness ctx, the
 # composition, the ready event, the foreground loop, any output or the store; a
-# refusal or skip before 13c never passes it on, and a bind result other than :ok is
-# discarded for the fixed internal output. This is scoping only: the bytes stay in
+# refusal or skip before 13c never passes it on, and a refused bind result is
+# discarded for the fixed internal output. With v2 the listener's SNI holder process
+# keeps it until the listener stops. This is scoping only: the bytes stay in
 # this VM's memory until garbage collected; nothing here zeroizes them or defeats VM
 # introspection. The step-7 Sandbox Bindings (deployment targets with the pinned
 # fixture CA certificates; no key material) are a separate value that goes only to
@@ -142,7 +174,7 @@
 # composition is stopped the same way (its result does not change store_down) and the
 # store is not closed. At most 3 x 1000 + 5000 ms.
 #
-# A listener in the ctx (step 13c; never in production) is stopped before the
+# A listener in the ctx (step 13c; v2 only) is stopped before the
 # composition on each of these paths (Listener.stop/1, at most 1000 + 250 ms more, so
 # 9250 ms in all, under a 10 s host stop budget), with the same rule: its failure is
 # internal, except on store_down. A connection still draining after the 1000 ms (Thousand
@@ -153,12 +185,13 @@
 # it dies without reaching the halt (for example killed), the fence that the listener's
 # owner module spawned before its listen halts this VM at once: exit 1, no event, no store
 # close, the listen socket and the store lock released with the process. The runner
-# monitors that fence as one of the listener's exact monitors, so its loss is the
-# listener's loss above. There is no fence without a listener, so none in production: a
-# runner lost there leaves a listener-disabled VM that still holds the store lock, and
+# monitors that fence as one of the listener's exact monitors, as it does the process that
+# owns the listen socket, so the loss of either is the listener's loss above. There is no
+# fence without a listener, so none with v1: a runner lost there, or with v2 before the
+# bind step, leaves a VM that listens on nothing and still holds the store lock, and
 # recovery is manual (below).
 #
-# Nothing in this VM bounds the composition's starts, G3 or the bind step, and the host
+# Nothing in this VM bounds the composition's starts, G3 or either bind step, and the host
 # launcher (scripts/route-store/launch boot-artifact) has no startup deadline: it execs
 # the docker client and never stops or removes the container by itself. The caller must
 # apply its own deadline; if that passes before "ready" or a terminal event, or the
@@ -197,35 +230,69 @@
 
 defmodule RouteStore.Foreground.Signals do
   @moduledoc false
-  # Replaces erl_signal_handler: SIGTERM -> orderly stop request to the runner;
-  # SIGQUIT and SIGUSR1 keep OTP's default (halt) behavior.
+  # Replaces erl_signal_handler: SIGTERM -> end the admission, then an orderly stop
+  # request to the runner; SIGQUIT and SIGUSR1 keep OTP's default (halt) behavior.
+  # State: {runner, admission cell}.
   @behaviour :gen_event
 
-  @impl true
-  def init({runner, _old_handler_state}), do: {:ok, runner}
+  alias RouteStore.Foreground.Admission
 
   @impl true
-  def handle_event(:sigterm, runner) do
+  def init({{_runner, _admission} = state, _old_handler_state}), do: {:ok, state}
+
+  @impl true
+  def handle_event(:sigterm, {runner, admission} = state) do
+    Admission.close(admission)
     send(runner, {:stop, :sigterm})
-    {:ok, runner}
+    {:ok, state}
   end
 
-  def handle_event(:sigquit, _runner), do: :erlang.halt()
-  def handle_event(:sigusr1, _runner), do: :erlang.halt(~c"Received SIGUSR1")
-  def handle_event(_other, runner), do: {:ok, runner}
+  def handle_event(:sigquit, _state), do: :erlang.halt()
+  def handle_event(:sigusr1, _state), do: :erlang.halt(~c"Received SIGUSR1")
+  def handle_event(_other, state), do: {:ok, state}
 
   @impl true
-  def handle_call(_req, runner), do: {:ok, :ok, runner}
+  def handle_call(_req, state), do: {:ok, :ok, state}
 
   @impl true
-  def handle_info(_msg, runner), do: {:ok, runner}
+  def handle_info(_msg, state), do: {:ok, state}
+end
+
+defmodule RouteStore.Foreground.Admission do
+  @moduledoc false
+  # Whether the rehearsal listener's requests are served (file header, "Admission"): one
+  # atomics cell, closed -> open -> ended. Ended is final, also from closed.
+
+  alias Telelem.Serve.HTTP
+
+  @closed 0
+  @open 1
+  @ended 2
+
+  def new, do: :atomics.new(1, signed: false)
+
+  # Only from closed; :error once ended.
+  def open(cell) do
+    case :atomics.compare_exchange(cell, 1, @closed, @open) do
+      :ok -> :ok
+      _ -> :error
+    end
+  end
+
+  def close(cell), do: :atomics.put(cell, 1, @ended)
+
+  # The listener's plug: one read of the cell, then the composition's HTTP options or the
+  # fixed 503.
+  def call(conn, {cell, http}) do
+    if :atomics.get(cell, 1) == @open, do: HTTP.call(conn, http), else: HTTP.unavailable(conn)
+  end
 end
 
 defmodule RouteStore.Foreground.Composition do
   @moduledoc false
-  # Listener-disabled serving composition, owned by the foreground runner (step 13,
-  # RouteStore.Foreground header). Nothing here opens a socket, starts a listener, dials,
-  # runs a request or touches a file; nothing is registered by name.
+  # Serving composition, owned by the foreground runner (step 13, RouteStore.Foreground
+  # header; the listener is not part of it). Nothing here opens a socket, starts a
+  # listener, dials, runs a request or touches a file; nothing is registered by name.
   #
   # start/1 (in the runner, after the locked FileStore fetch, before the fresh G3), in
   # this order; the first failure stops what was started (stop order, below) and returns
@@ -253,10 +320,10 @@ defmodule RouteStore.Foreground.Composition do
   #      receipts store and tree root (it resolves the tree pins once and the canonical
   #      producer); the result must name exactly those pids;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
-  #      @receipts_path (it pins the same receipts store): plug options that no
-  #      listener holds and no request is run through (a request without an accepted
-  #      credential would get :unauthenticated before any route or receipt read). The
-  #      @client_subject principal could read the receipts of its own tenant there; the
+  #      @receipts_path (it pins the same receipts store): plug options that nothing
+  #      here runs a request through. Only the v2 bind step gives them to a listener (a
+  #      request without an accepted credential gets :unauthenticated before any route or
+  #      receipt read). The @client_subject principal can read its own tenant's receipts; the
   #      store answers another tenant's request as it does a missing one.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
@@ -558,11 +625,11 @@ defmodule RouteStore.Foreground do
   @moduledoc false
 
   alias RouteStore.{BootCheck, StoreLock}
-  alias RouteStore.Foreground.Composition
+  alias RouteStore.Foreground.{Admission, Composition}
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bindings, PathPolicy}
-  alias Telelem.Serve.{Listener, RuntimeGate}
+  alias Telelem.Serve.{HTTP, Listener, RuntimeGate}
 
   @name :telelem_route_store
   @sandbox_root "/sbx"
@@ -595,6 +662,15 @@ defmodule RouteStore.Foreground do
   @s_ifmt 0o170000
   @s_ifchr 0o020000
 
+  # The network check (v2 only): interface names, and each one's flags in hex.
+  @net_dev "/proc/self/net/dev"
+  @net_class "/sys/class/net"
+  @iff_up 0x1
+  @iff_loopback 0x8
+
+  # The rehearsal listener's port: 0, so the kernel assigns a free one. "ready" reports it.
+  @rehearsal_port 0
+
   @wait_polls 1000
   @wait_ms 10
 
@@ -614,6 +690,7 @@ defmodule RouteStore.Foreground do
     {Telelem.Serve.Bearer, "telelem-0.1.0"},
     {RouteStore.Foreground, "telelem-0.1.0"},
     {RouteStore.Foreground.Signals, "telelem-0.1.0"},
+    {RouteStore.Foreground.Admission, "telelem-0.1.0"},
     {RouteStore.Foreground.Composition, "telelem-0.1.0"},
     {RouteStore.BootCheck, "telelem-0.1.0"},
     {RouteStore.StoreLock, "telelem-0.1.0"},
@@ -626,7 +703,8 @@ defmodule RouteStore.Foreground do
     :artifact_manifest_mismatch,
     :artifact_files_mismatch,
     :artifact_provenance_mismatch,
-    :code_not_artifact
+    :code_not_artifact,
+    :network_not_loopback
   ]
 
   @doc false
@@ -644,19 +722,23 @@ defmodule RouteStore.Foreground do
   defp runner(args) do
     events = open_events(@events_path)
     write = &write(events, &1)
+    admission = Admission.new()
 
     try do
       case wait_started(@wait_polls) do
         :ok ->
-          install_signals(self())
-          io = real_io(args, events, write)
+          install_signals(self(), admission)
+          io = real_io(args, events, write, admission)
           finish(sequence(io), io)
 
         :timeout ->
           finish({:exit, 6, runtime_refusal([:boot_not_started])}, %{write: write})
       end
     catch
-      _, _ -> finish({:exit, 1, internal()}, %{write: write})
+      _, _ ->
+        # No teardown here (header): a listener, if any, ends with the halt.
+        Admission.close(admission)
+        finish({:exit, 1, internal()}, %{write: write})
     end
   end
 
@@ -677,12 +759,12 @@ defmodule RouteStore.Foreground do
 
   # Replace the default SIGTERM action (init:stop, which would kill the store without
   # terminate/2) with RouteStore.Foreground.Signals.
-  defp install_signals(runner) do
+  defp install_signals(runner, admission) do
     :ok =
       :gen_event.swap_handler(
         :erl_signal_server,
         {:erl_signal_handler, :swap},
-        {RouteStore.Foreground.Signals, runner}
+        {RouteStore.Foreground.Signals, {runner, admission}}
       )
 
     true = :erl_signal_handler not in :gen_event.which_handlers(:erl_signal_server)
@@ -707,12 +789,13 @@ defmodule RouteStore.Foreground do
   @doc false
   # The readiness decision and the "ready" write are adjacent: nothing runs between
   # ready_decision/2 returning {:publish, event} and the write. Returns :published only if
-  # the line was written, else {:exit, status, outputs}.
+  # the line was written (v2: and admit/2 found everything still live), else
+  # {:exit, status, outputs}.
   def publish(ctx, io) do
     case ready_decision(ctx, io) do
       {:publish, event} ->
         case io.write.([{:stdout, event}]) do
-          :ok -> :published
+          :ok -> admit(ctx, io)
           _ -> torn_then(io, ctx, {:exit, 1, internal()})
         end
 
@@ -720,6 +803,23 @@ defmodule RouteStore.Foreground do
         decided
     end
   end
+
+  # v2 only: the write may have blocked for any time, so the whole lifecycle is checked
+  # again, and only if everything still lives does admission open. A SIGTERM after this
+  # check has ended the admission itself, so that it cannot open; its stop is queued for
+  # the loop, as is the DOWN of anything lost after it.
+  defp admit(%{listener: %Listener{}} = ctx, io) do
+    case lifecycle(ctx, io) do
+      :live ->
+        _ = io.open_serving.()
+        :published
+
+      decided ->
+        decided
+    end
+  end
+
+  defp admit(_ctx, _io), do: :published
 
   defp loop(ctx, io), do: finish(await(ctx, io), io)
 
@@ -785,7 +885,7 @@ defmodule RouteStore.Foreground do
   # The store is gone (it cannot be closed): a bound listener, then the composition, is
   # stopped (bounded, the results do not change the outcome), then "store_down".
   defp store_lost(io, %{comp: comp} = ctx) do
-    _ = listener_stop(ctx)
+    _ = listener_stop(io, ctx)
     _ = io.comp_stop.(comp)
     {:exit, 1, store_down()}
   end
@@ -794,15 +894,20 @@ defmodule RouteStore.Foreground do
   # (io.store_stop), each bounded and called exactly once whatever the others returned;
   # :ok only if all returned exactly :ok.
   defp teardown(io, %{pid: pid, comp: comp} = ctx) do
-    l = listener_stop(ctx)
+    l = listener_stop(io, ctx)
     c = io.comp_stop.(comp)
     s = io.store_stop.(pid)
     if l == :ok and c == :ok and s == :ok, do: :ok, else: :error
   end
 
-  # Without a listener in the ctx (always so in production) there is nothing to do.
-  defp listener_stop(%{listener: %Listener{} = l}), do: Listener.stop(l)
-  defp listener_stop(_ctx), do: :ok
+  # The admission ends before the listener's stop. Without a listener in the ctx (always
+  # so with v1) there is nothing to do.
+  defp listener_stop(io, %{listener: %Listener{} = l}) do
+    _ = io.close_serving.()
+    Listener.stop(l)
+  end
+
+  defp listener_stop(_io, _ctx), do: :ok
 
   defp listener_lost?(%{listener: %Listener{} = l}), do: Listener.lost?(l)
   defp listener_lost?(_ctx), do: false
@@ -845,6 +950,7 @@ defmodule RouteStore.Foreground do
          :ok <- contract(io.trusted_dir.()),
          {:ok, l1} <- lock(io.lock.()),
          {:ok, summary, material, bindings, auth} <- boot(io.boot.()),
+         :ok <- network(auth, io),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, l2} <- lock(io.lock.()),
          :ok <- if(StoreLock.same?(l1, l2), do: :ok, else: lock(:error)),
@@ -855,10 +961,14 @@ defmodule RouteStore.Foreground do
     end
   end
 
+  # v2 only (header, "Network"); v1 binds nothing and never reads it.
+  defp network(:deny_all, _io), do: :ok
+  defp network({:bearer_sha256, _}, io), do: runtime(io.loopback_only.())
+
   # material (see the header) is a separate argument from here to the bind step only;
   # it is never put in ctx, the composition, the ready event or any output. bindings
   # (the step-7 Sandbox Bindings, not re-read) and auth (the step-7 authentication
-  # choice) go only to the composition.
+  # choice) go only to the composition; past it, only which bind step auth selects.
   defp opened(io, opts, summary, pid, material, {bindings, auth}) do
     ref = io.monitor.(pid)
 
@@ -874,51 +984,62 @@ defmodule RouteStore.Foreground do
           auth: auth
         }
 
-        composed(io.compose.(spec), %{ready: ready, pid: pid, ref: ref}, io, material)
+        ctx = %{ready: ready, pid: pid, ref: ref}
+        composed(io.compose.(spec), ctx, io, {bind_step(auth), material})
 
       _ ->
         closed_then(io, pid, {:exit, 3, store_refusal("fetch_failed")})
     end
   end
 
+  # The bind step, by the manifest's version: v1 no_bind, v2 rehearsal. boot/1 let no
+  # other choice through, and none has a clause here.
+  defp bind_step(:deny_all), do: :no_bind
+  defp bind_step({:bearer_sha256, _}), do: :rehearsal
+
   # Step 13 (header): a composition that did not start (it stopped whatever it had
   # started itself) closes the store, then internal.
-  defp composed({:ok, %Composition{} = comp}, ctx, io, material),
-    do: pre_bind(Map.put(ctx, :comp, comp), io, material)
+  defp composed({:ok, %Composition{} = comp}, ctx, io, step),
+    do: pre_bind(Map.put(ctx, :comp, comp), io, step)
 
-  defp composed(_failed, ctx, io, _material),
+  defp composed(_failed, ctx, io, _step),
     do: closed_then(io, ctx.pid, {:exit, 1, internal()})
 
   # Step 13 (header): the store's and the composition's lifecycle at one moment, then,
   # only if both are live, G3 and the bind step. A known store DOWN or a dead store pid
   # is store_down (no close); a lost component, or a known stop, tears down as at the
   # final decision. None of these runs G3 or the bind step.
-  defp pre_bind(ctx, io, material) do
+  defp pre_bind(%{comp: comp} = ctx, io, step) do
     case lifecycle(ctx, io) do
-      :live -> after_bind(gate_then_bind(io, material), ctx, io)
+      :live -> after_bind(gate_then_bind(io, step, comp.http), ctx, io)
       decided -> decided
     end
   end
 
-  # G3, then on exactly :ok the bind step at once, given the material: nothing (no I/O,
-  # no mailbox read, no log) runs between the gate returning :ok and the bind call.
-  defp gate_then_bind(io, material) do
+  # G3, then on exactly :ok the selected bind step at once, given the material: nothing
+  # (no I/O, no mailbox read, no log) runs between the gate returning :ok and that call.
+  defp gate_then_bind(io, {step, material}, http) do
     case io.gate.() do
-      :ok -> {:bound, io.bind.(material)}
+      :ok -> {step, bind(step, io, material, http)}
       other -> {:gate, other}
     end
   end
 
-  defp after_bind({:bound, :ok}, ctx, _io), do: {:opened, ctx}
+  defp bind(:no_bind, io, material, _http), do: io.bind.(material)
+  defp bind(:rehearsal, io, material, http), do: io.rehearsal_bind.(material, http)
 
-  defp after_bind({:bound, {:ok, %Listener{} = l}}, ctx, _io),
-    do: {:opened, Map.merge(ctx, %{listener: l, ready: %{ctx.ready | listener: "bound"}})}
+  # Each step has one accepted result: no_bind cannot report a listener, and a rehearsal
+  # is ready only with one.
+  defp after_bind({:no_bind, :ok}, ctx, _io), do: {:opened, ctx}
 
-  # Any other bind result is discarded unread (it may hold the material): fixed internal.
-  defp after_bind({:bound, _}, ctx, io), do: torn_then(io, ctx, {:exit, 1, internal()})
+  defp after_bind({:rehearsal, {:ok, %Listener{} = l}}, ctx, _io),
+    do: {:opened, Map.merge(ctx, %{listener: l, ready: rehearsal_ready(ctx.ready, l.port)})}
+
   # runtime/1 maps a known refusal to exit 6 and anything else to internal; either is
   # reported only after the teardown.
   defp after_bind({:gate, result}, ctx, io), do: torn_then(io, ctx, runtime(result))
+  # Any other bind result is discarded unread (it may hold the material): fixed internal.
+  defp after_bind({_step, _}, ctx, io), do: torn_then(io, ctx, {:exit, 1, internal()})
 
   # A refusal once the store is open, before any composition: the store (exactly pid)
   # is stopped first; the refusal is reported only if that bounded stop returned :ok,
@@ -1061,6 +1182,16 @@ defmodule RouteStore.Foreground do
     }
   end
 
+  # v2's "ready" (header, "Synthetic rehearsal"): the facts of the bound listener, and
+  # what it is for. Nothing in it says that serving is authorized.
+  defp rehearsal_ready(ready, port) do
+    Map.merge(ready, %{
+      listener: "bound",
+      listener_port: port,
+      serving: "synthetic_rehearsal"
+    })
+  end
+
   # Store refusals as fixed text: an atom, or a tuple of atoms joined by "_"; anything
   # else collapses to "store_refused".
   defp sanitized_reason(r) when is_atom(r), do: Atom.to_string(r)
@@ -1194,7 +1325,7 @@ defmodule RouteStore.Foreground do
 
   ## the real VM (not exercised by unit tests) -----------------------------------------------
 
-  defp real_io(args, events, write) do
+  defp real_io(args, events, write, admission) do
     parsed = parse_args(args)
 
     opts =
@@ -1204,12 +1335,18 @@ defmodule RouteStore.Foreground do
       end
 
     rel = rel_apps(:file.consult(~c"#{@rel_dir}/telelem.rel"))
+    # The one full gate: G1, G2, G3 and the rehearsal listener's final check.
+    gate = fn -> RuntimeGate.run(rel) end
 
     %{
       args: fn -> parsed end,
       argv_ok: fn -> argv_ok?(opts) end,
-      gate: fn -> RuntimeGate.run(rel) end,
+      gate: gate,
       bind: &no_bind/1,
+      rehearsal_bind: fn material, http -> rehearsal_bind(material, http, admission, gate) end,
+      open_serving: fn -> Admission.open(admission) end,
+      close_serving: fn -> Admission.close(admission) end,
+      loopback_only: fn -> loopback_only(File.read(@net_dev), &interface_flags/1) end,
       artifact_ok: fn -> artifact_ok(opts, rel) end,
       trusted_dir: &trusted_dir/0,
       lock: fn -> StoreLock.held(@store_dir) end,
@@ -1446,10 +1583,71 @@ defmodule RouteStore.Foreground do
   @doc false
   def store_stop_timeout_ms, do: @store_stop_timeout_ms
 
-  # The production bind step (io.bind), for every manifest version: a constant that
-  # ignores the material and binds, opens and sends nothing. It stands where a future
-  # listener's bind will run, right after G3.
+  # The v1 bind step (io.bind): a constant that ignores the material and binds, opens and
+  # sends nothing.
   defp no_bind(_material), do: :ok
+
+  @doc false
+  # The v2 bind step (io.rehearsal_bind): the one-shot listener on 127.0.0.1 over exactly
+  # the HTTP options that the composition built, served only while admission is open, with
+  # gate as the final check that runs in the listen callback. Public for tests, whose VM is
+  # not the artifact and cannot pass the full gate; real_io/4 passes io.gate itself.
+  def rehearsal_bind(material, %HTTP.Opts{} = http, admission, gate) do
+    plug = {&Admission.call/2, {admission, http}}
+    Listener.start(material, plug, @rehearsal_port, gate)
+  end
+
+  @doc false
+  # The network check (header, "Network"). dev is the result of reading /proc/self/net/dev,
+  # which lists every interface of this network namespace, up or down; read_flags reads
+  # one interface's flags. :ok only if `lo` is an up loopback interface and every other one
+  # is down (some kernels add unused, down tunnel devices to each new namespace).
+  # Names are compared and looked up byte for byte: only the kernel's own padding, ASCII
+  # spaces on the left, is removed (a name may hold other bytes that Unicode calls spaces).
+  # Anything else, unreadable, malformed or repeated names included, is refused; no name
+  # is returned.
+  def loopback_only({:ok, dev}, read_flags) when is_binary(dev) do
+    with [_header, _columns | rows] <- :binary.split(dev, "\n", [:global]),
+         {rows, [""]} <- Enum.split(rows, -1),
+         names = Enum.map(rows, &interface_name/1),
+         true <- "lo" in names and :error not in names and names == Enum.uniq(names),
+         true <- Enum.all?(names, &interface_ok?(&1, flag_bits(read_flags.(&1)))) do
+      :ok
+    else
+      _ -> {:refuse, [:network_not_loopback]}
+    end
+  end
+
+  def loopback_only(_unreadable, _read_flags), do: {:refuse, [:network_not_loopback]}
+
+  # "NAME: counters"; the kernel allows no ":", "/" or ASCII space in NAME.
+  defp interface_name(<<" ", rest::binary>>), do: interface_name(rest)
+
+  defp interface_name(row) do
+    case :binary.split(row, ":") do
+      [name, _counters] when name != "" -> name
+      _ -> :error
+    end
+  end
+
+  defp interface_ok?("lo", flags) when is_integer(flags) do
+    up_loopback = Bitwise.bor(@iff_up, @iff_loopback)
+    Bitwise.band(flags, up_loopback) == up_loopback
+  end
+
+  defp interface_ok?(_name, flags) when is_integer(flags), do: Bitwise.band(flags, @iff_up) == 0
+  defp interface_ok?(_name, _unreadable), do: false
+
+  defp flag_bits({:ok, "0x" <> hex}) do
+    case Integer.parse(hex, 16) do
+      {bits, "\n"} when bits >= 0 -> bits
+      _ -> :unreadable
+    end
+  end
+
+  defp flag_bits(_), do: :unreadable
+
+  defp interface_flags(name), do: File.read(@net_class <> "/" <> name <> "/flags")
 
   defp read_file(path, code) do
     case File.read(path) do

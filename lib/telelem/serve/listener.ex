@@ -1,16 +1,16 @@
 defmodule Telelem.Serve.Listener do
   @moduledoc """
-  One-shot owner of the TLS listener and its SNI credential holder, for a future bind
-  step of `RouteStore.Foreground` (`io.bind`, which passes the boot material):
+  One-shot owner of the TLS listener and its SNI credential holder. Its one production
+  caller is the rehearsal bind step of `RouteStore.Foreground`:
 
-      bind: &Telelem.Serve.Listener.start(&1, plug, port, gate)
+      Telelem.Serve.Listener.start(material, plug, port, gate)
 
   `gate` is the required final check, with no default. A production caller must pass the
-  full G3 gate, the same `fn -> RuntimeGate.run(rel) end` as the foreground's `io.gate`;
-  only tests, whose VM is not the artifact, may pass `&Diagnostics.check/0`.
+  full G3 gate, the very function that is the foreground's `io.gate`; only tests, whose VM
+  is not the artifact, may pass `&Diagnostics.check/0`.
 
-  Nothing selects it: the production bind step is `no_bind/1`, and starting this module
-  is neither authorized nor implied by a passing check.
+  Only a valid v2 boot manifest selects that step, for a synthetic rehearsal on container
+  loopback; v1 keeps `no_bind/1`. A passing check does not authorize serving.
 
   **Runner-loss fence.** The listener and the holder are unlinked from the runner, so
   alone they would outlive a runner that dies without halting the VM. `start/4` therefore
@@ -31,7 +31,8 @@ defmodule Telelem.Serve.Listener do
        `127.0.0.1`, the port, `OneShotSSL` and the SNI callback. No credential is in the
        options. `OneShotSSL.listen/2`, in the listener process, claims the permit and runs
        the final check right before the delegated listen;
-    4. reads the bound address back.
+    4. monitors the process that owns the listen socket (Thousand Island's `:listener`
+       child, not only its supervisor) and reads the bound address back.
 
   The holder and Bandit are started linked with `trap_exit` set only for the duration of
   `start/4`, then monitored and unlinked at once; the fence is never linked. An exit
@@ -39,11 +40,13 @@ defmodule Telelem.Serve.Listener do
   Any failure stops what was started except the fence, revokes an unclaimed permit and is
   the fixed `:error`; no reason is returned.
 
-  Nothing is rebound: if the listener process dies, Thousand Island's restarts are denied
-  by the consumed permit, its supervisor gives up and the runner gets that `DOWN`.
+  Nothing is rebound: if the socket's owner dies, the runner gets its `DOWN` at once and
+  `lost?/1` is true, whatever its supervisor does next. Thousand Island's restarts are
+  denied by the consumed permit.
 
   `stop/1` stops the Thousand Island supervisor (at most 1000 ms), then the holder (at
-  most 250 ms). `:ok` only if both stopped normally and are dead. A timeout kills nothing.
+  most 250 ms). `:ok` only if both stopped normally and they and the socket's owner are
+  dead. A timeout kills nothing.
   Thousand Island's own drain is longer: it gives an open connection `shutdown_timeout`
   (default 15 s, unchanged here), and it stops its 100 acceptor supervisors one after the
   other, so a lower value would not bound the whole stop. A connection that outlasts the
@@ -59,11 +62,12 @@ defmodule Telelem.Serve.Listener do
   alias Telelem.Serve.OneShotSSL.Permit
   alias __MODULE__.SNI
 
-  @enforce_keys [:server, :holder, :fence, :port, :monitors]
+  @enforce_keys [:server, :socket_owner, :holder, :fence, :port, :monitors]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
           server: pid(),
+          socket_owner: pid(),
           holder: pid(),
           fence: pid(),
           port: :inet.port_number(),
@@ -125,10 +129,35 @@ defmodule Telelem.Serve.Listener do
   end
 
   defp bound(server, holder, fence, mons) do
+    case contained(fn -> socket_owner(server) end) do
+      {:returned, owner} when is_pid(owner) ->
+        # An owner that is already dead gives its DOWN at once.
+        mons = Map.put(mons, Process.monitor(owner), owner)
+        addressed(server, owner, holder, fence, mons)
+
+      _ ->
+        stopped(stops(server, holder), mons)
+    end
+  end
+
+  # The one child whose init opened the listen socket; the socket closes with it.
+  defp socket_owner(server) do
+    [owner] = for {:listener, pid, _, _} <- Supervisor.which_children(server), do: pid
+    owner
+  end
+
+  defp addressed(server, owner, holder, fence, mons) do
     case contained(fn -> ThousandIsland.listener_info(server) end) do
       {:returned, {:ok, {@ip, port}}} when is_integer(port) and port > 0 ->
         {:ok,
-         %__MODULE__{server: server, holder: holder, fence: fence, port: port, monitors: mons}}
+         %__MODULE__{
+           server: server,
+           socket_owner: owner,
+           holder: holder,
+           fence: fence,
+           port: port,
+           monitors: mons
+         }}
 
       _ ->
         stopped(stops(server, holder), mons)
@@ -175,7 +204,10 @@ defmodule Telelem.Serve.Listener do
 
   @doc "The bounded stop: the listener, then the holder, not the fence; see the module doc."
   @spec stop(t()) :: :ok | :error
-  def stop(%__MODULE__{} = l), do: stop_all(stops(l.server, l.holder), l.monitors)
+  def stop(%__MODULE__{} = l) do
+    result = stop_all(stops(l.server, l.holder), l.monitors)
+    if Process.alive?(l.socket_owner), do: :error, else: result
+  end
 
   defp stops(server, holder), do: [{server, @server_stop_ms}, {holder, @holder_stop_ms}]
 
@@ -192,10 +224,10 @@ defmodule Telelem.Serve.Listener do
     if gone and Enum.all?(results, &(&1 == {:returned, :ok})), do: :ok, else: :error
   end
 
-  @doc "True if the listener supervisor, the holder or the fence is dead. Never waits."
+  @doc "True if the supervisor, the socket's owner, the holder or the fence is dead. Never waits."
   @spec lost?(t()) :: boolean()
-  def lost?(%__MODULE__{server: s, holder: h, fence: f}),
-    do: not Enum.all?([s, h, f], &Process.alive?/1)
+  def lost?(%__MODULE__{} = l),
+    do: not Enum.all?([l.server, l.socket_owner, l.holder, l.fence], &Process.alive?/1)
 
   defp contained(fun) do
     {:returned, fun.()}

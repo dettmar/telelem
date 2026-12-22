@@ -429,7 +429,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   defp run(:owned) do
     with {:ok, material, ca} <- owned_prelude(),
          {:ok, %Listener{} = l} <- owned_start(material),
-         :ok <- owned_checked(l.server) do
+         :ok <- owned_checked(l.server),
+         true <- l.socket_owner == owned_listener(l.server) do
       line("ready #{l.port} #{Base.encode64(ca)}")
 
       receive do

@@ -9,7 +9,7 @@ defmodule RouteStore.ForegroundTest do
   use ExUnit.Case, async: true
 
   alias RouteStore.Foreground, as: F
-  alias RouteStore.Foreground.Composition
+  alias RouteStore.Foreground.{Admission, Composition, Signals}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
   alias Telelem.Serve.Listener
@@ -73,6 +73,7 @@ defmodule RouteStore.ForegroundTest do
     pending_down: 2,
     alive: 1,
     bind: 1,
+    rehearsal_bind: 2,
     store_stop: 1,
     compose: 1,
     comp_stop: 1,
@@ -88,6 +89,9 @@ defmodule RouteStore.ForegroundTest do
       argv_ok: true,
       gate: :ok,
       bind: :ok,
+      # Only v2/1 (below) selects these two; a v1 call of either shows up in calls/0.
+      rehearsal_bind: :never,
+      loopback_only: :never,
       artifact_ok: :ok,
       trusted_dir: :ok,
       lock: {:ok, @lock},
@@ -100,6 +104,8 @@ defmodule RouteStore.ForegroundTest do
       comp_stop: :ok,
       comp_lost: false,
       write: :ok,
+      open_serving: :ok,
+      close_serving: :ok,
       os_pid: "1",
       pending_down: &F.pending_down?/2,
       alive: true
@@ -183,11 +189,18 @@ defmodule RouteStore.ForegroundTest do
     :bind
   ]
 
+  # The same for a v2 manifest: the network check right after the boot inputs, and the
+  # rehearsal bind step instead of the no-bind one. Nothing else differs.
+  @v2_full List.insert_at(@full -- [:bind], 7, :loopback_only) ++ [:rehearsal_bind]
+
   # The final readiness decision, in order (also the pre-bind lifecycle check).
   @publish [:pending_down, :alive, :comp_lost, :pending_stop]
 
   # Every close once the composition started: the composition first, then the store.
   @teardown [:comp_stop, :store_stop]
+
+  # The same with a bound listener: its admission ends before anything is stopped.
+  @v2_teardown [:close_serving | @teardown]
 
   # @full up to the fetch and the composition, before the pre-bind step.
   @fetched Enum.take(@full, 16)
@@ -212,6 +225,32 @@ defmodule RouteStore.ForegroundTest do
              boot: @summary,
              record: %{route_id: "chat", rev: 3, last_plan_digest: nil}
            } = r
+  end
+
+  # io overrides for a valid v2 boot directory on a loopback-only network, whose bind
+  # step returns a listener handle over no real process (port 4433).
+  defp v2(over) do
+    Map.merge(
+      %{
+        boot: {:ok, @summary, @material, @bindings, @bearer},
+        loopback_only: :ok,
+        rehearsal_bind: {:ok, listener()}
+      },
+      over
+    )
+  end
+
+  defp listener(pids \\ List.duplicate(self(), 4), mons \\ %{}) do
+    [server, owner, holder, fence] = pids
+
+    %Listener{
+      server: server,
+      socket_owner: owner,
+      holder: holder,
+      fence: fence,
+      port: 4433,
+      monitors: mons
+    }
   end
 
   # Prefix of @full up to and including the step that refused.
@@ -500,18 +539,24 @@ defmodule RouteStore.ForegroundTest do
         max_attempts: 2
       })
 
-    io =
-      io(%{
-        args: {:ok, %{@opts | tenant: id.(0), route: id.(0)}},
-        boot: {:ok, summary, @material, @bindings, :deny_all},
-        store_fetch: {:ok, %{revision: revision, last_plan_digest: @b}}
-      })
+    over = %{
+      args: {:ok, %{@opts | tenant: id.(0), route: id.(0)}},
+      boot: {:ok, summary, @material, @bindings, :deny_all},
+      store_fetch: {:ok, %{revision: revision, last_plan_digest: @b}}
+    }
 
-    {:opened, %{ready: ready}} = F.sequence(io)
+    {:opened, %{ready: ready}} = F.sequence(io(over))
+
+    # The same for v2, with the longest port.
+    over = %{over | boot: {:ok, summary, @material, @bindings, @bearer}}
+    over = Map.put(over, :rehearsal_bind, {:ok, %{listener() | port: 65_535}})
+    {:opened, %{ready: %{listener_port: 65_535} = bound}} = F.sequence(io(v2(over)))
     codes = Enum.map(F.runtime_codes(), &Atom.to_string/1)
     refusal = %{event: "error", op: "runtime", reason: hd(codes), codes: codes}
 
-    for event <- [ready, refusal], do: assert(byte_size(JSON.encode!(event)) + 1 <= F.max_line())
+    for event <- [ready, bound, refusal] do
+      assert byte_size(JSON.encode!(event)) + 1 <= F.max_line()
+    end
   end
 
   test "unrelated monitor events neither block nor change the decision and stay queued" do
@@ -693,7 +738,7 @@ defmodule RouteStore.ForegroundTest do
     end
   end
 
-  test "pre-bind: a malformed G3 or bind result closes, then internal; never ready" do
+  test "pre-bind: a malformed G3 or v1 bind result closes, then internal; never ready" do
     gates =
       for r <- [
             {:refuse, [:made_up]},
@@ -706,7 +751,10 @@ defmodule RouteStore.ForegroundTest do
           ],
           do: %{gate: {:seq, [:ok, :ok, r]}}
 
-    binds = for r <- [:error, true, nil, {:ok, :bound}, {:error, :eaddrinuse}], do: %{bind: r}
+    # A v1 step can report no listener, not even a well-formed one.
+    binds =
+      for r <- [:error, true, nil, {:ok, :bound}, {:error, :eaddrinuse}, {:ok, listener()}],
+          do: %{bind: r}
 
     for over <- gates ++ binds, close <- [:ok, :error] do
       {got, seen} = refused(Map.put(over, :store_stop, close))
@@ -834,35 +882,335 @@ defmodule RouteStore.ForegroundTest do
     refute Map.has_key?(ready, :comp)
   end
 
-  ## authentication choice (step 7 -> composition only; it selects no listener) ----------
+  ## manifest version (step 7): v2 alone selects a digest and the rehearsal bind step -----
 
-  test "auth: a v2 digest reaches only the composition; order and ready are as for v1" do
+  # A rehearsal bind step that reports its two arguments, then returns result.
+  defp rehearsal_reporting(result) do
+    me = self()
+
+    fn material, http ->
+      send(me, {:rehearsal, material, http})
+      result
+    end
+  end
+
+  test "v2: digest only to the composition; material and HTTP options to the bind step" do
     v1 = io()
     assert {:opened, v1_ctx} = F.sequence(v1)
     assert {:publish, v1_ready} = F.ready_decision(v1_ctx, v1)
     _ = calls()
 
-    io =
-      io(%{
-        boot: {:ok, @summary, @material, @bindings, @bearer},
-        compose: compose_reporting({:ok, comp()}),
-        bind: bind_reporting(:ok)
-      })
+    c = %{comp() | http: :the_composition_http}
+    l = listener()
 
+    bind = rehearsal_reporting({:ok, l})
+    io = io(v2(%{compose: compose_reporting({:ok, c}), rehearsal_bind: bind}))
     assert {:opened, ctx} = F.sequence(io)
-    assert calls() == @full
+    # The rehearsal step runs once, directly after G3; the no-bind step never does.
+    assert calls() == @v2_full
+    assert Enum.take(@v2_full, -2) == [:gate, :rehearsal_bind]
     assert_received {:compose_spec, %{auth: @bearer} = spec}
     refute leaks?(spec)
 
-    # The bind step gets the material alone, as for v1, and the ctx holds no listener.
-    assert_received {:bind_material, m}
+    assert_received {:rehearsal, m, :the_composition_http}
     assert m === @material
-    assert ctx |> Map.keys() |> Enum.sort() == [:comp, :pid, :ready, :ref]
+    refute_received {:rehearsal, _, _}
 
+    assert ctx |> Map.keys() |> Enum.sort() == [:comp, :listener, :pid, :ready, :ref]
+    assert ctx.listener === l
+    refute leaks?(ctx)
+
+    # "ready" is v1's but for the listener's facts and what it is for.
     assert {:publish, ready} = F.ready_decision(ctx, io)
-    assert ready == v1_ready
-    assert %{listener: "none", serving: "not_authorized"} = ready
+
+    assert ready ==
+             Map.merge(v1_ready, %{
+               listener: "bound",
+               listener_port: 4433,
+               serving: "synthetic_rehearsal"
+             })
+
+    refute Map.has_key?(v1_ready, :listener_port)
+    refute JSON.encode!(ready) =~ "authorized"
     assert :binary.match(:erlang.term_to_binary({ctx, ready}), @digest) == :nomatch
+  end
+
+  test "v2: anything but a bound listener tears down, internal; never ready" do
+    results = [:ok, :error, nil, {:ok, :bound}, {:ok, @material}, {:error, @material}]
+
+    for r <- results, close <- [:ok, :error] do
+      {got, seen} = refused(v2(%{rehearsal_bind: r, store_stop: close}))
+      assert got == {:exit, 1, @internal}, inspect({r, close})
+      assert seen == @v2_full ++ @teardown
+      refute leaks?(got)
+    end
+  end
+
+  test "v2: a network that is not loopback-only is exit 6 before the store, nothing bound" do
+    refusal = {:refuse, [:network_not_loopback]}
+    {got, seen} = refused(v2(%{loopback_only: refusal}))
+
+    assert got ==
+             {:exit, 6,
+              [
+                {:stdout,
+                 %{
+                   event: "error",
+                   op: "runtime",
+                   reason: "network_not_loopback",
+                   codes: ["network_not_loopback"]
+                 }},
+                {:stderr, "runtime refused: network_not_loopback"}
+              ]}
+
+    assert seen == Enum.take(@v2_full, 8)
+    refute :store_start in seen
+
+    # Any other result than :ok does not continue either.
+    for other <- [:never, nil, true, {:refuse, []}] do
+      assert {{:exit, 1, @internal}, seen} = refused(v2(%{loopback_only: other}))
+      assert seen == Enum.take(@v2_full, 8)
+    end
+  end
+
+  test "v2: no refusal, stop or loss before the bind step reaches it" do
+    cases = [
+      %{pending_stop: {:seq, [:sigterm]}},
+      %{lock: {:seq, [{:ok, @lock}, :error]}},
+      %{gate: {:seq, [:ok, {:refuse, [:diagnostics_refused]}]}},
+      %{store_start: {:error, :not_provisioned}},
+      %{store_fetch: :not_found},
+      %{compose: :error},
+      %{pending_down: {:seq, [true]}},
+      %{alive: {:seq, [false]}},
+      %{comp_lost: {:seq, [true]}},
+      %{pending_stop: {:seq, [nil, nil, :sigterm]}},
+      %{gate: {:seq, [:ok, :ok, {:refuse, [:diagnostics_refused]}]}},
+      %{gate: {:seq, [:ok, :ok, :maybe]}}
+    ]
+
+    for over <- cases do
+      {got, seen} = refused(v2(over))
+      assert {:exit, _, out} = got, inspect(over)
+      refute :rehearsal_bind in seen, inspect(over)
+      refute :bind in seen, inspect(over)
+      refute leaks?(out)
+    end
+  end
+
+  # /proc/net/dev as the kernel prints it, for these interface names.
+  defp net_dev(names) do
+    "Inter-|   Receive                            |  Transmit\n" <>
+      " face |bytes    packets errs drop fifo frame|bytes    packets errs drop fifo colls\n" <>
+      Enum.map_join(names, &(String.pad_leading(&1, 6) <> ":       0       0    0    0\n"))
+  end
+
+  defp loopback_only(flags),
+    do: F.loopback_only({:ok, net_dev(Map.keys(flags))}, &{:ok, Map.fetch!(flags, &1)})
+
+  test "loopback_only: lo up and nothing else up; anything else or unreadable is refused" do
+    refusal = {:refuse, [:network_not_loopback]}
+
+    assert loopback_only(%{"lo" => "0x9\n"}) == :ok
+    # Down fallback tunnel devices, as some kernels add to every new namespace.
+    assert loopback_only(%{"lo" => "0x9\n", "tunl0" => "0x80\n", "sit0" => "0x80\n"}) == :ok
+
+    for flags <- [
+          %{},
+          %{"lo" => "0x8\n"},
+          %{"lo" => "0x1\n"},
+          # A bridged or host-network container.
+          %{"lo" => "0x9\n", "eth0" => "0x1003\n"},
+          %{"lo" => "0x9\n", "lo2" => "0x9\n"},
+          %{"eth0" => "0x1003\n"},
+          %{"lo" => "0x9"},
+          %{"lo" => "9\n"},
+          %{"lo" => "0x\n"},
+          %{"lo" => "0x-9\n"},
+          %{"lo" => "0x9\n", "tunl0" => ""}
+        ] do
+      assert loopback_only(flags) == refusal, inspect(flags)
+    end
+
+    lo = {:ok, net_dev(["lo"])}
+    assert F.loopback_only(lo, fn "lo" -> {:error, :enoent} end) == refusal
+    assert F.loopback_only({:error, :enoent}, fn _ -> {:ok, "0x9\n"} end) == refusal
+    assert F.loopback_only({:ok, ""}, fn _ -> {:ok, "0x9\n"} end) == refusal
+    assert :network_not_loopback in F.runtime_codes()
+  end
+
+  test "loopback_only: names are exact bytes; only the kernel's ASCII padding is removed" do
+    refusal = {:refuse, [:network_not_loopback]}
+    # The kernel allows these bytes in a name; Unicode calls the first character a space.
+    odd = <<0x2003::utf8>> <> "lo"
+
+    # Neither stands in for `lo` nor hides behind it, in either order.
+    assert loopback_only(%{odd => "0x9\n"}) == refusal
+    flags = %{"lo" => "0x9\n", odd => "0x1003\n"}
+
+    for names <- [["lo", odd], [odd, "lo"]] do
+      assert F.loopback_only({:ok, net_dev(names)}, &{:ok, Map.fetch!(flags, &1)}) == refusal
+    end
+
+    # Down, it is any other down interface, looked up under its exact name. A byte that is
+    # not UTF-8 is kept too.
+    for name <- [odd, "lo" <> <<0x2003::utf8>>, "x" <> <<0xFF>>] do
+      dev = "h\nh\n    lo: 0\n" <> name <> ": 0\n"
+      flags = %{"lo" => "0x9\n", name => "0x80\n"}
+      assert F.loopback_only({:ok, dev}, &{:ok, Map.fetch!(flags, &1)}) == :ok
+    end
+
+    # A repeated name, a row without ":", an empty name or a cut-off last row.
+    for rows <- ["lo: 0\nlo: 0\n", "lo: 0\neth0\n", "lo: 0\n  : 0\n", "lo: 0\n\n", "lo: 0"] do
+      assert F.loopback_only({:ok, "h\nh\n" <> rows}, fn _ -> {:ok, "0x9\n"} end) == refusal
+    end
+  end
+
+  ## admission (v2): requests are served only between the "ready" write and the stop -----
+
+  # The status of one request through the listener's plug: 503 if it is not admitted. The
+  # options are none of Telelem.Serve.HTTP's, which answers with the fixed 500 if reached.
+  defp request(cell) do
+    conn = Plug.Test.conn(:post, "/v1/chat/completions", "")
+    Admission.call(conn, {cell, :not_http_options}).status
+  end
+
+  test "admission: closed until opened, ended for good; HTTP is reached only while open" do
+    cell = Admission.new()
+    assert request(cell) == 503
+    assert Admission.open(cell) == :ok
+    assert request(cell) == 500
+    Admission.close(cell)
+    assert request(cell) == 503
+    assert Admission.open(cell) == :error
+    assert request(cell) == 503
+
+    # A stop that comes first wins.
+    cell = Admission.new()
+    Admission.close(cell)
+    assert Admission.open(cell) == :error
+    assert request(cell) == 503
+  end
+
+  test "SIGTERM ends the admission before it requests the stop" do
+    cell = Admission.new()
+    :ok = Admission.open(cell)
+    state = {self(), cell}
+    assert Signals.init({state, :old}) == {:ok, state}
+    assert request(cell) == 500
+    assert Signals.handle_event(:sigterm, state) == {:ok, state}
+    assert request(cell) == 503
+    assert_received {:stop, :sigterm}
+
+    # The order: sending to an unregistered name raises, and the admission had ended.
+    cell = Admission.new()
+    :ok = Admission.open(cell)
+    nobody = :telelem_no_such_runner
+    assert_raise ArgumentError, fn -> Signals.handle_event(:sigterm, {nobody, cell}) end
+    assert request(cell) == 503
+  end
+
+  test "publish: v2 checks everything again after the written ready, then opens; v1 neither" do
+    {ctx, io} = opened(v2(%{}))
+    assert F.publish(ctx, io) == :published
+    assert calls() == @publish ++ [:write | @publish] ++ [:open_serving]
+
+    {ctx, io} = opened(%{})
+    assert F.publish(ctx, io) == :published
+    assert calls() == @publish ++ [:write]
+  end
+
+  test "publish: a ready that was not written tears down, internal, with nothing opened" do
+    for failed <- [:error, nil] do
+      {ctx, io} = opened_with_listener(%{write: failed})
+      assert F.publish(ctx, io) == {:exit, 1, @internal}
+      assert calls() == @publish ++ [:write | @v2_teardown]
+    end
+  end
+
+  # A "ready" write during which `event` happens, as it can while the pipe is full.
+  defp write_during(event) do
+    fn [{:stdout, %{event: "ready"}}] ->
+      event.()
+      :ok
+    end
+  end
+
+  test "publish: a SIGTERM during the ready write is a stop; the admission never opens" do
+    cell = Admission.new()
+    me = self()
+    sigterm = fn -> {:ok, _} = Signals.handle_event(:sigterm, {me, cell}) end
+
+    {ctx, io} =
+      opened_with_listener(%{
+        pending_stop: &F.pending_stop/0,
+        write: write_during(sigterm),
+        open_serving: fn -> Admission.open(cell) end
+      })
+
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.publish(ctx, io)
+    assert calls() == @publish ++ [:write | @publish] ++ @v2_teardown
+    assert request(cell) == 503
+  end
+
+  test "publish: a SIGTERM after the second check still keeps the admission closed" do
+    cell = Admission.new()
+    me = self()
+
+    # The mailbox is read first, then the signal arrives: this check cannot see the stop.
+    pending_stop = fn ->
+      seen = F.pending_stop()
+      if Process.delete(:written), do: Signals.handle_event(:sigterm, {me, cell})
+      seen
+    end
+
+    {ctx, io} =
+      opened_with_listener(%{
+        pending_stop: pending_stop,
+        write: write_during(fn -> Process.put(:written, true) end),
+        open_serving: fn -> Admission.open(cell) end
+      })
+
+    assert F.publish(ctx, io) == :published
+    assert calls() == @publish ++ [:write | @publish] ++ [:open_serving]
+    assert request(cell) == 503
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.await(ctx, io)
+  end
+
+  test "publish: a loss during the ready write is caught before the admission opens" do
+    # The store: alive at the pre-bind and the final check, dead at the one after the write.
+    {ctx, io} = opened_with_listener(%{alive: {:seq, [true, true, false]}})
+    assert {:exit, 1, [{:stdout, %{event: "store_down"}}]} = F.publish(ctx, io)
+
+    assert calls() == @publish ++ [:write, :pending_down, :alive, :close_serving, :comp_stop]
+
+    # A component, likewise.
+    {ctx, io} = opened_with_listener(%{comp_lost: {:seq, [false, false, true]}})
+    assert F.publish(ctx, io) == {:exit, 1, @internal}
+
+    assert calls() == @publish ++ [:write, :pending_down, :alive, :comp_lost] ++ @v2_teardown
+
+    # The process that owns the socket, killed during the write; its supervisor lives on.
+    {ctx, io} = opened_with_listener()
+    %{server: server, socket_owner: owner} = ctx.listener
+
+    write =
+      write_during(fn ->
+        ref = Process.monitor(owner)
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^owner, :killed}
+        assert Process.alive?(server)
+      end)
+
+    assert F.publish(ctx, %{io | write: write}) == {:exit, 1, @internal}
+    assert calls() == @publish ++ [:pending_down, :alive, :comp_lost] ++ @v2_teardown
+  end
+
+  test "publish: a stop during the bind suppresses ready and never opens the admission" do
+    {ctx, io} = opened_with_listener(%{pending_stop: &F.pending_stop/0})
+    send(self(), {:stop, :sigterm})
+    assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.publish(ctx, io)
+    assert calls() == @publish ++ @v2_teardown
   end
 
   test "auth: no choice, or an unknown or malformed one, is internal before the store" do
@@ -888,18 +1236,47 @@ defmodule RouteStore.ForegroundTest do
   end
 
   test "auth: a digest that the composition refuses closes the store, then internal" do
-    {got, seen} =
-      refused(%{boot: {:ok, @summary, @material, @bindings, @bearer}, compose: :error})
-
+    {got, seen} = refused(v2(%{compose: :error}))
     assert got == {:exit, 1, @internal}
-    assert seen == @fetched ++ [:store_stop]
+    # @fetched and the network check.
+    assert seen == Enum.take(@v2_full, 17) ++ [:store_stop]
   end
 
-  test "auth: the production bind step is the constant no_bind, whatever the manifest" do
+  # Static: real_io/4 runs only in the artifact VM.
+  test "production wiring: v1 is the constant no_bind; v2 is one listener under the same gate" do
     src = File.read!(Path.expand("../../scripts/route-store/foreground.ex", __DIR__))
-    assert length(String.split(src, "bind: &no_bind/1,\n")) == 2
+    head = "  defp real_io(args, events, write, admission) do\n"
+    [_, rest] = String.split(src, head)
+    [real_io, _] = String.split(rest, "\n  end\n", parts: 2)
+
+    assert real_io =~ "\n      bind: &no_bind/1,\n"
     assert src =~ "\n  defp no_bind(_material), do: :ok\n"
-    refute src =~ "Listener.start"
+
+    # One gate function: G1, G2, G3 (io.gate) and the check in the listen callback.
+    assert real_io =~ "\n    gate = fn -> RuntimeGate.run(rel) end\n"
+    assert real_io =~ "\n      gate: gate,\n"
+
+    assert real_io =~
+             "rehearsal_bind: fn material, http -> rehearsal_bind(material, http, admission, gate) end,"
+
+    assert real_io =~ "\n      open_serving: fn -> Admission.open(admission) end,\n"
+    assert real_io =~ "\n      close_serving: fn -> Admission.close(admission) end,\n"
+
+    assert real_io =~
+             "loopback_only: fn -> loopback_only(File.read(@net_dev), &interface_flags/1) end,"
+
+    assert src =~ ~s|@net_dev "/proc/self/net/dev"|
+    assert src =~ ~s|@net_class "/sys/class/net"|
+
+    # The code (not the comments) runs the gate and starts a listener in one place each.
+    code = Regex.replace(~r/^\s*#.*\n/m, src, "")
+    assert length(String.split(code, "RuntimeGate.run(")) == 2
+    assert length(String.split(code, "Listener.start(")) == 2
+    assert code =~ "Listener.start(material, plug, @rehearsal_port, gate)"
+    assert code =~ "plug = {&Admission.call/2, {admission, http}}"
+    # One cell for the plug, the runner and the signal handler.
+    assert length(String.split(code, "Admission.new()")) == 2
+    assert code =~ "install_signals(self(), admission)"
   end
 
   test "composition: a failed start closes the store, then internal; no G3, no bind" do
@@ -1035,24 +1412,42 @@ defmodule RouteStore.ForegroundTest do
     assert_received :unrelated
   end
 
-  ## a listener returned by the bind step (never selected in production) ----------------
+  ## the listener of a v2 rehearsal -----------------------------------------------------
 
-  # An opened ctx whose bind step returned a handle over three plain processes (no socket;
+  # An opened v2 ctx whose bind step returned a handle over plain processes (no socket;
   # the fence here halts nothing, test/telelem/serve/runner_fence_test.exs has the real
-  # one). comp_stop reports whether the server and the holder were gone when it ran.
-  defp opened_with_listener do
+  # one). As with Thousand Island, the server is the supervisor of the socket's owner; it
+  # stays up without that child. close_serving reports whether the server was still alive
+  # when it ran, comp_stop whether the server, the owner and the holder were gone.
+  defp opened_with_listener(over \\ %{}) do
     me = self()
-    pids = [server, holder, fence] = for _ <- 1..3, do: elem(Agent.start(fn -> nil end), 1)
+
+    child = %{
+      id: :listener,
+      start: {Agent, :start_link, [fn -> nil end]},
+      restart: :temporary
+    }
+
+    {:ok, server} = Supervisor.start_link([child], strategy: :one_for_one)
+    Process.unlink(server)
+    [{:listener, owner, _, _}] = Supervisor.which_children(server)
+    [holder, fence] = for _ <- 1..2, do: elem(Agent.start(fn -> nil end), 1)
+    pids = [server, owner, holder, fence]
     on_exit(fn -> Enum.each(pids, &Process.exit(&1, :kill)) end)
-    mons = Map.new(pids, &{Process.monitor(&1), &1})
-    l = %Listener{server: server, holder: holder, fence: fence, port: 4433, monitors: mons}
+    l = listener(pids, Map.new(pids, &{Process.monitor(&1), &1}))
 
     comp_stop = fn _comp ->
-      send(me, {:listener_gone, not Enum.any?([server, holder], &Process.alive?/1)})
+      send(me, {:listener_gone, not Enum.any?([server, owner, holder], &Process.alive?/1)})
       :ok
     end
 
-    {ctx, io} = opened(%{bind: {:ok, l}, comp_stop: comp_stop})
+    close_serving = fn ->
+      send(me, {:listener_up, Process.alive?(server)})
+      :ok
+    end
+
+    base = %{rehearsal_bind: {:ok, l}, comp_stop: comp_stop, close_serving: close_serving}
+    {ctx, io} = opened(v2(Map.merge(base, over)))
     assert ctx.listener === l
     {ctx, io}
   end
@@ -1060,30 +1455,51 @@ defmodule RouteStore.ForegroundTest do
   test "listener: ready says bound; a stop ends the listener, then composition, then store" do
     {ctx, io} = opened_with_listener()
     assert {:publish, ready} = F.ready_decision(ctx, io)
-    assert %{listener: "bound", serving: "not_authorized"} = ready
+    assert %{listener: "bound", listener_port: 4433, serving: "synthetic_rehearsal"} = ready
     _ = calls()
 
     send(self(), {:stop, :sigterm})
     assert {:exit, 0, [{:stdout, %{event: "stopped", store: "closed"}}]} = F.await(ctx, io)
-    assert calls() == @teardown
+    assert calls() == @v2_teardown
+    # The admission ended before the listener's stop, and that before the composition's.
+    assert_received {:listener_up, true}
     assert_received {:listener_gone, true}
     # The stop leaves the runner-loss fence to the halt that follows.
     assert Process.alive?(ctx.listener.fence)
   end
 
-  test "listener: its exit or its fence's, before or after ready, tears down once, internal" do
-    for decide <- [&F.ready_decision/2, &F.await/2], part <- [:server, :fence] do
+  test "listener: the loss of any part, before or after ready, tears down once, internal" do
+    # :socket_owner alone: its supervisor is still alive when the decision is made.
+    for decide <- [&F.ready_decision/2, &F.await/2],
+        part <- [:server, :socket_owner, :holder, :fence] do
       {ctx, io} = opened_with_listener()
       pid = Map.fetch!(ctx.listener, part)
-      ref = Process.monitor(pid)
+      # The socket's owner ends with its supervisor.
+      ends = if part == :server, do: [pid, ctx.listener.socket_owner], else: [pid]
+      refs = for p <- ends, do: {Process.monitor(p), p}
       Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      for {ref, p} <- refs, do: assert_receive({:DOWN, ^ref, :process, ^p, :killed})
+      if part == :socket_owner, do: assert(Process.alive?(ctx.listener.server))
       _ = calls()
 
       assert decide.(ctx, io) == {:exit, 1, @internal}
-      assert Enum.take(calls(), -2) == @teardown
+      assert Enum.take(calls(), -3) == @v2_teardown
       assert_received {:listener_gone, true}
     end
+  end
+
+  test "listener: a failed listener stop never reports stopped" do
+    {ctx, io} = opened_with_listener()
+    # Dead before the stop reaches it; without its monitor, only the stop can tell.
+    holder = ctx.listener.holder
+    ref = Process.monitor(holder)
+    Process.exit(holder, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^holder, :killed}
+    ctx = %{ctx | listener: %{ctx.listener | monitors: %{}}}
+    _ = calls()
+    send(self(), {:stop, :sigterm})
+    assert F.await(ctx, io) == {:exit, 1, @internal}
+    assert calls() == @v2_teardown
   end
 
   test "listener: a lost store stops the listener, then the composition; no close" do
@@ -1091,11 +1507,11 @@ defmodule RouteStore.ForegroundTest do
     _ = calls()
     send(self(), {:DOWN, ctx.ref, :process, ctx.pid, :killed})
     assert F.await(ctx, io) == {:exit, 1, [{:stdout, %{event: "store_down", reason: "exited"}}]}
-    assert calls() == [:comp_stop]
+    assert calls() == [:close_serving, :comp_stop]
     assert_received {:listener_gone, true}
   end
 
-  ## material handoff (step 7 -> bind step 13c only) ------------------------------------
+  ## material handoff (step 7 -> bind step 13c only; v2's is tested above) ---------------
 
   # A bind step that reports the term it was given, then returns result.
   defp bind_reporting(result) do
