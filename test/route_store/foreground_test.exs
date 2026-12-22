@@ -47,7 +47,6 @@ defmodule RouteStore.ForegroundTest do
   defp comp(mons \\ %{}) do
     %Composition{
       instance: self(),
-      authority: self(),
       receipts: self(),
       tree: :fake_pins,
       http: :fake_http,

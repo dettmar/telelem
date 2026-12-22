@@ -40,9 +40,12 @@
 #      rollback (`held late write ok`). In the artifact the VM halts with exit 1
 #      right after the internal output instead.
 #   5. loss: the same open and composition under TMP/loss, published ("ready"
-#      decision), then the pinned authority is killed. RouteStore.Foreground.await/2
+#      decision), then the authority is killed as often as its instance restarts it.
+#      Each time a successor must come up, and after the last the composition is still
+#      live by a second final decision (`authority successor ok`). Then the last
+#      successor is killed. RouteStore.Foreground.await/2
 #      (the loop's decision) must give exactly the fixed internal output (exit 1); the
-#      instance must be gone with no successor incarnation announced, every other
+#      instance must be gone with no further incarnation announced, every other
 #      composition pid stopped, the store closed (DOWN :normal) and reopenable, and
 #      nothing left in this process's mailbox or links (`loss internal ok`).
 #
@@ -57,6 +60,7 @@ defmodule RouteStore.ForegroundStopChild do
 
   alias RouteStore.Foreground, as: F
   alias RouteStore.Foreground.Composition
+  alias Telelem.Instance
   alias Telelem.Ops.{FileStore, PlanDigest}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
@@ -220,12 +224,24 @@ defmodule RouteStore.ForegroundStopChild do
     c = composed(ctx, "loss")
     check(match?({:publish, %{event: "ready"}}, F.ready_decision(ctx, io)), "loss_ready")
 
-    # A successor authority would announce {:authority_up, pid, 2} to subscribers.
-    table = GenServer.call(c.authority, :table)
-    true = Telelem.Instance.Directory.subscribe(table, self())
-    imon = Process.monitor(c.instance)
-    Process.exit(c.authority, :kill)
+    # An authority announces itself to subscribers: {:fenced, inc, _}, {:authority_up, pid, inc}.
+    inst = c.http.primary.authority
+    :ok = Instance.subscribe(inst)
 
+    last =
+      Enum.reduce(1..Composition.authority_restarts(), Instance.authority(inst), fn n, auth ->
+        Process.exit(auth, :kill)
+        successor = authority_up(n + 1)
+        check(is_pid(successor), "loss_successor")
+        successor
+      end)
+
+    check(match?({:publish, %{event: "ready"}}, F.ready_decision(ctx, io)), "loss_still_live")
+    check(mailbox() == [], "loss_successor_mailbox")
+    say("authority successor ok")
+
+    imon = Process.monitor(c.instance)
+    Process.exit(last, :kill)
     check(F.await(ctx, io) == {:exit, 1, @internal}, "loss_decision")
 
     check(
@@ -239,7 +255,7 @@ defmodule RouteStore.ForegroundStopChild do
 
     check(
       receive do
-        {:telelem_admission, _, {:authority_up, _, _}} -> false
+        {:telelem_admission, _, _} -> false
       after
         0 -> true
       end,
@@ -253,10 +269,20 @@ defmodule RouteStore.ForegroundStopChild do
     check(mailbox() == [], "loss_mailbox")
   end
 
+  # The authority of this incarnation, once it announced itself; else nil.
+  defp authority_up(inc) do
+    receive do
+      {:telelem_admission, _, {:fenced, ^inc, _}} -> authority_up(inc)
+      {:telelem_admission, _, {:authority_up, pid, ^inc}} -> pid
+    after
+      @wait_ms -> nil
+    end
+  end
+
   # The ctx holds a started composition over exactly the opened store.
   defp composed(%{comp: %Composition{} = c, pid: store}, step) do
     pins = Map.values(c.monitors)
-    check(length(pins) == 6 and Enum.all?(pins, &Process.alive?/1), step <> "_comp_alive")
+    check(length(pins) == 5 and Enum.all?(pins, &Process.alive?/1), step <> "_comp_alive")
     check(c.http.primary.ingress.context.store == {FileStore, store}, step <> "_comp_store")
     check(Process.info(self(), :trap_exit) == {:trap_exit, false}, step <> "_trap_exit")
     {:links, links} = Process.info(self(), :links)

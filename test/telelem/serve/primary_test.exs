@@ -42,7 +42,7 @@ defmodule Telelem.Serve.PrimaryTest do
   alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
-  alias Telelem.Serve.{Ingress, Primary, Tree}
+  alias Telelem.Serve.{CoordinatorStart, Ingress, Primary, Tree}
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.{Limits, OwnerGuard}
@@ -158,6 +158,22 @@ defmodule Telelem.Serve.PrimaryTest do
 
     for {opts, field} <- bad do
       assert Primary.config(opts) == {:error, {:invalid, field}}, inspect(field)
+    end
+
+    # An instance handle is kept as it is. It must be a live instance's own.
+    assert {:ok, %{authority: kept}} = Primary.config(Keyword.put(good, :authority, ctx.inst))
+    assert kept == ctx.inst
+    other = :ets.new(:not_the_instance, [:public])
+
+    for forged <- [
+          %{ctx.inst | sup: idle()},
+          %{ctx.inst | sup: ctx.root},
+          %{ctx.inst | sup: dead},
+          %{ctx.inst | table: other},
+          %{ctx.inst | table: nil}
+        ] do
+      assert Primary.config(Keyword.put(good, :authority, forged)) ==
+               {:error, {:invalid, :authority}}
     end
 
     assert Primary.config(Map.put(Map.new(good), :extra, 1)) == {:error, {:invalid, :extra}}
@@ -320,6 +336,112 @@ defmodule Telelem.Serve.PrimaryTest do
     :trace.session_destroy(session)
     :ok = :sys.resume(ctx.auth)
     assert_receive {:telelem_handoff, ^h, {:closed, _}}, @t
+  end
+
+  # ── authority successor ─────────────────────────────────────────────────
+
+  # A killed authority is reported by its supervisor; keep it out of the output.
+  @tag :capture_log
+  test "instance handle: each request keeps the authority it started with; a later one pins the successor; a configured pid never does",
+       ctx do
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :authority, ctx.inst))
+    {:ok, pinned} = Primary.config(cfg_opts(ctx))
+    :ok = :sys.suspend(ctx.auth)
+    assert {:ok, %Handle{handoff: h1, owner: o1}} = Primary.start(cfg, @auth, reader(@body))
+    await_reserve!(ctx.auth, h1, o1)
+    assert :sys.get_state(h1).authority == ctx.auth
+
+    # It dies with the reservation unanswered: the request ends with it.
+    first = ctx.auth
+    m = Process.monitor(first)
+    Process.exit(first, :kill)
+    assert_receive {:DOWN, ^m, :process, ^first, :killed}, @t
+    assert_receive {:telelem_handoff, ^h1, {:failed, {:authority_down, :killed}}}, @t
+    assert_receive {:telelem_handoff, ^h1, {:closed, %{authority: :lost}}}, @t
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+
+    # The same config, a new request: the successor, and only this request there.
+    :ok = :sys.suspend(second)
+    assert {:ok, %Handle{handoff: h2, owner: o2}} = Primary.start(cfg, @auth, reader(@body))
+    assert :sys.get_state(h2).authority == second
+    await_reserve!(second, h2, o2)
+    assert [_] = for({:"$gen_call", _, {:reserve, _, _, _}} = r <- mailbox(second), do: r)
+    :ok = :sys.resume(second)
+    assert_receive {:telelem_handoff, ^h2, {:failed, :admission_refused}}, @t
+
+    # Control: the pid config still names the dead authority.
+    assert {:error, {:coordinator, {:not_sent, {:start_refused, _}}, _}} =
+             Primary.start(pinned, @auth, reader(@body))
+  end
+
+  @tag :capture_log
+  test "instance handle: a request whose body read spans the authority's death and the successor's start keeps the dead one",
+       ctx do
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :authority, ctx.inst))
+    first = ctx.auth
+    rd = held_reader()
+    r = requester!(fn -> Primary.start(cfg, @auth, rd) end)
+    # Ingress has authenticated and prepared the route; the request is in its body read.
+    assert_receive {:reading, ^r}, @t
+
+    session = :trace.session_create(:serve_primary_pin, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    {:module, _} = Code.ensure_loaded(CoordinatorStart)
+    1 = :trace.function(session, {CoordinatorStart, :start, 3}, true, [])
+    1 = :trace.process(session, r, true, [:call])
+
+    Process.exit(first, :kill)
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+    assert Instance.authority(ctx.inst) == second
+    send(r, :body)
+
+    # Positive: the one coordinator start names the authority of the request's entry.
+    assert_receive {:trace, ^r, :call, {CoordinatorStart, :start, [_, _, opts]}}, @t
+    assert opts[:admission_authority] == first
+
+    assert_receive {:result, ^r, res}, @t
+
+    assert {:error, {:coordinator, {:not_sent, {:start_refused, _}}, failure}} = res
+    assert %{handoff: nil, activation: :not_sent, go: :not_sent} = failure
+    # So no coordinator, guard or receipt exists, and the successor has no grant.
+    nothing_started!(%{ctx | auth: second})
+  end
+
+  @tag :capture_log
+  test "instance handle: with no authority at entry a request is refused, also if a successor comes up meanwhile; ingress and preflight errors come first",
+       ctx do
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :authority, ctx.inst))
+    first = ctx.auth
+    m = Process.monitor(first)
+
+    # The held supervisor cannot start the successor yet.
+    :ok = :sys.suspend(ctx.inst.sup)
+    Process.exit(first, :kill)
+    assert_receive {:DOWN, ^m, :process, ^first, :killed}, @t
+    assert Primary.start(cfg, @auth, reader(@body)) == {:error, :authority_unavailable}
+
+    # Entered now, still in its body read when the successor comes up: not read again.
+    rd = held_reader()
+    r = requester!(fn -> Primary.start(cfg, @auth, rd) end)
+    assert_receive {:reading, ^r}, @t
+    :ok = :sys.resume(ctx.inst.sup)
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+    send(r, :body)
+    assert_receive {:result, ^r, {:error, :authority_unavailable}}, @t
+    nothing_started!(%{ctx | auth: second})
+
+    # The instance is gone: the same answer, for good.
+    :ok = stop_supervised(:serve_primary_gw)
+    assert Primary.start(cfg, @auth, reader(@body)) == {:error, :authority_unavailable}
+
+    # An earlier step's error is still the answer.
+    {:ok, denying} = Ingress.config(ingress_opts(ctx, authenticate: fn _ -> :error end))
+
+    assert Primary.start(%{cfg | ingress: denying}, @auth, reader(@body)) ==
+             {:error, {:ingress, :unauthenticated}}
+
+    small = %{cfg | limits: Limits.new(max_request_body: 8)}
+    assert Primary.start(small, @auth, reader(@body)) == {:error, {:preflight, :upstream}}
   end
 
   # ── stale pins, ordinary preflight and startup failures ─────────────────
@@ -776,6 +898,16 @@ defmodule Telelem.Serve.PrimaryTest do
     fn max, remaining ->
       send(me, {:read_body, max, remaining})
       {:ok, body}
+    end
+  end
+
+  # A body reader that reports its process and waits for :body.
+  defp held_reader do
+    test = self()
+
+    fn _max, _remaining ->
+      send(test, {:reading, self()})
+      receive do: (:body -> {:ok, @body})
     end
   end
 

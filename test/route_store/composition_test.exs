@@ -7,8 +7,8 @@ defmodule RouteStore.CompositionTest do
   `Telelem.Ops.FileStore` (provisioned under the test's tmp dir), a spool-free
   `Telelem.Instance`, a `Telelem.Receipts.Store`, a `Telelem.Serve.Tree` and the
   real `Primary`/`Ingress`/`HTTP` configuration. Listener-free: no socket, no
-  listener, no dial; only C7 runs requests through `Telelem.Serve.HTTP`, on Plug's
-  test adapter.
+  listener, no dial; only C7 and C9 run requests through `Telelem.Serve.HTTP`, on
+  Plug's test adapter.
 
     * C1 positive: the exact pins, the retained bindings (the same term), the
       exact store in the ops context, deny-all authentication, no link to the
@@ -16,9 +16,10 @@ defmodule RouteStore.CompositionTest do
       no file written.
     * C2 stop: bounded, every pinned pid dead, mailbox empty, the FileStore left
       open (the foreground closes it separately).
-    * C3 loss, no restart: killing the authority, a tree branch, the receipts
-      store or the instance is seen by `lost?/1`; no successor authority, tree
-      branch or store appears; `stop/1` is `:error` and still stops the rest.
+    * C3 loss, no restart: killing a tree branch, the tree root, the receipts store
+      or the instance, or the authority once more than its instance restarts it, is
+      seen by `lost?/1`; nothing replaces it; `stop/1` is `:error` and still stops
+      the rest.
     * C4 partial start: a failure at every step stops exactly what was started,
       restores trap_exit and leaves no message or link.
     * C5 invalid spec: nothing is started.
@@ -32,6 +33,10 @@ defmodule RouteStore.CompositionTest do
       receipt, and a dispatch-only one is refused (403).
     * C8 attempts: a two-attempt fallback revision is prepared with its backup, a
       one-attempt revision with none, and the mixed forms are refused.
+    * C9 authority successor: an authority's exit is no loss. The successor released
+      the hold that was never dispatched, kept the dispatched one's unit, and refuses
+      both old grants; a request then gets 503 at admission. The earlier receipt is
+      still read, and the stop is `:ok`.
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -42,6 +47,7 @@ defmodule RouteStore.CompositionTest do
 
   alias RouteStore.Foreground.Composition, as: C
   alias Telelem.Admission.Authority
+  alias Telelem.Instance
   alias Telelem.Ops.{Context, FileStore}
   alias Telelem.Receipts.{Event, Producer, Store, Writer}
   alias Telelem.Route.Revision
@@ -115,29 +121,31 @@ defmodule RouteStore.CompositionTest do
 
     assert {:ok, %C{} = c} = C.start(spec(ctx))
 
-    # Exact pins, each alive and local; the authority is the instance's own child.
-    pins = [c.instance, c.authority, c.receipts, c.tree.root, c.tree.coordinators, c.tree.guards]
+    # Exact pins, each alive and local. The authority is the instance's own child, found
+    # through the handle, and is not one of them.
+    pins = [c.instance, c.receipts, c.tree.root, c.tree.coordinators, c.tree.guards]
     assert Enum.all?(pins, &(is_pid(&1) and node(&1) == node() and Process.alive?(&1)))
-    assert length(Enum.uniq(pins)) == 6
-    assert :proc_lib.translate_initial_call(c.authority) == {Authority, :init, 1}
+    assert length(Enum.uniq(pins)) == 5
+    authority = authority(c)
+    assert :proc_lib.translate_initial_call(authority) == {Authority, :init, 1}
 
-    assert [{:authority, a, :worker, _}, {:workers, _, :supervisor, _}] =
+    assert [{:authority, ^authority, :worker, _}, {:workers, _, :supervisor, _}] =
              c.instance |> Supervisor.which_children() |> List.keysort(0)
 
-    assert a == c.authority
     assert {:ok, %Pins{} = p} = Tree.resolve(c.tree.root)
     assert p == c.tree
     assert Enum.sort(Map.values(c.monitors)) == Enum.sort(pins)
 
-    # Spool-free authority, zero restarts.
-    snap = Authority.snapshot(c.authority)
+    # Spool-free authority.
+    snap = Authority.snapshot(authority)
     assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
     assert snap.incarnation == 1
 
     # Bounded sandbox receipts store at the contract ceilings, canonical producer.
     cfg = c.http.primary
-    assert %Primary.Config{authority: auth, store: rcpt, tree: tree, units: 1} = cfg
-    assert auth == c.authority and rcpt == c.receipts and tree == c.tree
+    assert %Primary.Config{authority: inst, store: rcpt, tree: tree, units: 1} = cfg
+    assert inst == Instance.handle(c.instance)
+    assert rcpt == c.receipts and tree == c.tree
 
     assert {:ok, %{mode: :sandbox, limits: %{max_pending: 256, max_retained: 1024}}} =
              Producer.binding(cfg.producer, c.receipts)
@@ -201,7 +209,6 @@ defmodule RouteStore.CompositionTest do
        ctx do
     # victim => the top-level component it belongs to.
     for {victim, top} <- [
-          authority: :instance,
           guards: :root,
           coordinators: :root,
           root: :root,
@@ -212,8 +219,8 @@ defmodule RouteStore.CompositionTest do
       kill!(victim_pid(c, victim))
       assert C.lost?(c), inspect(victim)
 
-      # No successor: the instance and the tree allow zero restarts, so a lost child
-      # takes its whole top-level component down; nothing replaces it.
+      # The tree allows zero restarts, so a lost branch takes the root down; nothing
+      # replaces it.
       await_dead!(victim_pid(c, top))
 
       assert C.stop(c) == :error, inspect(victim)
@@ -229,14 +236,21 @@ defmodule RouteStore.CompositionTest do
       assert Process.alive?(ctx.store)
     end
 
-    # The instance that lost its authority announced no successor incarnation (a
-    # restarted authority would send {:authority_up, pid, 2} to subscribers).
+    # One authority exit more than the limit, in quick succession: the instance ends,
+    # with no further successor.
     {:ok, c} = C.start(spec(ctx))
-    table = GenServer.call(c.authority, :table)
-    true = Telelem.Instance.Directory.subscribe(table, self())
-    kill!(c.authority)
+    :ok = Instance.subscribe(c.http.primary.authority)
+
+    last =
+      Enum.reduce(1..C.authority_restarts(), authority(c), fn n, auth ->
+        kill!(auth)
+        successor!(n + 1)
+      end)
+
+    refute C.lost?(c)
+    kill!(last)
     await_dead!(c.instance)
-    refute_received {:telelem_admission, _, {:authority_up, _, _}}
+    refute_received {:telelem_admission, _, _}
     assert C.lost?(c)
     assert C.stop(c) == :error
     Enum.each(Map.values(c.monitors), &await_dead!/1)
@@ -246,7 +260,7 @@ defmodule RouteStore.CompositionTest do
   test "C3b: lost?/1 never waits and touches no other message", ctx do
     {:ok, c} = C.start(spec(ctx))
     other = make_ref()
-    send(self(), {:DOWN, other, :process, c.authority, :normal})
+    send(self(), {:DOWN, other, :process, c.instance, :normal})
     send(self(), :noise)
     refute C.lost?(c)
     assert_received {:DOWN, ^other, :process, _, :normal}
@@ -516,7 +530,73 @@ defmodule RouteStore.CompositionTest do
     end
   end
 
+  test "C9: a successor authority frees the undispatched hold, keeps the dispatched unit and refuses old grants",
+       ctx do
+    {:ok, c} = C.start(spec(ctx, %{auth: bearer(@token)}))
+    :ok = Instance.subscribe(c.http.primary.authority)
+    seed!(c, @tenant, "rq-before")
+    owner = spawn(fn -> receive do: (:never -> :ok) end)
+    on_exit(fn -> Process.exit(owner, :kill) end)
+
+    # Reserved, never dispatched: released, so its slot and unit are free again.
+    first = authority(c)
+    {:ok, held} = Authority.reserve(first, "held", owner, 1)
+    kill!(first)
+    second = successor!(2)
+    assert authority(c) == second and second != first
+    assert Authority.snapshot(second).grants[held].state == :released
+    assert Authority.authorize(second, held) == {:error, :stale_incarnation}
+
+    # Dispatched: slot and unit stay held while its owner lives, then the unit alone.
+    {:ok, sent} = Authority.reserve(second, "sent", owner, 1)
+    {:ok, ^sent} = Authority.authorize(second, sent)
+    kill!(second)
+    third = successor!(3)
+    assert Authority.reserve(third, "more", owner, 1) == {:error, :no_slot}
+    kill!(owner)
+    assert_receive {:telelem_admission, _, {:owner_down, ^owner, [{^sent, {:ok, ^sent}}]}}, @t
+
+    for f <- [&Authority.authorize/2, &Authority.cancel/2],
+        do: assert(f.(third, sent) == {:error, :stale_incarnation})
+
+    # The budget is one unit, so an ordinary request is refused at admission, by a
+    # coordinator that ran (its receipt), and nothing is refunded for it.
+    assert {503, _} = post_chat(c.http)
+    assert %{receipts: 2} = Store.stats(c.receipts)
+    snap = Authority.snapshot(third)
+    assert %{active: 0, encumbered_units: 1, available_units: 0} = snap
+    assert Map.keys(snap.grants) |> Enum.sort() == Enum.sort([held, sent])
+    assert snap.grants[sent].state == :unresolved
+
+    # The receipts store outlived both; the composition lost nothing.
+    assert {200, _} = get_receipt(c.http, "rq-before", @token)
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+    refute Process.alive?(third)
+  end
+
   ## helpers
+
+  defp authority(c), do: Instance.authority(c.http.primary.authority)
+
+  # Waits for the successor of this incarnation (the test is subscribed); consumes both
+  # of its announcements.
+  defp successor!(incarnation) do
+    assert_receive {:telelem_admission, _, {:fenced, ^incarnation, _}}, @t
+    assert_receive {:telelem_admission, _, {:authority_up, pid, ^incarnation}}, @t
+    pid
+  end
+
+  # {status, body} of one chat request with the right token, on Plug's test adapter.
+  defp post_chat(http) do
+    conn =
+      Plug.Test.conn(:post, "/v1/chat/completions", "{}")
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+      |> Plug.Conn.put_req_header("content-length", "2")
+      |> HTTP.call(http)
+
+    {conn.status, conn.resp_body}
+  end
 
   # A second route store, provisioned with this attempt policy.
   defp route_store!(dir, attempts, fallback) do

@@ -22,7 +22,7 @@ defmodule Telelem.Serve.Primary.Config do
 
   @type t :: %__MODULE__{
           ingress: Telelem.Serve.Ingress.Config.t(),
-          authority: pid(),
+          authority: pid() | Telelem.Instance.t(),
           store: pid(),
           producer: Telelem.Receipts.Producer.t(),
           tree: Telelem.Serve.Tree.Pins.t(),
@@ -148,8 +148,12 @@ defmodule Telelem.Serve.Primary do
       `System.monotonic_time(:millisecond)` domain that `Handoff`,
       `CoordinatorStart`, `OwnerGuard` and `Upstream` use. Any other clock is
       `{:invalid, :ingress_clock}`.
-    * `:authority`: the pid of a live local `Telelem.Admission.Authority`
-      (checked by its initial call). Never re-resolved.
+    * `:authority`: one of two forms, both checked here:
+        * the pid of a live local `Telelem.Admission.Authority` (checked by its
+          initial call). Never re-resolved: once it exits, every later request
+          is refused;
+        * the `Telelem.Instance` handle of a live local instance whose current
+          authority passes the same check. See "Authority successor".
     * `:store`: the pid of a live local `Telelem.Receipts.Store` (initial call
       checked first). The producer handle is resolved here, once, with
       `Store.producer/1` (a 5 s `GenServer.call`: a busy store delays setup,
@@ -167,12 +171,44 @@ defmodule Telelem.Serve.Primary do
       in full per request by the payload preflight), `:coordinator_ms`,
       `:grace_ms` and `:activation_ms` (each `1..60_000`).
 
+  ## Authority successor (an instance handle only)
+
+  The instance supervisor may restart its authority. With a handle, `start/4`
+  reads the instance's current authority **once per request**, at its entry
+  (step 2, before Ingress and the body read), and pins that pid for the whole
+  request, its backup included. The request never moves to a successor, and
+  nothing here retries it. What the loss of its authority does depends on when
+  it happens:
+
+    * before the coordinator is active (for example during the body read): a
+      failed start (`{:coordinator, _, _}`), with no guard launched, nothing
+      sent upstream and no receipt;
+    * then, before terminal authorization: the coordinator ends the request as
+      failed or, after commit, incomplete (`:authority_down`);
+    * after terminal authorization: the outcome is still the marker write's.
+      A timely acknowledgement gives `:done`, anything else incomplete
+      (`Telelem.Handoff`, "Terminal authorization").
+
+  A later request pins the authority that is current then.
+
+  An authority is current only after it has fenced the ledger of the one before
+  it (`Telelem.Admission.Authority`): grants never dispatched are released, and
+  dispatched ones keep their units. So a successor dispatches no earlier grant,
+  and units spent on a dispatch stay spent. A request that enters while there
+  is no current authority (restarting, or the instance is gone) is refused with
+  `:authority_unavailable`, also if a successor comes up while it is prepared;
+  its Ingress and preflight errors still come first. The handle names one
+  instance life; it never leads to another instance.
+
   ## Order of `start/4` (each step only if every earlier one succeeded)
 
     1. The config **shape** is re-checked: local pids, a well-formed `Pins`
        with three distinct pids, bounded integers. No process is contacted
        and no liveness is checked; nothing is looked up or rebound.
-    2. `Ingress.prepare/3` runs **once**. Its deadline is the one system
+    2. The request's authority is pinned: one read of the instance's current
+       authority for a handle, with no wait; a configured pid is used as it is.
+       If there is none, that is reported only in step 4. Then
+       `Ingress.prepare/3` runs **once**. Its deadline is the one system
        deadline `D`.
     3. Preflight, before any process exists: `Handoff.receipt_meta/1`; the
        exact gated payload (`id: :primary`, the prepared body and target,
@@ -180,8 +216,9 @@ defmodule Telelem.Serve.Primary do
        `Upstream.validate_guarded!/1` with the caller standing in for the
        coordinator pid; the guard options. Only the coordinator pid differs
        in the real launch.
-    4. Clock reading `t1`: `t1 < D`, else `{:deadline_exceeded,
-       :before_coordinator}`. Then `S = min(t1 + coordinator_ms, D)`.
+    4. `:authority_unavailable` if step 2 found no authority; it is not read
+       again. Then clock reading `t1`: `t1 < D`, else `{:deadline_exceeded,
+       :before_coordinator}`, and `S = min(t1 + coordinator_ms, D)`.
     5. **One** `CoordinatorStart.start(pins.coordinators, S, opts)` with
        `admission_authority`, `terminal_deadline: D`, `coordinator_grant:
        {:one_primary, units}` (`{:refusal_backup, units}` for a plan with a
@@ -234,6 +271,7 @@ defmodule Telelem.Serve.Primary do
   | `{:invalid, :opts}` | nothing (bad `start/4` options) |
   | `{:ingress, Ingress.reason()}` | nothing |
   | `{:preflight, :receipt_meta \\| :upstream \\| :guard}` | nothing |
+  | `:authority_unavailable` | nothing |
   | `{:deadline_exceeded, :before_coordinator}` | nothing |
   | `{:coordinator, {:not_sent, CoordinatorStart.not_sent()}, failure}` | no activation submitted |
   | `{:coordinator, {:refused, atom}, failure}` | a coordinator that refused (it stops) |
@@ -296,7 +334,7 @@ defmodule Telelem.Serve.Primary do
   """
 
   alias Telelem.Admission.Authority
-  alias Telelem.Handoff
+  alias Telelem.{Handoff, Instance}
   alias Telelem.Receipts.{Producer, Store}
   alias Telelem.Sandbox.VerifiedTarget
   alias Telelem.Serve.{CoordinatorStart, Ingress, Tree}
@@ -344,6 +382,7 @@ defmodule Telelem.Serve.Primary do
           | {:invalid, :opts}
           | {:ingress, Ingress.reason()}
           | {:preflight, :receipt_meta | :upstream | :guard}
+          | :authority_unavailable
           | {:deadline_exceeded, :before_coordinator}
           | {:coordinator,
              {:not_sent, CoordinatorStart.not_sent()}
@@ -366,7 +405,7 @@ defmodule Telelem.Serve.Primary do
     with :ok <- only_keys(opts),
          {:ok, ingress} <- req(opts, :ingress, &match?(%Ingress.Config{}, &1)),
          :ok <- check(system_clock?(ingress), :ingress_clock),
-         {:ok, auth} <- req(opts, :authority, &authority?/1),
+         {:ok, auth} <- req(opts, :authority, &(authority?(&1) or instance?(&1))),
          {:ok, store} <- req(opts, :store, &receipts_store?/1),
          {:ok, producer} <- canonical_producer(store),
          {:ok, root} <- req(opts, :tree, &local_pid?/1),
@@ -439,6 +478,10 @@ defmodule Telelem.Serve.Primary do
   def start(_cfg, _auth_input, _body_reader, _opts), do: {:error, :invalid_config}
 
   defp run(cfg, auth_input, body_reader, roles) do
+    # Read before Ingress, whose body read may block across an authority's death:
+    # the request must not reach a successor. Its error comes after Ingress's.
+    pinned = pin_authority(cfg)
+
     with {:ok, %Prepared{} = p} <- prepare(cfg, auth_input, body_reader),
          {:ok, meta} <- receipt_meta(p),
          d = p.deadline_ms,
@@ -446,6 +489,7 @@ defmodule Telelem.Serve.Primary do
            preflight_payload(cfg, p, d, roles, {:primary, meta.deployment_id, p.target}),
          {:ok, backup} <- preflight_backup(cfg, p, d, roles, meta),
          {:ok, guard_opts} <- preflight_guard(cfg, roles),
+         {:ok, cfg} <- pinned,
          {:ok, t1} <- before_coordinator(d) do
       s = min(t1 + cfg.coordinator_ms, d)
       id = p.gateway_id
@@ -525,6 +569,16 @@ defmodule Telelem.Serve.Primary do
          ]},
       else: {:error, {:preflight, :guard}}
   end
+
+  # The request's one authority: the returned config names exactly this pid.
+  defp pin_authority(%Config{authority: %Instance{} = inst} = cfg) do
+    case contained(fn -> Instance.authority(inst) end) do
+      {:returned, pid} -> {:ok, %{cfg | authority: pid}}
+      :failed -> {:error, :authority_unavailable}
+    end
+  end
+
+  defp pin_authority(%Config{} = cfg), do: {:ok, cfg}
 
   defp before_coordinator(d) do
     t1 = now()
@@ -702,11 +756,16 @@ defmodule Telelem.Serve.Primary do
     b = OwnerGuard.bounds()
 
     match?(%Ingress.Config{}, c.ingress) and system_clock?(c.ingress) and
-      Enum.all?([c.authority, c.store], &local_pid?/1) and pins_shape?(c.tree) and
+      authority_shape?(c.authority) and local_pid?(c.store) and pins_shape?(c.tree) and
       match?(%Producer{}, c.producer) and in_range?(c.units, @max_units) and
       match?(%Limits{}, c.limits) and in_range?(c.coordinator_ms, @max_coordinator_ms) and
       in_range?(c.grace_ms, b.grace_ms) and in_range?(c.activation_ms, b.activation_ms)
   end
+
+  defp authority_shape?(%Instance{sup: sup, table: table}),
+    do: local_pid?(sup) and is_reference(table)
+
+  defp authority_shape?(pid), do: local_pid?(pid)
 
   defp pins_shape?(%Pins{root: r, coordinators: c, guards: g}),
     do: Enum.all?([r, c, g], &local_pid?/1) and length(Enum.uniq([r, c, g])) == 3
@@ -718,6 +777,20 @@ defmodule Telelem.Serve.Primary do
 
   defp authority?(pid),
     do: live_local?(pid) and initial_call(pid) == {Authority, :init, 1}
+
+  # A live local instance that owns exactly the handle's table, and whose
+  # current authority is one.
+  defp instance?(%Instance{sup: sup, table: table} = inst) do
+    ok =
+      contained(fn ->
+        live_local?(sup) and initial_call(sup) == {:supervisor, Instance, 1} and
+          :ets.info(table, :owner) == sup and authority?(Instance.authority(inst))
+      end)
+
+    ok == {:returned, true}
+  end
+
+  defp instance?(_), do: false
 
   # Checked before `Store.producer/1` is called, so an arbitrary pid is
   # refused without a call. The binding check is what accepts the store.

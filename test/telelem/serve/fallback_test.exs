@@ -1,7 +1,7 @@
 defmodule Telelem.Serve.FallbackTest.Upstream do
   @moduledoc false
   # A complete valid stream of the given events for every request, reported to
-  # the test with the port it arrived on.
+  # the test with the port it arrived on. At `:hold` it stops sending, for good.
   import Plug.Conn
 
   def init(opts), do: opts
@@ -11,11 +11,15 @@ defmodule Telelem.Serve.FallbackTest.Upstream do
     send(test, {:upstream_request, get_sock_data(conn).port, body})
     conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
 
-    Enum.reduce_while(events, conn, fn ev, conn ->
-      case chunk(conn, ev) do
-        {:ok, conn} -> {:cont, conn}
-        {:error, _} -> {:halt, conn}
-      end
+    Enum.reduce_while(events, conn, fn
+      :hold, conn ->
+        receive do: (:never -> {:halt, conn})
+
+      ev, conn ->
+        case chunk(conn, ev) do
+          {:ok, conn} -> {:cont, conn}
+          {:error, _} -> {:halt, conn}
+        end
     end)
   end
 end
@@ -101,13 +105,15 @@ defmodule Telelem.Serve.FallbackTest do
         reserve_ttl: nil
       })
 
-    auth = isup |> Instance.handle() |> Instance.authority()
+    inst = Instance.handle(isup)
+    auth = Instance.authority(inst)
     root = start_supervised!({Tree, []}, id: :tree, restart: :temporary)
     {:ok, pins} = Tree.resolve(root)
     on_exit(fn -> resume(pins.guards) end)
 
     %{
       dir: dir,
+      inst: inst,
       auth: auth,
       root: root,
       pins: pins,
@@ -317,6 +323,72 @@ defmodule Telelem.Serve.FallbackTest do
     assert [{OwnerGuard, :start}, {Handoff, :submit_cancel}] = calls(c.tr, c.r)
   end
 
+  # ── authority successor ─────────────────────────────────────────────────
+
+  @tag :capture_log
+  test "authority loss after commit: incomplete, no backup; the successor keeps the units, so the next request is refused",
+       ctx do
+    a = serving_port!(ctx, [event(1), :hold])
+    cfg = cfg!(ctx, %{"a" => a, "b" => refusing_port()}, authority: ctx.inst)
+    :ok = Instance.subscribe(ctx.inst)
+    r = requester!()
+    tr = trace!(r)
+    go(r, run(cfg))
+    assert_receive {:chunk, _}, @io
+    Process.exit(ctx.auth, :kill)
+
+    assert_receive {:result, ^r, {:aborted, {:outcome, {:incomplete, :authority_down}}, ev, _}},
+                   @t
+
+    assert %{chunks: 1, terminal: :none} = ev
+    assert [{OwnerGuard, :start}] = calls(tr, r)
+
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:dispatch, 1, "a", :none, :possible},
+             {:commit, 1, "a", :none, :possible},
+             {:authority_down, 0, :none, :none, :possible},
+             {:terminal, 0, :none, :incomplete, :possible}
+           ] = events!(ctx, ev.request_id)
+
+    # The slot is free once the attempt's owner is gone; its units are not.
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+    assert_receive {:telelem_admission, _, {:owner_down, _, [{gid, {:ok, gid}}]}}, @io
+    r = requester!()
+    go(r, run(cfg))
+
+    assert_receive {:result, ^r, {:no_write, {:outcome, {:failed, :admission_refused}}, _, _}},
+                   @io
+
+    snap = Authority.snapshot(second)
+    assert %{active: 0, encumbered_units: @units, spent_units: 0, available_units: 0} = snap
+    assert [{^gid, %{state: :unresolved}}] = Map.to_list(snap.grants)
+
+    # One request ever reached the deployment.
+    assert_received {:upstream_request, ^a, _}
+    refute_received {:upstream_request, _, _}
+  end
+
+  @tag :capture_log
+  test "a successor serves the next request, under its own grant, from a released hold", ctx do
+    a = serving_port!(ctx, [event(1), stop(), @marker])
+    cfg = cfg!(ctx, %{"a" => a}, authority: ctx.inst)
+    :ok = Instance.subscribe(ctx.inst)
+    # The one slot and all units, never dispatched.
+    {:ok, held} = Authority.reserve(ctx.auth, "held", self(), @units)
+    Process.exit(ctx.auth, :kill)
+    assert_receive {:telelem_admission, _, {:authority_up, second, 2}}, @t
+
+    r = requester!()
+    go(r, run(cfg))
+    assert_receive {:result, ^r, {:complete, _, _}}, @io
+    assert Authority.authorize(second, held) == {:error, :stale_incarnation}
+    grants = Authority.snapshot(second).grants
+    assert grants[held].state == :released
+    assert [{{_, 2, _}, %{state: state}}] = Map.to_list(Map.delete(grants, held))
+    assert state in [:dispatched, :unresolved]
+  end
+
   # ── requests ────────────────────────────────────────────────────────────
 
   defp run(cfg, client \\ :here) do
@@ -441,7 +513,7 @@ defmodule Telelem.Serve.FallbackTest do
     {:ok, cfg} =
       Primary.config(
         ingress: ingress,
-        authority: ctx.auth,
+        authority: Keyword.get(opts, :authority, ctx.auth),
         store: ctx.store,
         tree: ctx.root,
         units: @units,
