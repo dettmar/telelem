@@ -72,7 +72,14 @@ defmodule Telelem.Test.Serve.FirstRequestChild do
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
     {:ok, %{http: http} = comp} = Composition.start(spec)
 
-    plug_init = [primary: http.primary, path: http.path, requester: http.requester]
+    # Bandit runs HTTP.init/1 again, so these must name everything the composition chose.
+    plug_init = [
+      primary: http.primary,
+      path: http.path,
+      requester: http.requester,
+      receipts: http.receipts.prefix
+    ]
+
     :ok = Diagnostics.check()
     material = %{cert: cert, key: key}
     {:ok, listener} = Listener.start(material, {HTTP, plug_init}, 0, &Diagnostics.check/0)
