@@ -45,10 +45,12 @@
 #               material), for the caller's listener-disabled composition.
 #   inputs_with_auth/1  the same checks, and the only entry point that also accepts
 #               manifest v2: the four roles plus client_token_sha256, the SHA-256 of a
-#               client bearer token as 64 lowercase hex characters (never the token).
+#               client bearer token as 64 lowercase hex characters (never the token);
+#               and v3: v2 plus operator_token_sha256, the same for a second token, whose
+#               digest must differ from the client's.
 #               It returns the authentication choice as a separate fifth value. The
 #               artifact foreground calls it (RouteStore.Foreground, step 7); inputs/1
-#               (boot-validated) and inputs_with_material/1 refuse v2.
+#               (boot-validated) and inputs_with_material/1 refuse v2 and v3.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -95,6 +97,7 @@ defmodule RouteStore.BootCheck do
 
   @manifest_version "telelem.route_store.boot_manifest.v1"
   @manifest_version_v2 "telelem.route_store.boot_manifest.v2"
+  @manifest_version_v3 "telelem.route_store.boot_manifest.v3"
   @manifest_name "manifest.json"
   @manifest_max 4096
   @file_max 65_536
@@ -107,10 +110,13 @@ defmodule RouteStore.BootCheck do
     "downstream_key" => "downstream-key.pem"
   }
   @token_role "client_token_sha256"
+  @operator_role "operator_token_sha256"
+  @roles_v2 Map.put(@roles, @token_role, "client-token.sha256")
   # version => its exact roles. An entry point names the versions it accepts.
   @version_roles %{
     @manifest_version => @roles,
-    @manifest_version_v2 => Map.put(@roles, @token_role, "client-token.sha256")
+    @manifest_version_v2 => @roles_v2,
+    @manifest_version_v3 => Map.put(@roles_v2, @operator_role, "operator-token.sha256")
   }
   @manifest_keys MapSet.new(~w(version tenant_id store_root files))
   @entry_keys MapSet.new(~w(bytes sha256))
@@ -157,15 +163,16 @@ defmodule RouteStore.BootCheck do
             mount_propagation mount_rootfs_writable mount_app_set_mismatch mount_app_mode
             bad_manifest_digest_arg boot_dir_policy boot_dir_unsafe boot_dir_not_closed
             manifest_unreadable manifest_size manifest_digest_mismatch manifest_not_json
-            manifest_keys manifest_version manifest_tenant manifest_store_root
-            manifest_roles manifest_entry
+            manifest_duplicate_key manifest_keys manifest_version manifest_tenant
+            manifest_store_root manifest_roles manifest_entry
             file_unsafe file_unreadable file_changed file_mode file_size_mismatch
             file_digest_mismatch
             bootstrap_not_json bootstrap_tenant bootstrap_store_root bootstrap_ca_source
             bootstrap_rejected bootstrap_ca_not_pinned
             downstream_cert_invalid downstream_cert_is_ca downstream_key_invalid
             downstream_key_unsupported downstream_key_mismatch
-            client_token_digest_invalid)a
+            client_token_digest_invalid operator_token_digest_invalid
+            operator_token_not_separate)a
 
   @doc false
   def codes, do: @codes
@@ -384,13 +391,15 @@ defmodule RouteStore.BootCheck do
   end
 
   @doc """
-  `inputs_with_material/1`'s checks for a v1 or v2 manifest, returning
-  `{:ok, summary, material, bindings, auth}`. `auth` is `:deny_all` for v1 and
-  `{:bearer_sha256, digest}` for v2, where `digest` is the 32 raw bytes named by the
-  `client_token_sha256` role. The digest is in neither the summary nor the material.
+  `inputs_with_material/1`'s checks for a v1, v2 or v3 manifest, returning
+  `{:ok, summary, material, bindings, auth}`. `auth` is `:deny_all` for v1,
+  `{:bearer_sha256, client}` for v2 and `{:bearer_sha256, client, operator}` for v3, where
+  `client` and `operator` are the 32 raw bytes named by the `client_token_sha256` and
+  `operator_token_sha256` roles, never equal. No digest is in the summary or the material.
   Errors are the same `{:error, code}`.
   """
-  def inputs_with_auth(opts), do: verify(opts, [@manifest_version, @manifest_version_v2])
+  def inputs_with_auth(opts),
+    do: verify(opts, [@manifest_version, @manifest_version_v2, @manifest_version_v3])
 
   defp verify(opts, versions) do
     sb = Keyword.fetch!(opts, :sandbox_root)
@@ -450,7 +459,8 @@ defmodule RouteStore.BootCheck do
   defp manifest(bin, tenant, store, versions) do
     case JSON.decode(bin) do
       {:ok, %{} = m} ->
-        with :ok <- expect(keys(m) == @manifest_keys, :manifest_keys),
+        with :ok <- unique_keys(bin),
+             :ok <- expect(keys(m) == @manifest_keys, :manifest_keys),
              :ok <- expect(m["version"] in versions, :manifest_version),
              :ok <-
                expect(Id.valid?(m["tenant_id"]) and m["tenant_id"] == tenant, :manifest_tenant),
@@ -466,6 +476,20 @@ defmodule RouteStore.BootCheck do
       _ ->
         {:error, :manifest_not_json}
     end
+  end
+
+  # JSON.decode/1 silently keeps one of any repeated keys. The version selects the
+  # authentication, so a key repeated in any object of the manifest is refused before the
+  # version is read. Keys are compared decoded. bin is already known to be valid JSON.
+  defp unique_keys(bin) do
+    push = fn key, value, acc ->
+      if List.keymember?(acc, key, 0), do: throw(:duplicate_key), else: [{key, value} | acc]
+    end
+
+    _ = JSON.decode(bin, :ok, object_push: push)
+    :ok
+  catch
+    :throw, :duplicate_key -> {:error, :manifest_duplicate_key}
   end
 
   defp entry?(%{} = e) do
@@ -491,13 +515,24 @@ defmodule RouteStore.BootCheck do
     end)
   end
 
-  # v2's digest file is exactly 64 lowercase hex characters, with no newline.
+  # A digest file is exactly 64 lowercase hex characters, with no newline.
   defp auth(@manifest_version, _files), do: {:ok, :deny_all}
 
-  defp auth(@manifest_version_v2, %{@token_role => hex}) do
-    if hex64?(hex),
-      do: {:ok, {:bearer_sha256, Base.decode16!(hex, case: :lower)}},
-      else: {:error, :client_token_digest_invalid}
+  defp auth(@manifest_version_v2, files) do
+    with {:ok, client} <- digest(files[@token_role], :client_token_digest_invalid),
+         do: {:ok, {:bearer_sha256, client}}
+  end
+
+  # One token for both roles would give the client the operator's permissions.
+  defp auth(@manifest_version_v3, files) do
+    with {:ok, client} <- digest(files[@token_role], :client_token_digest_invalid),
+         {:ok, operator} <- digest(files[@operator_role], :operator_token_digest_invalid),
+         :ok <- expect(client != operator, :operator_token_not_separate),
+         do: {:ok, {:bearer_sha256, client, operator}}
+  end
+
+  defp digest(hex, code) do
+    if hex64?(hex), do: {:ok, Base.decode16!(hex, case: :lower)}, else: {:error, code}
   end
 
   # One open per file by this module: walk without symlinks, open raw, the handle must

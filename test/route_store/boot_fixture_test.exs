@@ -203,6 +203,26 @@ defmodule RouteStore.BootFixtureTest do
     )
   end
 
+  test "--operator-token-sha256: the v3 manifest, both roles and files", %{tmp_dir: d} do
+    [client, operator] = for t <- ["client", "operator"], do: hex(t)
+    args = ["--client-token-sha256", client, "--operator-token-sha256", operator]
+    out = generate(dir(d, "boot"), args)
+
+    assert ls(out) == Enum.sort(["client-token.sha256", "operator-token.sha256" | @v1_files])
+    assert_modes(out, ls(out))
+    assert File.read!(Path.join(out, "client-token.sha256")) == client
+    assert File.read!(Path.join(out, "operator-token.sha256")) == operator
+
+    assert_manifest(
+      out,
+      "telelem.route_store.boot_manifest.v3",
+      Map.merge(@v1_roles, %{
+        "client_token_sha256" => "client-token.sha256",
+        "operator_token_sha256" => "operator-token.sha256"
+      })
+    )
+  end
+
   # The fixture writes the container's paths (/sbx/...). Only those, and the manifest
   # entry of the one file that names them, are changed here; BootCheck needs real paths.
   test "BootCheck.inputs_with_auth/1 accepts the v2 output and returns the token's digest",
@@ -253,10 +273,13 @@ defmodule RouteStore.BootFixtureTest do
 
     good = hex("t")
     token = "--client-token-sha256"
+    operator = "--operator-token-sha256"
     usage = "bad arguments"
     apart = "--peer-dir must be apart from OUT_DIR"
     not_dir = "OUT_DIR and --peer-dir must be directories"
     not_hex = "--client-token-sha256 is not 64 lowercase hex characters"
+    operator_not_hex = "--operator-token-sha256 is not 64 lowercase hex characters"
+    needs_other = "--operator-token-sha256 needs a different --client-token-sha256"
 
     cases = [
       {usage, [out]},
@@ -277,7 +300,11 @@ defmodule RouteStore.BootFixtureTest do
       {not_dir, [out, "local", "--peer-dir", Path.join(d, "missing")]},
       {not_hex, [out, "local", token, String.duplicate("A", 64)]},
       {not_hex, [out, "local", token, binary_part(good, 0, 63)]},
-      {not_hex, [out, "local", token, good <> "\n"]}
+      {not_hex, [out, "local", token, good <> "\n"]},
+      {usage, [out, "local", token, good, operator, hex("o"), operator, hex("o")]},
+      {operator_not_hex, [out, "local", token, good, operator, String.duplicate("A", 64)]},
+      {needs_other, [out, "local", operator, good]},
+      {needs_other, [out, "local", token, good, operator, good]}
     ]
 
     cases

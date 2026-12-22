@@ -31,6 +31,8 @@ defmodule RouteStore.CompositionTest do
       another tenant's is the same 404 as a missing one. Two principals that only
       the test makes are the controls: the other tenant's reader does read that
       receipt, and a dispatch-only one is refused (403).
+    * C7b an operator digest: a second principal with exactly `:route_read` and
+      `:route_write`, and the operations route on. Without one that route is a 404.
     * C8 attempts: a two-attempt fallback revision is prepared with its backup, a
       one-attempt revision with none, and the mixed forms are refused.
     * C9 authority successor: an authority's exit is no loss. The successor released
@@ -116,7 +118,9 @@ defmodule RouteStore.CompositionTest do
         over
       )
 
-  defp bearer(token), do: {:bearer_sha256, :crypto.hash(:sha256, token)}
+  @operator_token "synthetic-operator-token-0001"
+  defp digest(token), do: :crypto.hash(:sha256, token)
+  defp bearer(token), do: {:bearer_sha256, digest(token)}
 
   test "C1: exact pins, retained bindings, exact store, deny-all, no link, nothing left", ctx do
     before = io_counts()
@@ -375,6 +379,8 @@ defmodule RouteStore.CompositionTest do
           spec(ctx, %{auth: {:bearer_sha256, String.duplicate("a", 64)}}),
           spec(ctx, %{auth: {:bearer_sha256, binary_part(elem(bearer(@token), 1), 0, 31)}}),
           spec(ctx, %{auth: {:bearer_sha256, nil}}),
+          spec(ctx, %{auth: {:bearer_sha256, digest(@token), nil}}),
+          spec(ctx, %{auth: {:bearer_sha256, digest(@token), digest(@token)}}),
           :nope
         ] do
       assert C.start(s, spy) == :error
@@ -506,6 +512,46 @@ defmodule RouteStore.CompositionTest do
     assert C.stop(c) == :ok
   end
 
+  test "C7b: an operator digest adds one principal, route read and write only, and the route",
+       ctx do
+    # v1's and v2's choices: no operations route, whoever asks.
+    for auth <- [:deny_all, bearer(@token)] do
+      {:ok, c} = C.start(spec(ctx, %{auth: auth}))
+      assert c.http.ops == nil
+
+      for verb <- ~w(plan apply read), token <- [@token, @operator_token] do
+        assert {404, ~s({"error":"not_found"})} = post_ops(c.http, verb, token)
+      end
+
+      assert C.stop(c) == :ok
+    end
+
+    auth = {:bearer_sha256, digest(@token), digest(@operator_token)}
+    {:ok, c} = C.start(spec(ctx, %{auth: auth}))
+    assert c.http.ops == "/v1/ops"
+
+    for {token, subject, perms} <- [
+          {@token, "rehearsal-client", [:dispatch, :receipt_read]},
+          {@operator_token, "rehearsal-operator", [:route_read, :route_write]}
+        ] do
+      {:ok, want} = Principal.new(@tenant, subject, :sandbox, perms)
+      assert Ingress.authenticate(c.http.primary.ingress, "Bearer " <> token) == {:ok, want}
+    end
+
+    shown = inspect(c, limit: :infinity, printable_limit: :infinity)
+
+    for t <- [@token, @operator_token],
+        x <- [t, inspect(digest(t)), Base.encode16(digest(t), case: :lower)],
+        do: refute(shown =~ x)
+
+    # The operations read the composition's own store.
+    assert {200, body} = post_ops(c.http, "read", @operator_token)
+    assert %{"ok" => true, "effective_revision" => %{"rev" => 1}} = JSON.decode!(body)
+    assert {403, _} = post_ops(c.http, "read", @token)
+    assert {401, _} = post_ops(c.http, "read", @token <> "x")
+    assert C.stop(c) == :ok
+  end
+
   test "C8: a fallback revision gets its backup, a one-attempt revision none; mixed forms are refused",
        %{tmp_dir: dir} = ctx do
     # {max_attempts, fallback_on_refusal} => {backup, attempts}, or the refusal.
@@ -591,6 +637,19 @@ defmodule RouteStore.CompositionTest do
   end
 
   ## helpers
+
+  # {status, body} of one operation with a body that is valid for `read`.
+  defp post_ops(http, verb, token) do
+    body = JSON.encode!(%{route_id: @route})
+
+    conn =
+      Plug.Test.conn(:post, "/v1/ops/" <> verb, body)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> token)
+      |> Plug.Conn.put_req_header("content-length", Integer.to_string(byte_size(body)))
+      |> HTTP.call(http)
+
+    {conn.status, conn.resp_body}
+  end
 
   defp authority(c), do: Instance.authority(c.http.primary.authority)
 

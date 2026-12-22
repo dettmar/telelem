@@ -9,8 +9,8 @@ defmodule Telelem.Serve.Listener do
   full G3 gate, the very function that is the foreground's `io.gate`; only tests, whose VM
   is not the artifact, may pass `&Diagnostics.check/0`.
 
-  Only a valid v2 boot manifest selects that step, for a synthetic rehearsal on container
-  loopback; v1 keeps `no_bind/1`. A passing check does not authorize serving.
+  Only a valid v2 or v3 boot manifest selects that step, for a synthetic rehearsal on
+  container loopback; v1 keeps `no_bind/1`. A passing check does not authorize serving.
 
   **Runner-loss fence.** The listener and the holder are unlinked from the runner, so
   alone they would outlive a runner that dies without halting the VM. `start/4` therefore

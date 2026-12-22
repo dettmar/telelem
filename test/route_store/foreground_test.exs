@@ -42,6 +42,9 @@ defmodule RouteStore.ForegroundTest do
   # A v2 manifest's authentication choice: 32 bytes that are also a findable marker.
   @digest "SYNTHETIC-DIGEST-MARKER-32-BYTES"
   @bearer {:bearer_sha256, @digest}
+  # A v3 manifest's: the same client digest, and the operator's.
+  @operator_digest "SYNTHETIC-OPERATOR-MARKER-32-BYT"
+  @bearer_v3 {:bearer_sha256, @digest, @operator_digest}
 
   # A fake composition: no process behind it; monitors as given.
   defp comp(mons \\ %{}) do
@@ -932,6 +935,40 @@ defmodule RouteStore.ForegroundTest do
     refute Map.has_key?(v1_ready, :listener_port)
     refute JSON.encode!(ready) =~ "authorized"
     assert :binary.match(:erlang.term_to_binary({ctx, ready}), @digest) == :nomatch
+  end
+
+  test "v3: the same order and ready event as v2; both digests only to the composition" do
+    v2 = io(v2(%{}))
+    assert {:opened, v2_ctx} = F.sequence(v2)
+    _ = calls()
+
+    boot = {:ok, @summary, @material, @bindings, @bearer_v3}
+    io = io(v2(%{boot: boot, compose: compose_reporting({:ok, comp()})}))
+    assert {:opened, ctx} = F.sequence(io)
+    assert calls() == @v2_full
+    assert_received {:compose_spec, %{auth: @bearer_v3}}
+    assert ctx.ready == v2_ctx.ready
+
+    shown = :erlang.term_to_binary(ctx)
+    for d <- [@digest, @operator_digest], do: assert(:binary.match(shown, d) == :nomatch)
+
+    # The network check is v3's too.
+    refusal = {:refuse, [:network_not_loopback]}
+    assert {{:exit, 6, _}, seen} = refused(v2(%{boot: boot, loopback_only: refusal}))
+    refute :store_start in seen
+  end
+
+  test "v3: a choice with equal, short or non-binary digests is internal, before the store" do
+    for {c, o} <- [
+          {@digest, @digest},
+          {@digest, "short"},
+          {"short", @operator_digest},
+          {@digest, nil}
+        ] do
+      boot = {:ok, @summary, @material, @bindings, {:bearer_sha256, c, o}}
+      assert {{:exit, 1, @internal}, seen} = refused(v2(%{boot: boot}))
+      refute :store_start in seen
+    end
   end
 
   test "v2: anything but a bound listener tears down, internal; never ready" do
