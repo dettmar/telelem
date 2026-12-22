@@ -1,0 +1,205 @@
+# Run the sandbox gateway
+
+`scripts/telelem up --sandbox` starts the built gateway on this machine for a synthetic rehearsal. It keeps one route and two throwaway keys between runs.
+
+**Scope.** Use throwaway credentials and synthetic data only. The gateway listens on the loopback of its own container. That container has no other network and publishes no port, so clients must join its network, as shown below. `up` checks neither the data nor whether you may run it: each run needs its own authorization. A native crash may hand the gateway's memory to this host's crash handler, and trusted host users could observe the process.
+
+**Status.** The command is tested with a stand-in for Docker. This guide has not yet been followed from start to finish on a real gateway.
+
+You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). Run every command in one Bash shell, from a clean checkout.
+
+## 1. Build once
+
+Only the first two commands use the network.
+
+```sh
+scripts/setup
+(cd fixtures/wire && uv sync --locked)
+
+umask 077
+WORK=$HOME/telelem-sandbox; mkdir "$WORK"
+OUT=$WORK/artifact DIR=$WORK/sandbox
+IMG=$(docker image inspect --format '{{.Id}}' telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0)
+scripts/runtime/build --image-id "$IMG" --commit "$(git rev-parse HEAD)" --out "$OUT"
+SHA=...   # the "artifact identity" that the build printed
+```
+
+Stay on that commit: `up` refuses if `scripts/` or `lib/` differ from it. `scripts/runtime/README.md` explains the build and the optional `verify`.
+
+## 2. Start
+
+```sh
+LOG=$WORK/up-1.log
+scripts/telelem up --sandbox --dir "$DIR" --out "$OUT" --artifact-sha256 "$SHA" >"$LOG" &
+UP=$!
+```
+
+Wait until `$LOG` has a line with `"event":"ready"`. Nothing else means that the gateway is up, and `up` has no deadline of its own. Then set:
+
+```sh
+RUN=...    # the "this run" path that up printed
+NAME=$(sed -n 's/^container //p' "$RUN/launch")
+ID=$(docker container inspect --format '{{.Id}}' "$NAME")
+PORT=$(jq -r 'select(.event == "ready").listener_port' "$LOG")
+```
+
+| Path | Content |
+| --- | --- |
+| `$DIR/store` | The route store |
+| `$DIR/keys/client-token` | May send requests and read its own receipts. Every route operation is denied |
+| `$DIR/keys/operator-token` | May read and change the route, nothing else |
+| `$RUN/boot/fixture-ca.pem` | The CA to trust, for this run only |
+| `$RUN/peer` | CA, certificate and key for the two upstream lanes, for this run only |
+| `$RUN/launch` | Container name, pins and paths, for manual recovery |
+
+The first run creates `$DIR`, whose parent must be a directory that only you can use (mode 700, as `$WORK` is), and provisions route `chat`, revision 1: deployments `a` and `b`, `a` preferred, fallback on refusal, 5000 ms, two attempts. The gateway expects lane `a` on `127.0.0.1:18443` and lane `b` on `127.0.0.1:18444`, inside its own container network.
+
+## 3. Use it
+
+These helpers start short-lived containers in the gateway's network. The key goes in as a file or on standard input, never as an argument.
+
+```sh
+join() { docker run --rm --pull never --log-driver none --network "container:$ID" --read-only \
+  --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --workdir / \
+  --no-healthcheck --mount "type=bind,source=$RUN/boot/fixture-ca.pem,target=/ca.pem,readonly" "$@"; }
+
+PY=$(realpath "$(cd fixtures/wire && uv run --locked --offline python -c 'import sys; print(sys.base_prefix)')")
+wire() { join --mount "type=bind,source=$PY,target=/py,readonly" \
+  --mount "type=bind,source=$PWD/fixtures/wire/.venv/lib/python3.13/site-packages,target=/site,readonly" \
+  --mount "type=bind,source=$PWD/fixtures/wire/src,target=/src,readonly" \
+  --mount "type=bind,source=$RUN/peer,target=/peer,readonly" \
+  --mount "type=bind,source=$DIR/keys/client-token,target=/client-token,readonly" \
+  --entrypoint /usr/bin/env "$IMG" -i PATH=/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8 \
+  PYTHONPATH=/src:/site PYTHONPYCACHEPREFIX=/nonexistent /py/bin/python3.13 -B -s -P "$@"; }
+
+ops() { join --mount "type=bind,source=$PWD/scripts/telelem-ops,target=/telelem-ops,readonly" \
+  --mount "type=bind,source=$DIR/keys/operator-token,target=/operator-token,readonly" \
+  --entrypoint /telelem-ops "$IMG" --port "$PORT" --cacert /ca.pem --token-file /operator-token "$@"; }
+
+# web KEY_FILE PATH [curl options]
+web() { local key=$1 path=$2; shift 2
+  { printf 'Authorization: Bearer '; cat -- "$key"; echo; } |
+    join -i --entrypoint curl "$IMG" --disable --silent --show-error --http1.1 --noproxy '*' --max-time 30 \
+      --cacert /ca.pem --resolve "localhost:$PORT:127.0.0.1" --header @- "$@" "https://localhost:$PORT$path"; }
+```
+
+Clients must use the server name `localhost`; the gateway refuses the TLS handshake for any other name.
+
+### SDK request
+
+```sh
+wire -m telelem_wire.peer --trust-dir /peer --port a=18443 --port b=18444 \
+  --base-url "https://127.0.0.1:$PORT/v1" --token-file /client-token | tee "$WORK/peer.json" | jq .
+```
+
+This starts both lanes, sends one streamed request with the OpenAI SDK, and stops the lanes. `"ok": true` means that lane `a` answered. While `b` is preferred, the command exits 1 and `lanes` shows one request on `b`: its checks are written for `a`.
+
+To script a fault such as a refused lane `a`, or to use another client, keep the lanes up in the background instead (`fixtures/wire/README.md` lists the faults):
+
+```sh
+wire -m telelem_wire.cli serve --trust-dir /peer --port a=18443 --port b=18444 --fault a=refuse &
+web "$DIR/keys/client-token" /v1/chat/completions --include --no-buffer \
+  --header 'Content-Type: application/json' \
+  --data-raw '{"model":"telelem-wire-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+Send the request only after the lanes have printed their `telelem-wire/1` line. Stop them with `kill %N`, where `N` is their number in `jobs`.
+
+You can use your own upstream too. It must listen on those two addresses with the files in `$RUN/peer`.
+
+### Receipt
+
+```sh
+web "$DIR/keys/client-token" "/v1/receipts/$(jq -r '.sdk.x_telelem_rid[0]' "$WORK/peer.json")" | jq .
+```
+
+A streamed response carries its request ID in the `x-telelem-rid` header.
+
+### Route, from the CLI
+
+```sh
+ops read '{"route_id":"chat"}'
+ops plan '{"route_id":"chat","expected_rev":1,"preferred":"b"}'
+ops apply '{"route_id":"chat","expected_rev":1,"preferred":"b","plan_digest":"..."}'   # from the plan
+```
+
+`preferred` is the only setting that can change. A stale `expected_rev` gives `conflict`. If an apply ends without a clear answer, do not repeat it: read, then compare `last_plan_digest` with the digest you sent. `docs/m2a-contracts.md` §4 has the digest format and every result.
+
+### Route, over MCP
+
+```sh
+mcp() { local message
+  message=$(jq -cn --arg tool "$1" --argjson args "$2" '{jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: {name: $tool, arguments: $args, _meta: {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}}}}')
+  web "${KEY:-$DIR/keys/operator-token}" /v1/mcp --header 'Content-Type: application/json' \
+    --header 'Accept: application/json, text/event-stream' --header 'MCP-Protocol-Version: 2026-07-28' \
+    --header 'Mcp-Method: tools/call' --header "Mcp-Name: $1" --data-raw "$message"; }
+
+mcp read_route '{"route_id":"chat"}'
+mcp plan_route '{"route_id":"chat","expected_rev":1,"preferred":"b"}'
+KEY=$DIR/keys/client-token mcp read_route '{"route_id":"chat"}'   # denied
+```
+
+`apply_route` takes the same fields as `ops apply`. There is no UI in this version.
+
+## 4. Stop, and start again
+
+Finish every client first: a connection that is still open after one second turns an orderly stop into exit 1.
+
+```sh
+kill -TERM "$UP"; wait "$UP"; echo "exit $?"; tail -n 1 "$LOG"
+```
+
+An orderly stop is exit 0 and a last line with `"event":"stopped"` and `"store":"closed"`. Ctrl-C (SIGINT) promises nothing.
+
+To start again, repeat step 2 with a new `LOG`. The route and keys stay as they were; the certificates, port, container and `RUN` are new. Compare the route that both runs reported:
+
+```sh
+jq -c 'select(.event == "ready").record' "$WORK"/up-*.log
+```
+
+Certificates expire after seven days and the gateway does not check that at start, so do not reuse an old `RUN`. Old run directories hold throwaway private keys. `up` never removes them.
+
+## 5. If it does not start
+
+| Exit | Meaning |
+| --- | --- |
+| 2 | Refused before the gateway started; the message says why |
+| 3 | The store refused |
+| 5, 6 | A boot input or runtime check refused; `$LOG` or the terminal has the reason |
+| 75 | Another writer holds the store, usually another `up`. The route and keys are unchanged; only a new run directory was added |
+| other | See `scripts/route-store/launch` |
+
+**"Not a finished sandbox directory".** The first run was interrupted, or a file is missing or readable by others. `up` changes nothing there. Choose a new `--dir`.
+
+**No `ready`, or `up` was killed.** The container may still run and hold the store. Nothing cleans it up for you. Follow "boot-artifact manual recovery" in `scripts/route-store/launch`, using `$RUN/launch`. It acts only on the full container ID after you have checked that the container is yours. If `up` ended before it wrote `$RUN/launch`, look for the names `telelem-up-ID-provision` and `telelem-up-ID-inputs`, where `ID` ends the run directory's name.
+
+**Refused paths.** `--dir` and `--out` must be apart from each other, the checkout, and the product's production paths `/etc/telelem`, `/var/lib/telelem`, `/run/telelem` and `/run/secrets`.
+
+## 6. Start with an edited binding
+
+`up` always writes correct bindings. To test a missing or a disallowed one, stop the gateway, edit a copy of the last run's boot inputs, and start that copy directly:
+
+```sh
+EDIT='del(.fixture_targets.b)'                      # b has no binding
+# EDIT='.fixture_targets.b.host = "192.0.2.1"'      # b is outside loopback
+
+NEW=$WORK/boot-edited; cp -a "$RUN/boot" "$NEW"
+jq -cj "$EDIT" "$RUN/boot/bootstrap.json" >"$NEW/bootstrap.json"
+digest() { sha256sum <"$1" | cut -d' ' -f1; }
+jq -cj --argjson bytes "$(stat -c %s "$NEW/bootstrap.json")" --arg sha256 "$(digest "$NEW/bootstrap.json")" \
+  '.files.bootstrap = {bytes: $bytes, sha256: $sha256}' "$RUN/boot/manifest.json" >"$NEW/manifest.json"
+
+NAME=telelem-edited-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+LOG=$WORK/$NAME.log
+scripts/route-store/boot-artifact --store "$DIR/store" --boot "$NEW" --out "$OUT" --image-id "$IMG" \
+  --commit "$(git rev-parse HEAD)" --artifact-sha256 "$SHA" --boot-sha256 "$(digest "$NEW/manifest.json")" \
+  --tenant local --route chat --container-name "$NAME" >"$LOG" &
+UP=$!
+```
+
+- **Missing binding:** the gateway starts. `b` is not used, so a request fails if `a` refuses it. Set `ID` and `PORT` again as in step 2, without changing `NAME` or `RUN`: the certificates are still the ones in `$RUN`.
+- **Outside loopback:** the gateway does not start. It exits 5 with the reason `bootstrap_rejected`. Another loopback address is not refused, because the sandbox allows any loopback target that you enroll.
+
+Remove `$NEW` before you repeat this with another edit.
