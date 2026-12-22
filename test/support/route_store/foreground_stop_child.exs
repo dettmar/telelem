@@ -340,7 +340,7 @@ defmodule RouteStore.ForegroundStopChild do
       artifact_ok: ok,
       trusted_dir: ok,
       lock: fn -> {:ok, %{fd: 9, dev: 1, ino: 1}} end,
-      boot: fn -> {:ok, %{}, :no_material, b} end,
+      boot: fn -> {:ok, %{}, :no_material, b, :deny_all} end,
       pending_stop: &F.pending_stop/0,
       pending_down: &F.pending_down?/2,
       alive: &Process.alive?/1,

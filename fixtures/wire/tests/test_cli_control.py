@@ -2,12 +2,13 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 
-from telelem_wire import TOOL_FRAGMENT
+from telelem_wire import TOOL_FRAGMENT, certs
 from telelem_wire.client import run_stream, sdk_client
 
 
@@ -79,6 +80,43 @@ def test_serve_shutdown_endpoint():
     p, info = _serve()
     assert _call(info["control_url"], "POST", "/shutdown", {}) == (200, {"ok": True})
     assert p.wait(timeout=10) == 0
+
+
+def test_serve_fixed_ports_and_supplied_trust(tmp_path):
+    certs.generate(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with socket.socket() as s, socket.socket() as t:
+        s.bind(("127.0.0.1", 0))
+        t.bind(("127.0.0.1", 0))
+        pa, pb = s.getsockname()[1], t.getsockname()[1]
+    p, info = _serve("--port", f"a={pa}", "--port", f"b={pb}", "--trust-dir", str(tmp_path))
+    try:
+        assert (info["lanes"]["a"]["port"], info["lanes"]["b"]["port"]) == (pa, pb)
+        assert info["env"]["TELELEM_WIRE_LANE_B_PORT"] == str(pb)
+        assert info["ca_file"] == str(tmp_path / "ca.pem") and info["state_dir"] is None
+        r = run_stream(sdk_client(info["lanes"]["b"]["base_url"], info["ca_file"]))
+        assert r["finish_reason"] == "stop"
+    finally:
+        p.stdin.close()
+        assert p.wait(timeout=10) == 0
+    assert {q.name: q.read_bytes() for q in tmp_path.iterdir()} == before
+
+
+def test_serve_occupied_port_exits_without_ready_line():
+    with socket.create_server(("127.0.0.1", 0)) as occupant:
+        port = occupant.getsockname()[1]
+        out = subprocess.run([sys.executable, "-m", "telelem_wire.cli", "serve", "--exit-on-stdin-eof",
+                              "--port", f"a={port}"],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1 and out.stdout == ""
+    assert f"lane 'a' could not bind 127.0.0.1 port {port}" in out.stderr
+
+
+def test_serve_rejects_bad_port_and_mixed_trust_options(tmp_path):
+    for args in (["--port", "a"], ["--port", "a=x"], ["--state-dir", str(tmp_path), "--trust-dir", str(tmp_path)]):
+        out = subprocess.run([sys.executable, "-m", "telelem_wire.cli", "serve", "--exit-on-stdin-eof", *args],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        assert out.returncode == 2 and out.stdout == "", args
 
 
 def test_probe_cli_against_server():

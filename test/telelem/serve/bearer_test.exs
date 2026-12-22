@@ -16,7 +16,7 @@ end
 
 defmodule Telelem.Serve.BearerTest do
   @moduledoc """
-  Offline tests for `Telelem.Serve.Bearer.new/1` and its callback, alone and
+  Offline tests for `Telelem.Serve.Bearer.new/1,2` and its callback, alone and
   as Ingress's `:authenticate`. Synthetic fixture tokens only.
 
   Not covered: timing (constant-time comparison is a property of
@@ -198,6 +198,38 @@ defmodule Telelem.Serve.BearerTest do
     for miss <- ["Bearer abc", "Bearer abc=", "Bearer abc===", "Bearer ABC==", "Bearer  abc"] do
       assert f.(miss) == {:error, :unauthenticated}, miss
     end
+  end
+
+  test "new/2: a token below the minimum is refused although it is configured" do
+    tokens = ["a", "abcdefg", "abcdefg==", "abcdefgh", "abcdefgh=="]
+    entries = for {t, i} <- Enum.with_index(tokens), do: {sha(t), "local", "s#{i}", [:dispatch]}
+    {:ok, any} = Bearer.new(entries)
+    {:ok, eight} = Bearer.new([{sha(""), "local", "empty", [:dispatch]} | entries], 8)
+
+    for t <- tokens, do: assert({:ok, %Principal{}} = any.("Bearer " <> t))
+
+    # Padding does not count towards the minimum.
+    for t <- ["", "a", "abcdefg", "abcdefg==", "========"],
+        do: assert(eight.("Bearer " <> t) == {:error, :unauthenticated}, inspect(t))
+
+    for t <- ["abcdefgh", "abcdefgh=="] do
+      assert eight.("Bearer " <> t) == any.("Bearer " <> t)
+      assert {:ok, %Principal{}} = eight.("bearer   " <> t)
+    end
+
+    for input <- [nil, :credential, "abcdefgh", "Bearer ijklmnop", <<"Bearer abcdefgh", 1::1>>],
+        do: assert(eight.(input) == {:error, :unauthenticated})
+  end
+
+  test "new/2: the minimum is 1 to the input bound; entries are checked as in new/1" do
+    assert {:ok, _} = Bearer.new([entry(1)], 1)
+    assert {:ok, _} = Bearer.new([entry(1)], Bearer.max_input_bytes())
+
+    for min <- [0, -1, Bearer.max_input_bytes() + 1, 8.0, nil, "8"],
+        do: assert(Bearer.new([entry(1)], min) == {:error, :invalid_config}, inspect(min))
+
+    for bad <- [[], nil, [entry(1), entry(1)]],
+        do: assert(Bearer.new(bad, 8) == {:error, :invalid_config})
   end
 
   test "malformed input and a well-formed miss give the same fixed result" do

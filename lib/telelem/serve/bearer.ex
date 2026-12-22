@@ -3,6 +3,7 @@ defmodule Telelem.Serve.Bearer do
   Sandbox bearer authentication callback for `Telelem.Serve.Ingress`.
 
       new(entries) -> {:ok, authenticate} | {:error, :invalid_config}
+      new(entries, min_token_chars) -> the same
 
   `authenticate` is a 1-arity function suitable as Ingress's
   `:authenticate` option. It returns `{:ok, %Telelem.Sandbox.Principal{}}`
@@ -47,6 +48,10 @@ defmodule Telelem.Serve.Bearer do
    4. No match is `{:error, :unauthenticated}`, the same value as a
       malformed input.
 
+  `new/2` also refuses, with the same `{:error, :unauthenticated}`, a token of
+  fewer than `min_token_chars` characters before its `=` padding, even if its
+  digest is configured. That is a bound on length, not on entropy.
+
   ## Limits
 
     * Each digest comparison is constant time. The callback as a whole is
@@ -84,6 +89,26 @@ defmodule Telelem.Serve.Bearer do
       :error -> {:error, :invalid_config}
     end
   end
+
+  @doc """
+  `new/1` with a minimum token length, in characters before any `=` padding
+  (1 to `max_input_bytes/0`). See the moduledoc.
+  """
+  @spec new(term(), term()) :: {:ok, authenticate()} | {:error, :invalid_config}
+  def new(entries, min_token_chars)
+      when is_integer(min_token_chars) and min_token_chars >= 1 and
+             min_token_chars <= @max_input_bytes do
+    with {:ok, authenticate} <- new(entries) do
+      {:ok,
+       fn auth_input ->
+         if long_enough?(auth_input, min_token_chars),
+           do: authenticate.(auth_input),
+           else: unauthenticated()
+       end}
+    end
+  end
+
+  def new(_entries, _min_token_chars), do: {:error, :invalid_config}
 
   ## Configuration
 
@@ -140,6 +165,16 @@ defmodule Telelem.Serve.Bearer do
   end
 
   defp authenticate(_table, _input), do: unauthenticated()
+
+  # The same size bound and grammar as authenticate/2, which then parses again.
+  defp long_enough?(input, min) when is_binary(input) and byte_size(input) <= @max_input_bytes do
+    case token(input) do
+      {:ok, token} -> byte_size(String.trim_trailing(token, "=")) >= min
+      _ -> false
+    end
+  end
+
+  defp long_enough?(_input, _min), do: false
 
   # Every configured digest is compared; the accumulator keeps the (unique)
   # match without ending the walk.
