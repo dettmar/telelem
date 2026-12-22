@@ -25,10 +25,13 @@ defmodule Telelem.Serve.HTTP.Opts do
 
   `mcp` is `nil` (the default: no MCP endpoint) or, when opted in at `init/1`,
   the endpoint's exact path. It names no store or credential either.
+
+  `ui` is `nil` (the default: no page) or, when opted in at `init/1`, the exact
+  path of the static operator page.
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys ++ [receipts: nil, ops: nil, mcp: nil]
+  defstruct @enforce_keys ++ [receipts: nil, ops: nil, mcp: nil, ui: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
@@ -37,7 +40,8 @@ defmodule Telelem.Serve.HTTP.Opts do
           max_body: pos_integer(),
           receipts: nil | %{prefix: String.t(), store: pid()},
           ops: nil | String.t(),
-          mcp: nil | String.t()
+          mcp: nil | String.t(),
+          ui: nil | String.t()
         }
 end
 
@@ -140,6 +144,7 @@ defmodule Telelem.Serve.HTTP do
       init(..., receipts: "/v1/receipts")   # opt-in receipt read; see below
       init(..., ops: "/v1/ops")             # opt-in route operations; see below
       init(..., mcp: "/v1/mcp")             # opt-in MCP endpoint; see below
+      init(..., ops: "/v1/ops", ui: "/v1/ui")   # opt-in page; see below
       call(conn, opts) -> conn   # or raises Telelem.Serve.HTTP.Aborted
 
   `path` must be normalized: `/`-separated segments of `A-Z a-z 0-9 - . _ ~`,
@@ -268,6 +273,22 @@ defmodule Telelem.Serve.HTTP do
   404 only for a message that never reached the handler. The rules for a handler
   or a send that fails, and for a missing reply to an apply, are those above.
 
+  ## Operator page (opt-in, disabled by default)
+
+  Without `:ui` there is no page: its path is `:not_found` like any unknown path.
+  `ui: path` is normalized like `path`, must overlap none of the other configured
+  paths, and needs `ops: "/v1/ops"`, the operations that the page's script calls
+  (`Telelem.Ops.UI.ops_prefix/0`), else `ArgumentError`.
+
+  A request whose raw `request_path` is byte-for-byte that path gets the fixed
+  bytes of `Telelem.Ops.UI.page/0` with status 200 and `Telelem.Ops.UI.headers/0`.
+  After the HTTP/1.1 check, only checks 1 to 3 of the receipt read apply: `GET`,
+  no `expect` or `transfer-encoding`, and no announced body. **Nothing is
+  authenticated:** an `authorization` header, a cookie or a query is neither read
+  nor echoed, no body byte is read, and no store or handler is called. The page
+  holds no route data; all of that comes from the operations above, with the
+  credential that the user types in.
+
   ## Before `Requester.run/5` (no read, no start; a fixed response)
 
   In this order; the first failing check answers from the table below and
@@ -277,7 +298,7 @@ defmodule Telelem.Serve.HTTP do
        `:version_not_supported`.
     2. `conn.request_path` is byte-for-byte the configured path, else
        `:not_found` (the same answer as a missing or foreign route), unless
-       it is an opt-in receipt, operations or MCP route (above). The query
+       it is an opt-in receipt, operations, MCP or page route (above). The query
        string is neither checked nor used.
     3. `conn.method` is exactly `"POST"`, else `:method_not_allowed`.
     4. No `expect` request header (any value, any count), else
@@ -345,7 +366,7 @@ defmodule Telelem.Serve.HTTP do
       and fixed JSON bodies, with `content-type: application/json`,
       `cache-control: no-store, no-transform` and `connection: close`, sent
       with `Plug.Conn.send_resp/3`. The 405 also carries `allow: POST`
-      (`allow: GET` on the receipt route);
+      (`allow: GET` on the receipt route and the page);
       every 401 (a missing or repeated `authorization` header, or Ingress's
       `:unauthenticated`) carries the same `www-authenticate: Bearer`
       (`fixed_headers/1`). No header or body carries diagnostics, a
@@ -413,7 +434,7 @@ defmodule Telelem.Serve.HTTP do
 
   @behaviour Plug
 
-  alias Telelem.Ops.{CLI, MCP}
+  alias Telelem.Ops.{CLI, MCP, UI}
   alias Telelem.Receipts.{Event, Producer, Receipt, Store}
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
@@ -485,7 +506,7 @@ defmodule Telelem.Serve.HTTP do
     unauthenticated: [{"www-authenticate", "Bearer"}]
   }
 
-  # The receipt route's only difference: its one method is GET.
+  # The receipt route's only difference, and the page's: the one method is GET.
   @receipt_extra_headers %{@extra_headers | method_not_allowed: [{"allow", "GET"}]}
 
   if Map.keys(@extra_headers) -- Map.keys(@responses) != [] do
@@ -520,7 +541,8 @@ defmodule Telelem.Serve.HTTP do
   The exact header list of the fixed response for `code` on `route`
   (`:primary` or `:receipt`). They differ only in the 405's `allow`: `POST`
   on the primary route, `GET` on the receipt route. The operations and MCP
-  routes take `POST` too and use `:primary`.
+  routes take `POST` too and use `:primary`; the page takes `GET` and uses
+  `:receipt`.
   """
   @spec fixed_headers(atom(), :primary | :receipt) :: [{binary(), binary()}]
   def fixed_headers(code, :primary) when is_map_key(@responses, code),
@@ -553,7 +575,7 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def init(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops, :mcp],
+         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops, :mcp, :ui],
          true <- length(Enum.uniq(Keyword.keys(opts))) == length(opts),
          %Primary.Config{ingress: %Ingress.Config{max_body_bytes: max}} = cfg
          when is_integer(max) and max > 0 <- Keyword.get(opts, :primary),
@@ -564,7 +586,9 @@ defmodule Telelem.Serve.HTTP do
          {:ok, receipts} <- receipts_opt(opts, cfg, path),
          taken = if(receipts, do: [path, receipts.prefix], else: [path]),
          {:ok, ops} <- path_opt(opts, :ops, taken),
-         {:ok, mcp} <- path_opt(opts, :mcp, if(ops, do: [ops | taken], else: taken)) do
+         taken = if(ops, do: [ops | taken], else: taken),
+         {:ok, mcp} <- path_opt(opts, :mcp, taken),
+         {:ok, ui} <- ui_opt(opts, ops, if(mcp, do: [mcp | taken], else: taken)) do
       %Opts{
         primary: cfg,
         path: path,
@@ -572,7 +596,8 @@ defmodule Telelem.Serve.HTTP do
         max_body: max,
         receipts: receipts,
         ops: ops,
-        mcp: mcp
+        mcp: mcp,
+        ui: ui
       }
     else
       _ -> raise ArgumentError, "invalid Telelem.Serve.HTTP options"
@@ -601,8 +626,8 @@ defmodule Telelem.Serve.HTTP do
     end
   end
 
-  # Opt-in only. The operations prefix or the MCP path: normalized like `path`,
-  # and overlapping none of the paths already `taken`.
+  # Opt-in only. The operations prefix, the MCP path or the page's: normalized
+  # like `path`, and overlapping none of the paths already `taken`.
   defp path_opt(opts, key, taken) do
     case Keyword.fetch(opts, key) do
       :error ->
@@ -616,6 +641,12 @@ defmodule Telelem.Serve.HTTP do
       _ ->
         :error
     end
+  end
+
+  # The page's script calls one fixed operations prefix, so that one must be on.
+  defp ui_opt(opts, ops, taken) do
+    with {:ok, ui} when is_binary(ui) <- path_opt(opts, :ui, taken),
+         do: if(ops == UI.ops_prefix(), do: {:ok, ui}, else: :error)
   end
 
   defp overlap?(a, b),
@@ -664,6 +695,7 @@ defmodule Telelem.Serve.HTTP do
       {:ok, n, auth} -> dispatch(conn, opts, n, auth, runner)
       {:receipt, segment, auth} -> receipt(conn, opts, segment, auth)
       {:operation, entry, n, auth} -> operation(conn, opts, entry, n, auth, ops_handler)
+      :ui -> send_fixed(conn, 200, UI.headers(), UI.page())
       {:reject, code} -> respond(conn, code)
       {:reject, code, route} -> respond(conn, code, route)
     end
@@ -678,6 +710,7 @@ defmodule Telelem.Serve.HTTP do
         {:receipt, segment} -> receipt_check(conn, segment)
         {:ops, _verb} = entry -> operation_check(conn, entry)
         :mcp -> mcp_check(conn)
+        :ui -> ui_check(conn)
         :none -> {:reject, :not_found}
       end
     end
@@ -687,9 +720,11 @@ defmodule Telelem.Serve.HTTP do
   # or the query. The receipt route is `prefix <> "/" <> segment` with one
   # non-empty segment; the segment is validated as an id only after
   # authorization (`receipt/4`). An operations route's segment is exactly one
-  # of the three verbs. The MCP endpoint is one exact path.
+  # of the three verbs. The MCP endpoint and the page are one exact path each.
   defp route(path, %Opts{path: primary}) when path === primary, do: :primary
   defp route(path, %Opts{mcp: mcp}) when is_binary(mcp) and path === mcp, do: :mcp
+
+  defp route(path, %Opts{ui: ui}) when is_binary(ui) and path === ui, do: :ui
 
   defp route(path, %Opts{receipts: receipts, ops: ops}) when is_binary(path) do
     with :none <- receipt_route(path, receipts), do: ops_route(path, ops)
@@ -745,19 +780,31 @@ defmodule Telelem.Serve.HTTP do
     end
   end
 
-  # GET only; no body is ever read, so none may be announced: no `expect`,
-  # no `transfer-encoding`, and `content-length` absent or exactly one value
-  # of 1 to 16 ASCII digits that is zero.
   defp receipt_check(conn, segment) do
-    with :ok <- if(conn.method === "GET", do: :ok, else: {:reject, :method_not_allowed}),
-         :ok <- absent(conn, "expect", :expectation_failed),
-         :ok <- absent(conn, "transfer-encoding", :bad_request),
-         :ok <- no_body(conn),
+    with :ok <- get_check(conn),
          {:ok, auth} <- authorization(conn) do
       {:receipt, segment, auth}
     else
       {:reject, code} -> {:reject, code, :receipt}
     end
+  end
+
+  # The page is the same for everyone: no credential is looked for.
+  defp ui_check(conn) do
+    case get_check(conn) do
+      :ok -> :ui
+      {:reject, code} -> {:reject, code, :receipt}
+    end
+  end
+
+  # GET only; no body is ever read, so none may be announced: no `expect`,
+  # no `transfer-encoding`, and `content-length` absent or exactly one value
+  # of 1 to 16 ASCII digits that is zero.
+  defp get_check(conn) do
+    with :ok <- if(conn.method === "GET", do: :ok, else: {:reject, :method_not_allowed}),
+         :ok <- absent(conn, "expect", :expectation_failed),
+         :ok <- absent(conn, "transfer-encoding", :bad_request),
+         do: no_body(conn)
   end
 
   defp no_body(conn) do

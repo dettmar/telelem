@@ -210,6 +210,8 @@ defmodule Telelem.Serve.HTTPTest do
     * **MCP endpoint (opt-in POST).** The same setup and the same checks where the
       endpoint shares the operations' path. What `Telelem.Ops.MCP` makes of a
       message is in `mcp_test.exs`; no MCP client or SDK is used.
+    * **Operator page (opt-in GET).** The same setup: who gets the page and what is
+      never touched for it. The page itself is in `ui_test.exs`; no browser is used.
 
   The recorded bytes are what Bandit handed to the transport module, not
   evidence of TCP/TLS behaviour, framing on a real socket or peer receipt.
@@ -222,7 +224,7 @@ defmodule Telelem.Serve.HTTPTest do
   import ExUnit.CaptureLog
 
   alias Telelem.{Handoff, Instance}
-  alias Telelem.Ops.{CLI, Context, FileStore, MemoryStore}
+  alias Telelem.Ops.{CLI, Context, FileStore, MemoryStore, UI}
   alias Telelem.Receipts.{Event, Receipt, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
@@ -270,6 +272,7 @@ defmodule Telelem.Serve.HTTPTest do
   @op_serving_auth "Bearer SERVING-OP-MARKER-19e4"
   @statuses %{0 => 200, 1 => 409, 2 => 400, 3 => 403, 4 => 404, 5 => 504, 69 => 503, 70 => 500}
   @mcp "/v1/mcp"
+  @ui "/v1/ui"
   @mcp_meta ~s({"io.modelcontextprotocol/protocolVersion":"2026-07-28",) <>
               ~s("io.modelcontextprotocol/clientCapabilities":{}})
   @read_chat ~s({"route_id":"chat"})
@@ -2247,6 +2250,138 @@ defmodule Telelem.Serve.HTTPTest do
     assert {{:ok, _}, log} = run.(&CLI.run/3, [])
     assert {200, reply} = ops_reply!(log.out)
     assert %{"result" => %{"isError" => true}} = JSON.decode!(reply)
+  end
+
+  # ── Operator page: opt-in GET route ─────────────────────────────────────
+
+  test "operator page disabled by default: an unknown path; opted in, one exact path that needs the operations route",
+       ctx do
+    mopts = mcp_opts(ctx)
+    uopts = ui_opts(ctx)
+    assert {ctx.opts.ui, mopts.ui, uopts.ui} == {nil, nil, @ui}
+    o = owner!()
+    unknown = undate(get!(o, ctx.opts, ui_head(path: "/nowhere")))
+
+    for {opts, path} <- [
+          {ctx.opts, @ui},
+          {ctx.ropts, @ui},
+          {ops_opts(ctx), @ui},
+          {mopts, @ui},
+          {uopts, @ui <> "/"},
+          {uopts, @ui <> "/read"},
+          {uopts, "/v1/UI"},
+          {uopts, "/v1/%75i"}
+        ] do
+      assert undate(get!(o, opts, ui_head(path: path))) == unknown, path
+    end
+
+    # Control: the opted-in path is the page, and the operations stay on beside it.
+    assert_page!(get!(o, uopts, ui_head()))
+    assert {200, _} = post!(o, uopts, "read", @read_chat)
+
+    init = fn over -> HTTP.init(Keyword.merge([primary: ctx.cfg, path: @path], over)) end
+    # It needs no MCP endpoint and no receipt route, but the operations that it calls.
+    assert %HTTP.Opts{ops: @ops, mcp: nil, receipts: nil, ui: @ui} = init.(ops: @ops, ui: @ui)
+    assert_raise ArgumentError, fn -> init.(ui: @ui) end
+    assert_raise ArgumentError, fn -> init.(ops: "/v2/ops", ui: @ui) end
+
+    all = [receipts: @prefix, ops: @ops, mcp: @mcp]
+    taken = [@path, @prefix, @ops, @mcp]
+
+    for p <- taken ++ Enum.map(taken, &(&1 <> "/ui")) ++ ["/v1"] do
+      assert_raise ArgumentError, fn -> init.(all ++ [ui: p]) end
+    end
+
+    for p <- ["", "/", "ui", "/ui/", "/v1//ui", "/v1/../ui", nil, true, ~c"/v1/ui"] do
+      assert_raise ArgumentError, fn -> init.(all ++ [ui: p]) end
+    end
+  end
+
+  test "operator page: the same fixed bytes for every caller, nothing of the request in them, and nothing else called",
+       ctx do
+    uopts = ui_opts(ctx, watched(ctx))
+    o = owner!()
+
+    tr =
+      trace!(o, [
+        {CLI, :run, 3},
+        {Ingress, :authenticate, 2},
+        {Requester, :run, 5},
+        {Plug.Conn, :read_body, 2}
+      ])
+
+    outs =
+      for over <- [
+            [],
+            [auth: @op_auth],
+            [auth: @auth],
+            [auth: "Bearer nope", extra: [{"authorization", @op_auth}]],
+            [path: @ui <> "?key=QUERY-MARKER&route=chat"],
+            [extra: [{"cookie", "key=COOKIE-MARKER"}, {"origin", "https://ORIGIN-MARKER"}]],
+            [extra: [{"accept-encoding", "gzip"}]],
+            [cl: 0]
+          ] do
+        out = get!(o, uopts, ui_head(over))
+        assert_page!(out)
+        refute out =~ "MARKER"
+        undate(out)
+      end
+
+    assert length(Enum.uniq(outs)) == 1
+    assert traced(tr, o) == []
+    refute_received {:authenticate, _}
+    assert store_calls() == []
+
+    # Control: the same trace and store see an operation.
+    assert {200, _} = post!(o, uopts, "read", @read_chat)
+    assert [{Ingress, _, _}, {Plug.Conn, _, _}, {CLI, _, _}] = traced(tr, o)
+    assert store_calls() == [{:fetch, @tenant, "chat"}]
+  end
+
+  test "operator page: another method or an announced body is refused, with no authentication and no read",
+       ctx do
+    uopts = ui_opts(ctx, watched(ctx))
+    o = owner!()
+    tr = trace!(o, [{CLI, :run, 3}, {Ingress, :authenticate, 2}, {Plug.Conn, :read_body, 2}])
+
+    for {over, code} <- [
+          {[version: "HTTP/1.0"], :version_not_supported},
+          {[method: "POST", cl: 5], :method_not_allowed},
+          {[method: "PUT", cl: 5], :method_not_allowed},
+          {[method: "DELETE"], :method_not_allowed},
+          {[method: "OPTIONS"], :method_not_allowed},
+          {[extra: [{"expect", "100-continue"}]], :expectation_failed},
+          {[extra: [{"transfer-encoding", "chunked"}]], :bad_request},
+          {[cl: 5], :bad_request}
+        ] do
+      out = get!(o, uopts, ui_head([auth: @op_auth] ++ over))
+      assert_fixed!(out, code, :receipt)
+      assert out =~ "\r\nallow: GET\r\n" == (code == :method_not_allowed), inspect(over)
+      refute out =~ "MARKER"
+    end
+
+    # The answer to HEAD has no body to compare.
+    assert get!(o, uopts, ui_head(method: "HEAD")) =~ ~r/\AHTTP\/1\.1 405 /
+    assert traced(tr, o) == []
+    assert store_calls() == []
+  end
+
+  # ── helpers: operator page ──────────────────────────────────────────────
+
+  defp ui_opts(ctx, store \\ nil) do
+    cfg = ops_opts(ctx, store).primary
+    HTTP.init(primary: cfg, path: @path, receipts: @prefix, ops: @ops, mcp: @mcp, ui: @ui)
+  end
+
+  defp ui_head(o \\ []), do: head(Keyword.merge([method: "GET", path: @ui, auth: nil], o))
+
+  # The page with its exact header set (the policy's value is checked in `ui_test.exs`).
+  defp assert_page!(out) do
+    {line, headers, body} = split(out)
+    assert line =~ ~r/\AHTTP\/1\.1 200 /
+    assert body == UI.page()
+    want = UI.headers() ++ [{"content-length", "#{byte_size(body)}"}]
+    assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
   end
 
   # ── helpers: MCP ────────────────────────────────────────────────────────
