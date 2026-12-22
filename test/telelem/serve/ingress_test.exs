@@ -315,7 +315,7 @@ defmodule Telelem.Serve.IngressTest do
     refute_received {:clock_read, _}
     refute_side_effects([:store, :id])
 
-    for bad <- [%{c | max_attempts: 2}, %{c | authenticate: nil}, %{route_id: "chat"}, nil] do
+    for bad <- [%{c | max_attempts: 3}, %{c | authenticate: nil}, %{route_id: "chat"}, nil] do
       assert Ingress.authenticate(bad, :cred) == {:error, :invalid_config}
     end
 
@@ -511,11 +511,60 @@ defmodule Telelem.Serve.IngressTest do
     end
   end
 
-  test "configuration must state the one-attempt policy explicitly", t do
+  test "with max_attempts: 2 the fallback revision pins both targets from the one selection", t do
+    {:ok, mem} = MemoryStore.start_link()
+    :ok = MemoryStore.seed(mem, "local", rev1(max_attempts: 2, fallback_on_refusal: true))
+    c = cfg(t, context: ctx({MemoryStore, mem}), max_attempts: 2)
+    assert {:ok, p} = Ingress.prepare(c, :c, reader(t, "x"))
+
+    assert %Plan{primary: "a", backup: "b", max_attempts: 2} = p.plan
+    assert p.max_attempts == 2
+    assert %VerifiedTarget{deployment_id: "a", port: 18443} = p.target
+    assert %VerifiedTarget{deployment_id: "b", port: 18444} = p.backup_target
+
+    # The preferred lane decides the roles, never the order of deployments.
+    {:ok, mem} = MemoryStore.start_link()
+    rev = rev1(max_attempts: 2, fallback_on_refusal: true, preferred: "b")
+    :ok = MemoryStore.seed(mem, "local", rev)
+    c = cfg(t, context: ctx({MemoryStore, mem}), max_attempts: 2)
+    assert {:ok, p} = Ingress.prepare(c, :c, reader(t, "x"))
+    assert {p.target.deployment_id, p.backup_target.deployment_id} == {"b", "a"}
+  end
+
+  test "with max_attempts: 2 a single bound lane is one attempt with no backup target", t do
+    {:ok, mem} = MemoryStore.start_link()
+    :ok = MemoryStore.seed(mem, "local", rev1(max_attempts: 2, fallback_on_refusal: true))
+
+    for id <- ["a", "b"] do
+      b = t.make_bindings.(%{id => 18443})
+      c = cfg(t, context: ctx({MemoryStore, mem}), max_attempts: 2, bindings: b)
+      assert {:ok, p} = Ingress.prepare(c, :c, reader(t, "x"))
+      assert {p.plan.primary, p.plan.backup, p.max_attempts} == {id, :none, 1}
+      assert p.target.deployment_id == id and p.backup_target == nil
+    end
+  end
+
+  test "with max_attempts: 2 a one-attempt revision is unchanged; mixed policies are refused",
+       t do
+    assert {:ok, p} = Ingress.prepare(cfg(t, max_attempts: 2), :c, reader(t, "x"))
+    assert {p.plan.backup, p.max_attempts, p.backup_target} == {:none, 1, nil}
+
+    for attrs <- [
+          [max_attempts: 2, fallback_on_refusal: false],
+          [max_attempts: 1, fallback_on_refusal: true]
+        ] do
+      {:ok, mem} = MemoryStore.start_link()
+      :ok = MemoryStore.seed(mem, "local", rev1(attrs))
+      c = cfg(t, context: ctx({MemoryStore, mem}), max_attempts: 2)
+      assert Ingress.prepare(c, :c, reader(t, "x")) == {:error, :unsupported_attempt_policy}
+    end
+  end
+
+  test "configuration must state the attempt budget explicitly", t do
     base = Map.from_struct(cfg(t)) |> Map.drop([:__struct__])
     assert Ingress.config(Map.delete(base, :max_attempts)) == {:error, {:invalid, :max_attempts}}
 
-    for n <- [2, 0, :fallback] do
+    for n <- [3, 0, :fallback] do
       assert Ingress.config(%{base | max_attempts: n}) == {:error, {:unsupported, :max_attempts}}
     end
   end
@@ -830,7 +879,7 @@ defmodule Telelem.Serve.IngressTest do
     assert Ingress.config(Map.put(base, :tenant_id, "x")) == {:error, {:invalid, :tenant_id}}
     assert Ingress.config(Map.put(base, :model, "x")) == {:error, {:invalid, :model}}
 
-    for bad <- [%{good | max_attempts: 2}, %{good | deadline_ceiling_ms: 0}, %{route_id: "chat"}] do
+    for bad <- [%{good | max_attempts: 3}, %{good | deadline_ceiling_ms: 0}, %{route_id: "chat"}] do
       assert Ingress.prepare(bad, :c, reader(t, "x")) == {:error, :invalid_config}
     end
 

@@ -24,7 +24,7 @@ defmodule Telelem.Serve.Ingress.Config do
           context: Telelem.Ops.Context.t(),
           bindings: Telelem.Sandbox.Bindings.t(),
           route_id: String.t(),
-          max_attempts: 1,
+          max_attempts: 1 | 2,
           deadline_ceiling_ms: pos_integer(),
           max_body_bytes: pos_integer(),
           clock: {module(), term()},
@@ -40,10 +40,14 @@ defmodule Telelem.Serve.Ingress.Prepared do
     * `tenant_id`, `subject_id`, `mode` — from the authenticated principal.
     * `route_id`, `revision` — the configured route and the one revision
       fetched for this request, re-validated (§1 digest) and pinned.
-    * `plan` — the one selection for this ingress (`backup: :none`,
-      `max_attempts: 1`); `plan.absolute_deadline_ms` is the selector's value.
+    * `plan` — the one selection for this ingress; it has a backup only for an
+      accepted two-attempt revision with both lanes bound.
+      `plan.absolute_deadline_ms` is the selector's value.
     * `target` — the verified sandbox target of `plan.primary`.
-    * `max_attempts` — always `1` in this slice.
+    * `backup_target` — the verified sandbox target of `plan.backup`, pinned in
+      the same step; `nil` exactly when `plan.backup` is `:none`.
+    * `max_attempts` — `plan.max_attempts`, the effective budget (`2` only with
+      a backup).
     * `accepted_at_ms` — `t0`, the clock reading the deadline is anchored at.
     * `deadline_ms` — the single pinned monotonic deadline:
       `min(t0 + ceiling, plan.absolute_deadline_ms)`. The runtime must recheck
@@ -69,7 +73,7 @@ defmodule Telelem.Serve.Ingress.Prepared do
     :body
   ]
   @derive {Inspect, except: [:body]}
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [backup_target: nil]
 
   @type t :: %__MODULE__{
           gateway_id: String.t(),
@@ -80,7 +84,8 @@ defmodule Telelem.Serve.Ingress.Prepared do
           revision: Telelem.Route.Revision.t(),
           plan: Telelem.Route.Plan.t(),
           target: Telelem.Sandbox.VerifiedTarget.t(),
-          max_attempts: 1,
+          backup_target: Telelem.Sandbox.VerifiedTarget.t() | nil,
+          max_attempts: 1 | 2,
           accepted_at_ms: integer(),
           deadline_ms: integer(),
           body: binary()
@@ -139,14 +144,18 @@ defmodule Telelem.Serve.Ingress do
       `Telelem.Route.Revision.new/1` *with that digest* for this route. A
       missing digest is never recomputed: it is `:store_integrity`. That
       revision is pinned: it is never fetched again for this request.
-   5. Attempt policy: the configuration must say `max_attempts: 1` and the
-      pinned revision must have `max_attempts == 1` and `fallback_on_refusal
-      == false`. A two-attempt or fallback revision is refused
-      (`:unsupported_attempt_policy`), never silently downgraded.
+   5. Attempt policy: a revision with `max_attempts == 1` and
+      `fallback_on_refusal == false` is accepted. One with `max_attempts == 2`
+      and `fallback_on_refusal == true` is accepted only if the configuration
+      says `max_attempts: 2`; with `max_attempts: 1` it is refused
+      (`:unsupported_attempt_policy`), never silently downgraded. The two mixed
+      forms are always refused.
    6. Eligibility = the revision's deployments that `Telelem.Sandbox.resolve/3`
       binds for this principal. `Telelem.Route.Selector.select/3` runs once,
-      with `t0`. The primary target is resolved again (it must verify) and
-      pinned. The plan must have `backup: :none` and `max_attempts: 1`.
+      with `t0`. The primary target, and the backup target if the plan has a
+      backup, are resolved again (they must verify) and pinned together. An
+      accepted two-attempt revision with only one bound lane gives a plan with
+      no backup: one attempt, no fallback.
    7. The bounded body reader runs once with `(max_body_bytes, remaining_ms)`.
    8. The gateway ID is generated.
    9. The pinned deadline is checked once more; only then is `Prepared`
@@ -210,7 +219,7 @@ defmodule Telelem.Serve.Ingress do
   | `:no_route`                       | route missing, or principal's tenant not bound |
   | `:store_unavailable`              | `fetch/3` raised, threw or exited            |
   | `:store_integrity`                | malformed record, missing digest, or §1 refusal |
-  | `:unsupported_attempt_policy`     | pinned revision allows two attempts/fallback |
+  | `:unsupported_attempt_policy`     | revision's attempt policy is not accepted    |
   | `:no_eligible_deployment`         | no deployment of the revision is bound       |
   | `{:target_denied, denial}`        | sandbox resolve denied the request outright  |
   | `{:deadline_exceeded, stage}`     | deadline passed at a boundary                |
@@ -278,8 +287,9 @@ defmodule Telelem.Serve.Ingress do
 
   Required keys: `:authenticate` (1-arity fun), `:context` (`%Telelem.Ops.Context{}`
   with `mode: :sandbox` and `revisions: Telelem.Route.Revision`), `:bindings`
-  (valid `%Telelem.Sandbox.Bindings{}`), `:route_id`, `:max_attempts` (must be
-  `1`; anything else is `{:error, {:unsupported, :max_attempts}}`),
+  (valid `%Telelem.Sandbox.Bindings{}`), `:route_id`, `:max_attempts` (`1`,
+  or `2` to also accept two-attempt fallback revisions; anything else is
+  `{:error, {:unsupported, :max_attempts}}`),
   `:deadline_ceiling_ms` (`1..max_ceiling_ms/0`), `:max_body_bytes`
   (`1..max_body_limit/0`), `:clock` (`{module, arg}` implementing
   `Telelem.Instance.Clock.now/1`, monotonic milliseconds; the module must be
@@ -325,7 +335,7 @@ defmodule Telelem.Serve.Ingress do
          context: ctx,
          bindings: bindings,
          route_id: route_id,
-         max_attempts: 1,
+         max_attempts: Map.fetch!(opts, :max_attempts),
          deadline_ceiling_ms: ceiling,
          max_body_bytes: max_body,
          clock: clock,
@@ -383,8 +393,8 @@ defmodule Telelem.Serve.Ingress do
          :ok <- authorize(cfg, principal),
          {:ok, revision} <- fetch_revision(cfg, principal),
          :ok <- in_time(cfg, ceiling_deadline, :route),
-         :ok <- attempt_policy(revision),
-         {:ok, plan, target} <- select(cfg, principal, revision, t0),
+         :ok <- attempt_policy(cfg, revision),
+         {:ok, plan, target, backup_target} <- select(cfg, principal, revision, t0),
          deadline = min(ceiling_deadline, plan.absolute_deadline_ms),
          :ok <- in_time(cfg, deadline, :select),
          {:ok, body} <- read_body(cfg, body_reader, deadline),
@@ -401,7 +411,8 @@ defmodule Telelem.Serve.Ingress do
          revision: revision,
          plan: plan,
          target: target,
-         max_attempts: 1,
+         backup_target: backup_target,
+         max_attempts: plan.max_attempts,
          accepted_at_ms: t0,
          deadline_ms: deadline,
          body: body
@@ -495,21 +506,36 @@ defmodule Telelem.Serve.Ingress do
   defp hex?(<<c, rest::binary>>) when c in ?0..?9 or c in ?a..?f, do: hex?(rest)
   defp hex?(_), do: false
 
-  defp attempt_policy(%Revision{max_attempts: 1, fallback_on_refusal: false}), do: :ok
-  defp attempt_policy(%Revision{}), do: {:error, :unsupported_attempt_policy}
+  defp attempt_policy(cfg, %Revision{} = r) do
+    case {r.max_attempts, r.fallback_on_refusal, cfg.max_attempts} do
+      {1, false, _} -> :ok
+      {2, true, 2} -> :ok
+      _ -> {:error, :unsupported_attempt_policy}
+    end
+  end
 
   defp select(cfg, principal, revision, t0) do
     with {:ok, eligible} <- eligible(cfg, principal, revision),
-         {:ok, %Plan{backup: :none, max_attempts: 1} = plan} <-
-           selected(Selector.select(revision, eligible, t0)),
-         {:ok, target} <- Sandbox.resolve(principal, cfg.bindings, plan.primary) do
-      {:ok, plan, target}
+         {:ok, %Plan{} = plan} <- selected(Selector.select(revision, eligible, t0)),
+         :ok <- plan_budget(cfg, plan),
+         {:ok, target} <- Sandbox.resolve(principal, cfg.bindings, plan.primary),
+         {:ok, backup_target} <- backup_target(cfg, principal, plan) do
+      {:ok, plan, target, backup_target}
     else
       {:denied, denial} -> {:error, {:target_denied, denial}}
-      {:ok, %Plan{}} -> {:error, :unsupported_attempt_policy}
       {:error, _} = err -> err
     end
   end
+
+  defp plan_budget(_cfg, %Plan{backup: :none, max_attempts: 1}), do: :ok
+
+  defp plan_budget(%Config{max_attempts: 2}, %Plan{max_attempts: 2}), do: :ok
+  defp plan_budget(_cfg, _plan), do: {:error, :unsupported_attempt_policy}
+
+  defp backup_target(_cfg, _principal, %Plan{backup: :none}), do: {:ok, nil}
+
+  defp backup_target(cfg, principal, %Plan{backup: id}),
+    do: Sandbox.resolve(principal, cfg.bindings, id)
 
   defp selected({:ok, plan}), do: {:ok, plan}
   defp selected({:error, :no_eligible_deployment}), do: {:error, :no_eligible_deployment}
@@ -594,7 +620,7 @@ defmodule Telelem.Serve.Ingress do
   defp config_intact?(%Config{} = c) do
     is_function(c.authenticate, 1) and match?(%Context{}, c.context) and
       context_ok(c.context) == :ok and Bindings.check(c.bindings) == :ok and
-      Revision.id?(c.route_id) and c.max_attempts == 1 and
+      Revision.id?(c.route_id) and c.max_attempts in [1, 2] and
       in_range?(c.deadline_ceiling_ms, @max_ceiling_ms) and
       in_range?(c.max_body_bytes, @max_body_limit) and clock?(c.clock) and
       is_function(c.new_gateway_id, 0)
@@ -607,7 +633,7 @@ defmodule Telelem.Serve.Ingress do
   defp context_ok(%Context{mode: :serving}), do: {:error, {:unsupported, :serving}}
   defp context_ok(_), do: {:error, {:invalid, :context}}
 
-  defp attempts_ok(1), do: :ok
+  defp attempts_ok(n) when n in [1, 2], do: :ok
   defp attempts_ok(nil), do: {:error, {:invalid, :max_attempts}}
   defp attempts_ok(_), do: {:error, {:unsupported, :max_attempts}}
 
