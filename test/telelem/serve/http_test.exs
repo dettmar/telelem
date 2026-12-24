@@ -246,6 +246,7 @@ defmodule Telelem.Serve.HTTPTest do
   @path "/v1/chat/completions"
   @marker "data: [DONE]\n\n"
   @sentinel {:plug_conn, :sent}
+  @no_retry [{"x-should-retry", "false"}]
   # The request id of `handoff_pipeline/2` and the scripted header calls.
   @rid "rq-http"
   @reader %{
@@ -780,9 +781,10 @@ defmodule Telelem.Serve.HTTPTest do
       out = Transport.log(sock).out
 
       case expect do
+        # It may have sent the request before it failed.
         :internal ->
           assert {:ok, _} = res
-          assert_fixed!(out, :internal)
+          assert_fixed!(out, :internal, :primary, @no_retry)
           refute out =~ "boom"
 
         :abort ->
@@ -812,9 +814,39 @@ defmodule Telelem.Serve.HTTPTest do
 
       sock = Transport.new([@body])
       assert {:ok, _} = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
-      assert_fixed!(Transport.log(sock).out, code)
+      # No evidence is no proof that nothing was sent.
+      assert_fixed!(Transport.log(sock).out, code, :primary, @no_retry)
       assert slot_keys() == []
     end
+  end
+
+  test "x-should-retry: false on every failed request but an upstream's 429 and one that was provably not sent",
+       ctx do
+    lost = {:outcome, {:failed, :no_winner}}
+
+    for {why, ev, want} <- [
+          {lost, %{exposure: :possible, upstream: :other}, @no_retry},
+          {lost, %{exposure: :none, upstream: :other}, []},
+          {lost, %{upstream: :other}, @no_retry},
+          {lost, %{exposure: :possible, upstream: {:status, 429}}, []},
+          {lost, %{exposure: :possible, upstream: {:status, 503}}, @no_retry},
+          {{:start, {:launch, :expired}}, %{activation: :confirmed, go: :not_sent}, []},
+          {{:start, {:launch, :unconfirmed}}, %{activation: :confirmed, go: :unconfirmed},
+           @no_retry},
+          {{:start, {:launch, :other}}, %{activation: :confirmed, go: :other}, @no_retry},
+          {{:start, :authority_unavailable}, %{}, []}
+        ],
+        # With the error object, and with the fixed body.
+        id <- [@rid, nil] do
+      {_, headers, _} = split(no_write!(ctx, why, Map.put(ev, :request_id, id)))
+      assert {why, ev, for({"x-should-retry", _} = h <- headers, do: h)} == {why, ev, want}
+    end
+
+    # The requester refused its arguments: nothing was started.
+    sock = Transport.new([@body])
+    refused = fn _cfg, _auth, _rd, _w, _o -> {:no_write, {:invalid, :opts}} end
+    assert {:ok, _} = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, refused))
+    assert_fixed!(Transport.log(sock).out, :internal)
   end
 
   test "a failed request: status, id and error object from the closed evidence only", ctx do
@@ -836,7 +868,7 @@ defmodule Telelem.Serve.HTTPTest do
           {:receive_timeout, :not_observed, :gateway_timeout},
           {{:fallback, :expired}, :not_observed, :gateway_timeout}
         ] do
-      out = no_write!(ctx, why, %{request_id: @rid, upstream: upstream})
+      out = no_write!(ctx, why, %{request_id: @rid, upstream: upstream, exposure: :none})
       assert assert_failed!(out, code, upstream) == @rid, inspect({why, upstream})
     end
 
@@ -859,7 +891,7 @@ defmodule Telelem.Serve.HTTPTest do
     # An id that is not one is never sent.
     for bad <- [nil, "", "rq\r\nx-injected: 1", String.duplicate("a", 65)] do
       out = no_write!(ctx, lost, %{request_id: bad, upstream: {:status, 401}})
-      assert_fixed!(out, :upstream_error)
+      assert_fixed!(out, :upstream_error, :primary, @no_retry)
     end
   end
 
@@ -2746,14 +2778,15 @@ defmodule Telelem.Serve.HTTPTest do
     {status, Enum.sort(headers), body}
   end
 
-  defp assert_fixed!(out, code, route \\ :primary) do
+  # `more`: headers beyond the code's own.
+  defp assert_fixed!(out, code, route \\ :primary, more \\ []) do
     {status, body} = Map.fetch!(HTTP.responses(), code)
     {line, headers, got} = split(out)
     assert line =~ ~r/\AHTTP\/1\.[01] #{status} /
     assert got == body
     # Bandit adds content-length and vary (compression negotiation) to a
     # send_resp; nothing else is added and no request id is sent.
-    want = HTTP.fixed_headers(code, route) ++ [{"content-length", "#{byte_size(body)}"}]
+    want = HTTP.fixed_headers(code, route) ++ [{"content-length", "#{byte_size(body)}"} | more]
     assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
     refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" or k == "x-telelem-rid" end)
   end

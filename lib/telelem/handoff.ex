@@ -157,7 +157,8 @@ defmodule Telelem.Handoff do
        given at most once and only for a fresh `{:ok, same_grant}` reply to
        that request. Anything else ends the request
        (`{:failed, :admission_refused}`): no retry, refund, settle or
-       successor attempt.
+       successor attempt. After that reply the requester gets
+       `{:permitted, id}`.
     3. `ready/2` (and so `transfer/2`/`finish/3`) before that permission is
        refused with `{:error, :not_permitted}` and changes nothing; it does not
        imply the dispatch boundary in this mode.
@@ -389,11 +390,19 @@ defmodule Telelem.Handoff do
   ## Messages to the requester (`{:telelem_handoff, handoff_pid, msg}`)
 
       {:fallback, :backup}                   # refusal backup only: start :backup, once
+      {:permitted, attempt_id}               # coordinator grant only: the send permission is out
       {:elected, attempt_id}                 # informational; write nothing yet
       {:data, chunk}                         # committed semantic bytes, in order
       {:terminal, marker, deadline}          # terminal_ack only: see below
       {:done, terminal} | {:incomplete, reason} | {:failed, reason}   # exactly one
       {:closed, report}                      # after every attempt is closed
+
+  With a coordinator grant, `{:permitted, _}` comes before every outcome of a
+  request whose permission was released, because both come from this process. So an
+  outcome without one proves that nothing was sent, as long as attempts send only
+  after `begin_dispatch/3`. Two endings prove nothing, because the coordinator may
+  have stopped between the permission and the message: a `:DOWN` without an outcome,
+  and the outcome `{:handoff_down, _}`.
 
   The report's `terminal` is `nil` or `%{upstream: :complete, downstream:
   :unconfirmed | :written | {:error, r} | :not_tracked}`. `authorization` is
@@ -2047,6 +2056,7 @@ defmodule Telelem.Handoff do
           # Dispatch evidence right after the one permission, before anything
           # else (the permission bit is set first; publication never gates it).
           s = s |> receipt_permitted() |> receipt(:dispatch)
+          send(s.requester, {@tag, self(), {:permitted, g.id}})
 
           {:noreply,
            s

@@ -71,7 +71,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 | The kept connection fails | What was sent | What happens |
 | --- | --- | --- |
 | While idle, or when an attempt takes it: before the send permission | Nothing | The attempt opens a new connection to the same deployment. Only if that one is refused can the backup run |
-| After the send permission | Unknown, so exposure is `possible`, even if the gateway itself saw that it had sent nothing | No second connection, no retry, no backup. 502 before the first byte of the response, a cut stream after it |
+| After the send permission | Unknown, so exposure is `possible`, even if the gateway itself saw that it had sent nothing | No second connection, no retry, no backup. 502 before the first byte of the response, with `x-should-retry: false` (below), a cut stream after it |
 
 So a request can now and then get a 502 because the upstream closed the connection at that moment, where a new connection would have worked or let the backup run. This is accepted; the alternative is a request that may be sent twice.
 
@@ -125,6 +125,35 @@ The answer states what the gateway recorded, not everything that happened. 429 a
 Only two integers come from the upstream: `upstream_status`, present exactly when `type` is `upstream_error`, and with it, at most, a `Retry-After` response header. No upstream body, other header or error text is passed on. An upstream 401 is a 502 here, because it is about the gateway's credential and not the client's. The status changes nothing else: no error answer from an upstream leads to a retry or a backup, and the dispatched unit stays encumbered. The ID says only where to look: the receipt still needs `receipt_read`, and it may be missing or evicted. A request refused before its coordinator can be active has no receipt. It gets the fixed `{"error":"..."}` body and no ID.
 
 `Retry-After` (D-027) is passed on only as a whole number of seconds from 0 to 3600, whatever the upstream's status, and only on an answer that has `upstream_status`. The gateway writes the header from the number it read, not from the upstream's bytes. It leaves the header out if the upstream sent it more than once, or as an HTTP date, with a sign, with anything but one to four ASCII digits, or above 3600. A larger value is dropped rather than lowered, because a shorter wait is not what the upstream asked for; one hour covers per-minute and hourly limits and keeps an upstream from parking a client for longer. Only the head of the final response counts, also when 1xx responses came before it: a `Retry-After` in a 1xx response or a trailer is never used. The gateway itself does not wait or retry because of it.
+
+**Automatic retries by the client (owner decision, 25 December 2026).** By default the OpenAI SDKs send a request again after a 408, 409, 429 or 5xx, up to twice. If the first one had reached the upstream, it can be paid for more than once. So an error answer has `x-should-retry: false` if the request may have been sent upstream. The pinned SDK obeys it before it looks at the status or `Retry-After`.
+
+"May have been sent" means that the send permission was released, as in `exposure`, and not that the gateway saw bytes leave. The header is missing only on the 429 below and where the gateway has proof that there was no permission. The coordinator tells the requester when it releases one, before any outcome. If it was lost before it reported an outcome, or if it is unknown whether an attempt was started, there is no proof and the header is there.
+
+| The error answer | `x-should-retry: false` |
+| --- | --- |
+| An upstream's complete 429, from the preferred deployment or from the backup | No |
+| Any other complete upstream response, for example a 401, 500 or 503, also with a `Retry-After` | Yes |
+| After the permission: no answer, a broken one (an unfinished 429 too), a timeout, or a lost authority | Yes |
+| A kept connection that failed after the permission, also if the gateway saw that it had sent nothing | Yes |
+| A kept connection that was dead before the permission | As the new connection ends: No if it is refused and the backup is too |
+| Before the permission: refused or failed connect, TLS failure, a timeout, a lost authority | No |
+| Admission refused it, or no attempt could be started (503) | No |
+| Refused before that, for example for its key, path or length | No |
+| The gateway cannot say how its own processing ended (500) | Yes |
+
+*The 429.* The upstream says that it refused the request, and a retry after the wait is what it asks for. This also holds for the backup's 429. The backup runs only after a proved refusal of the preferred deployment, before any permission, and after a permission there is no backup. So one call to the gateway never reaches both deployments, and a 429 is always about the only request that was sent. Each retry is a new request to the gateway, with its own ID, receipt and dispatched unit.
+
+*Without the header* the client follows its own rules. The gateway promises nothing about a retry, except that the failed request was not sent or got a 429.
+
+*What the header cannot cover:*
+
+- **No answer at all.** If the client's own timeout ends first, the connection breaks, or the gateway stops or cuts the connection before it has sent a status, there is no header. The SDK then retries by default, and the request may already have been sent. A client timeout longer than the route's deadline avoids the first case only.
+- **A cut stream.** Its status 200 and headers are sent before anyone knows that it will break. The pinned SDK raises an error and does not retry. An application that asks again sends a second request.
+- **Other clients.** The header is a convention of the OpenAI SDKs and not a standard. A proxy or another client may ignore it.
+- **A 429 that nobody asked for** on a kept connection ("Bytes that nobody asked for" above) is taken for the answer and has no header, although the request may have been sent.
+
+A client that must never send a request twice sets `max_retries=0` and does not repeat a failed call.
 
 The HTTP receipt read (opt-in, off by default) returns `request_id`, `completeness`, `gaps`, `observed_outcome`, `exposure`, `usage` and `events`. `events` lists the retained events in sequence order, each with exactly `route_rev`, `attempt`, `deployment_id` (`null` for `none`), `at_ms`, `kind`, `outcome` and `exposure`. The two remaining `Event` fields are not repeated: `request_id` is the receipt's, and `tenant_id` is the authenticated reader's own. With those two, a reader can rebuild each event's canonical encoding and check its size. `at_ms` is monotonic, so only differences within one gateway VM life mean anything.
 

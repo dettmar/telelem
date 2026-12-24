@@ -405,9 +405,20 @@ defmodule RouteStore.UpstreamErrorTest do
     assert conn.status in List.wrap(status), "#{body}: #{conn.status}"
     assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
     retry_after = for v <- retry_after, do: {"retry-after", v}
-    assert Enum.sort(conn.resp_headers) == @headers ++ retry_after ++ [{"x-telelem-rid", id}]
+    own = [{"x-telelem-rid", id}] ++ no_retry(c, id, conn.status)
+    assert Enum.sort(conn.resp_headers) == Enum.sort(@headers ++ retry_after ++ own)
     refute conn.resp_body =~ "MARKER"
     {id, conn.resp_body}
+  end
+
+  # Unless it is a 429, or its receipt says that nothing was sent.
+  defp no_retry(_c, _id, 429), do: []
+
+  defp no_retry(c, id, _status) do
+    case receipt!(c, id)["exposure"] do
+      "none" -> []
+      "possible" -> [{"x-should-retry", "false"}]
+    end
   end
 
   # Bounded re-read of the ledger; no sleep.
@@ -431,22 +442,25 @@ defmodule RouteStore.UpstreamErrorTest do
 
   # The event kinds of the request's complete receipt with this outcome.
   defp kinds!(c, id, exposure, outcome \\ "failed") do
-    conn =
-      Plug.Test.conn(:get, "/v1/receipts/" <> id)
-      |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
-      |> HTTP.call(c.http)
-
-    assert conn.status == 200
-
     assert %{
              "request_id" => ^id,
              "completeness" => "complete",
              "observed_outcome" => ^outcome,
              "exposure" => ^exposure,
              "events" => events
-           } = JSON.decode!(conn.resp_body)
+           } = receipt!(c, id)
 
     Enum.map(events, & &1["kind"])
+  end
+
+  defp receipt!(c, id) do
+    conn =
+      Plug.Test.conn(:get, "/v1/receipts/" <> id)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+      |> HTTP.call(c.http)
+
+    assert conn.status == 200
+    JSON.decode!(conn.resp_body)
   end
 
   # ── composition ─────────────────────────────────────────────────────────
