@@ -128,7 +128,7 @@ Send the request only after the lanes have printed their `telelem-wire/1` line. 
 **With your own upstream,** listen on those two addresses with the files in `$RUN/peer`. For a complete stream, send:
 
 1. Status 200 over HTTP/1.1 with `Content-Type: text/event-stream` and `Transfer-Encoding: chunked`, without `Content-Length`.
-2. Events of one `data:` line with a JSON object, the last of them with the `finish_reason` `stop` or `tool_calls`.
+2. Events of one `data:` line with a JSON object, the last of them with the `finish_reason` `stop`, `tool_calls` or `length`.
 3. `data: [DONE]`, then the final empty chunk.
 
 For other answers, see "Truthful termination rules" in `docs/transport-experiment.md`: the gateway uses the same upstream reader as the M1 test gateway.

@@ -423,8 +423,27 @@ defmodule Telelem.WireUpstreamTest do
     assert r.outcome == {:done, {:upstream_done, "stop"}}
     assert List.last(r.data) == @done
 
-    r = run_script(ctx, [event(1), finish_ev("tool_calls"), @done, :finish])
-    assert r.outcome == {:done, {:upstream_done, "tool_calls"}}
+    for reason <- ["tool_calls", "length"] do
+      r = run_script(ctx, [event(1), finish_ev(reason), @done, :finish])
+      assert r.outcome == {:done, {:upstream_done, reason}}
+      assert r.data == [event(1), finish_ev(reason), @done]
+    end
+  end
+
+  test "`length` without [DONE], or with a body that never completes, is not done", ctx do
+    length = finish_ev("length")
+
+    r = run_script(ctx, [event(1), length, :finish])
+    assert {:incomplete, _} = r.outcome
+    assert r.reason == :upstream_ended_without_done
+    assert r.data == [event(1), length]
+
+    for {steps, held} <- [{[], false}, {[@done], true}] do
+      r = run_script(ctx, [event(1), length] ++ steps ++ [{:sleep, 30}, :abort])
+      assert {:incomplete, _} = r.outcome
+      assert {:upstream_broken, _, %{done_held: ^held}} = r.reason
+      assert r.data == [event(1), length]
+    end
   end
 
   test "non-exact sentinels, unsupported finish reasons and missing finish never become done",
@@ -434,8 +453,15 @@ defmodule Telelem.WireUpstreamTest do
            {:protocol_violation, {:bad_sentinel, 15}}},
           {[event(1), @stop, "data:[DONE]x\n\n", :finish],
            {:protocol_violation, {:bad_sentinel, 14}}},
-          {[event(1), finish_ev("length"), @done, :finish],
-           {:unsupported_finish_reason, "length"}},
+          {[event(1), finish_ev("content_filter"), @done, :finish],
+           {:unsupported_finish_reason, "content_filter"}},
+          {[event(1), finish_ev("max_tokens"), @done, :finish],
+           {:unsupported_finish_reason, "max_tokens"}},
+          # One supported reason does not cover for another that is not.
+          {[event(1), finish_ev("other"), finish_ev("length"), @done, :finish],
+           {:unsupported_finish_reason, "other"}},
+          {[event(1), finish_ev("length"), finish_ev("other"), @done, :finish],
+           {:unsupported_finish_reason, "other"}},
           {[event(1), @done, :finish], {:done_without_finish_reason, :no_finish}},
           {[event(1), @stop, @done, event(2), :finish],
            {:protocol_violation, {:event_after_done, :semantic}}},

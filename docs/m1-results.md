@@ -32,7 +32,7 @@ The default `mix test` suite **skips** the real-SDK cases. `integration/m1/run` 
 
 ### Limits to carry forward
 
-- The native success grammar tested here accepts `stop` and `tool_calls`. Other finish reasons and endpoints need their own conformance evidence.
+- The native success grammar tested here accepted `stop` and `tool_calls`. `length` was added later (D-028), under the same `[DONE]` and framing rules. Other finish reasons and endpoints need their own conformance evidence.
 - The wire gateway exercises the reader and handoff. The admission-authority crash is tested separately with the real instance supervisor and a loopback transport. M2 must join these in the ordinary serving path.
 - The diagnostic recorder retains event history and payload samples for the experiment. Its memory grows with the trace. Replace it with bounded, payload-free instrumentation before reusing this path for serving. Kernel and OTP memory, temporary parse copies and recorder allocations are outside the reader's credit measurement.
 - Local cleanup is timed from **detection**, not from the instant the client disconnected. The end timestamp is when the recorder sees the close report; the test samples processes and sockets separately after a further 200 ms. An upstream that's silent can delay detection until a write or timeout. Local close is not proof of remote cancellation or a zero bill.

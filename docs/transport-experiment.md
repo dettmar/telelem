@@ -45,10 +45,10 @@ The pinned SDK (`openai/_streaming.py`) ends iteration **cleanly** on the first 
 - The exact `data: [DONE]` event is **held**, not forwarded, until Mint reports the HTTP body complete (the chunked terminator arrived). The attempt then forwards it and calls `Handoff.finish(h, {:upstream_done, reason})`, and only if every one of these holds:
   - it is the released winner;
   - every earlier event has been transferred;
-  - the finish_reasons seen were all in `stop`/`tool_calls`;
+  - the finish_reasons seen were all in `stop`/`tool_calls`/`length`;
   - there was no error event and no violation.
 
-  Anything else drops the held `[DONE]` and ends without `finish`: the result is `incomplete` after commit, `failed` before. `length`, `content_filter` and other reasons are outside the M1 grammar and are not claimed as success.
+  Anything else drops the held `[DONE]` and ends without `finish`: the result is `incomplete` after commit, `failed` before. `content_filter` and other reasons are outside the grammar and are not claimed as success. `length` was outside it too in the M1 runs below; it was added later (D-028).
 - The upstream's own finish chunk is forwarded unchanged when it arrives. The gateway never synthesizes or rewrites a finish chunk, `[DONE]` or the chunked terminator.
 - **Error event.** Reading stops. With content already held, the attempt is released and the error event forwarded, so the SDK raises `APIError` with the provider message. The handoff then ends `incomplete`, and the attempt records `{:upstream_error_event, msg}`. With no content, the attempt fails before commit, nothing is forwarded, and the client gets 502.
 - On `incomplete`, or a downstream write error, the handler raises `Gateway.Aborted`. Bandit then closes the connection **without** the chunked terminator.
@@ -103,7 +103,7 @@ The independent fixture has no fault for these byte sequences. In these cases th
 | content, error event, `[DONE]`, complete body | SDK `APIError`, **gateway `:done`** | SDK `APIError` ("scripted upstream error"); handoff `incomplete`; attempt `{:upstream_error_event, _}`; no `[DONE]` written |
 | error event, `[DONE]`, complete body | SDK `APIError` (forwarded), **gateway `:done`** | SDK `InternalServerError` 502; `{:failed, :no_winner}`; nothing written |
 
-The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Bandit as upstream. It is transport logic only and is **not** M1 evidence. It also repeats the terminal grammar: `[DONE]` held across an abort; exact `[DONE]` after `stop`/`tool_calls` only; `[DONE] `, `data:[DONE]x`, `length`, a missing finish, an event after `[DONE]`, and an `event:` field never become done; error events. It covers:
+The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Bandit as upstream. It is transport logic only and is **not** M1 evidence. It also repeats the terminal grammar: `[DONE]` held across an abort; exact `[DONE]` after `stop`/`tool_calls`/`length` only; `[DONE] `, `data:[DONE]x`, `content_filter` and unknown reasons, `length` without `[DONE]` or a complete body, a missing finish, an event after `[DONE]`, and an `event:` field never become done; error events. It covers:
 
 - credit gating and pause at `high_water` with no further reads;
 - cancel while paused closes the socket in < `cleanup_timeout`;

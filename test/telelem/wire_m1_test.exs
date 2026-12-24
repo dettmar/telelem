@@ -531,12 +531,23 @@ defmodule Telelem.WireM1Test do
 
   defp sdk_success?(sdk), do: sdk["exception"] == nil and sdk["iterator_ended"] == true
 
-  test "grammar control: finish chunk + exact [DONE] + complete body is the only success", ctx do
+  test "grammar control: `stop` + exact [DONE] + complete body is a success", ctx do
     {sdk, evs, report} =
       scripted_case(ctx, "control", [{:send, @hello}, {:send, @stop}, {:send, @done}])
 
     assert sdk_success?(sdk) and sdk["content"] == "Hello" and sdk["finish_reason"] == "stop"
     assert {:done, _} = report.outcome
+    assert downstream_end(evs) == :terminator
+  end
+
+  test "grammar: a finish_reason `length` + exact [DONE] + complete body is a success", ctx do
+    {:send, length} = Bytes.chunk_ev(%{}, "length")
+
+    {sdk, evs, report} =
+      scripted_case(ctx, "length", [{:send, @hello}, {:send, length}, {:send, @done}])
+
+    assert sdk_success?(sdk) and sdk["content"] == "Hello" and sdk["finish_reason"] == "length"
+    assert {:done, {:upstream_done, "length"}} = report.outcome
     assert downstream_end(evs) == :terminator
   end
 

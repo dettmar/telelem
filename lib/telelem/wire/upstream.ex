@@ -61,7 +61,7 @@ defmodule Telelem.Wire.Upstream do
       `{:error, :unconfirmed}` the attempt ends `:finish_unconfirmed` and
       never retries), and only if:
       the attempt was released, every earlier event was transferred, a
-      `finish_reason` in `#{inspect(["stop", "tool_calls"])}` was seen (and no other), no
+      `finish_reason` in `#{inspect(["stop", "tool_calls", "length"])}` was seen (and no other), no
       error event and no protocol violation. Otherwise the held `[DONE]` is
       dropped and the attempt ends without `finish`: the coordinator reports
       `incomplete` (after commit) or `failed`. The upstream's own finish
@@ -970,7 +970,7 @@ defmodule Telelem.Wire.Upstream do
   defp response({:done, ref}, %{ref: ref, ended: nil} = s), do: %{s | ended: :done}
   defp response(_other, s), do: s
 
-  @supported_finish ["stop", "tool_calls"]
+  @supported_finish ["stop", "tool_calls", "length"]
 
   defp enqueue({kind, ev}, s) do
     s = %{s | stats: %{s.stats | events_in: s.stats.events_in + 1}}
