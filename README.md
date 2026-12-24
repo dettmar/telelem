@@ -1,7 +1,114 @@
+<p align="center">
+  <img src="docs/telelem-logo.png" alt="telelem: resilient token routing" width="480">
+</p>
+
 # telelem
 
-telelem is a proposed Elixir/OTP gateway for LLM requests. Its first goal is to let a developer run their own SDK against two local deployments, interrupt a stream, and see exactly what the gateway did and what the client received.
+[![CI](https://github.com/dettmar/telelem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dettmar/telelem/actions/workflows/ci.yml)
+[![Security checks](https://github.com/dettmar/telelem/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/dettmar/telelem/actions/workflows/security.yml)
 
-**Status: M1 engineering gate passed.** [Rerun the real-SDK experiment](docs/m1-results.md) to see why the gateway switches deployments on a refused connection but reports an interrupted committed stream to the caller. The [engineering roadmap](docs/roadmap.md) tracks the work beyond the experiment.
+An LLM gateway in Elixir/OTP that switches deployments only when that is safe, and keeps a receipt of what it did with each request.
 
-[Run the sandbox gateway](docs/sandbox.md) · [Contribute and run the checks](CONTRIBUTING.md) · [Documentation index for agents](llms.txt) · [CI and releases](docs/releasing.md)
+> [!IMPORTANT]
+> **Status: engineering experiment, not for production.** telelem runs on one machine, on loopback, with synthetic data and throwaway keys. No real provider is supported, and there is no release.
+>
+> Automated tests cover the parts below, some of them with stand-ins. No test starts the built gateway with `up`.
+
+## What works today
+
+- **Streaming chat completions.** `POST /v1/chat/completions` over HTTPS. The request body is passed on unchanged. The stream experiment below uses the OpenAI Python SDK 3.52.0 with a test gateway; no test uses an SDK with the built one.
+- **Safe fallback.** One route has two deployments. If the preferred one refuses the connection, the gateway can try the other, once, if it is available and there is time and capacity left. It never resends a request that may have reached an upstream.
+- **Receipts.** Each receipt lists what the gateway did for one request: dispatches, refusals and the outcome.
+- **Route changes.** Read, plan and apply from a command line client, MCP tools or a small web page. All three change the same route, and a change based on an old revision is refused. No test runs the web page's script.
+- **Separate keys.** The client key sends requests and reads its receipts. The operator key reads and changes the route.
+
+## Quickstart
+
+You need Linux with a local Docker daemon, `git`, `jq`, Python 3 and [`uv`](https://docs.astral.sh/uv/). You need no provider key. Only the clone and the two setup commands use the network.
+
+```sh
+git clone https://github.com/dettmar/telelem.git
+cd telelem
+scripts/setup
+(cd fixtures/wire && uv sync --locked)
+```
+
+### See how broken streams are handled
+
+```sh
+integration/m1/run
+```
+
+This runs the real SDK against a test gateway and scripted upstreams that refuse connections or break off mid-stream. It prints the folder with the evidence; [the results guide](docs/m1-results.md) explains what to look for.
+
+### Start the sandbox gateway
+
+Build it once, from a clean checkout:
+
+```sh
+umask 077
+WORK=$HOME/telelem-sandbox; mkdir "$WORK"
+OUT=$WORK/artifact DIR=$WORK/sandbox
+IMG=$(docker image inspect --format '{{.Id}}' telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0)
+scripts/runtime/build --image-id "$IMG" --commit "$(git rev-parse HEAD)" --out "$OUT"
+SHA=...   # the "artifact identity" that the build printed
+```
+
+Then start it, in the same shell:
+
+```sh
+LOG=$WORK/up-1.log
+scripts/telelem up --sandbox --dir "$DIR" --out "$OUT" --artifact-sha256 "$SHA" >"$LOG" &
+UP=$!
+```
+
+It is up when `$LOG` has a line with `"event":"ready"`. The gateway publishes no port, so clients must join its container's network. Continue with [step 2 of the sandbox guide](docs/sandbox.md#2-start) to send a request, read its receipt, change the route and stop the gateway.
+
+## When something goes wrong
+
+For a request that the gateway has accepted, before a stream starts:
+
+| What happened | What the client gets |
+| --- | --- |
+| The preferred deployment refused the connection, and the other one is available | The other deployment's answer. If that attempt fails too, a 502, 503 or 504 for the reasons below |
+| The preferred deployment refused the connection, and there is no other to try | 502 |
+| The gateway read a complete 429 response from the upstream | 429, with `upstream_status` |
+| It read another complete response that is not an event stream with status 200 | 502, with the upstream's status in `upstream_status` |
+| It recorded a timeout | 504 |
+| No slot is free, the dispatch budget is spent, or the first attempt could not be started | 503. Without a slot or budget, the request is not sent to an upstream |
+| Another failure, such as an upstream response that broke off | 502 |
+
+If a stream breaks or times out after it has started, the client gets the part that arrived, then a closed connection without `[DONE]`. In the stream experiment, the OpenAI SDK then raises an error.
+
+An answer with `upstream_status` also passes on the upstream's `Retry-After`, but only if it is one whole number of seconds from 0 to 3600. Dates and larger values are dropped. The gateway itself never waits or retries because of it.
+
+A stream carries its request ID in the `x-telelem-rid` header. So does an error answer to a request that can have a receipt. A request refused earlier, for example for its key, has no receipt and no ID.
+
+Read a receipt at `GET /v1/receipts/ID` with the client key. It says whether its own evidence is complete, and never contains message content or keys. Receipts are kept in memory and are gone after a restart. When the store is full, it drops the oldest events, not whole receipts: the `completeness` of an old receipt first becomes `incomplete`, and the receipt is not found once all its events are gone.
+
+The [contracts](docs/m2a-contracts.md) have the exact rules.
+
+## Limits
+
+- **Synthetic use only.** Do not use real provider keys or real data, and do not expose the gateway to a network.
+- **Small scope.** One machine, one route, two deployments of the same protocol, streaming answers only.
+- **Fixed ceilings.** At most 128 upstream attempts at once, and 1,000,000 dispatches per start. A refused connection does not count as a dispatch. When the dispatches are used up, the gateway answers 503 until it is restarted.
+- **No usage or cost figures.** Receipts always report usage as `unknown`.
+- **No license yet.** You can read the code, but no permission to reuse it has been granted.
+
+## Documentation
+
+- [Sandbox guide](docs/sandbox.md): build, start, use and stop the gateway
+- [Contracts](docs/m2a-contracts.md): routes, receipts, error answers and route operations
+- [Stream experiment](docs/m1-results.md): what was tested, and what it does not show
+- [Roadmap](docs/roadmap.md): proposed work, not shipped features
+- [Test runner](docs/runner.md) and [CI and releases](docs/releasing.md)
+- [Index for agents](llms.txt)
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the checks to run and what to include in a change.
+
+## Security
+
+Do not report a vulnerability in a public issue. [SECURITY.md](SECURITY.md) explains how to report one privately.
