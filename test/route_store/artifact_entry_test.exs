@@ -166,7 +166,8 @@ defmodule RouteStore.ArtifactEntryTest do
     assert rest ==
              exec <>
                """
-                 /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM "$A/rt" -noinput \\
+                 /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \\
+                 -mode embedded -boot_var TELELEM "$A/rt" -noinput \\
                  -boot "$R/telelem" -config "$R/sys.config" \\
                  -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit"
                """
