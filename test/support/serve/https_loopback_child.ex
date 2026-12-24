@@ -199,9 +199,9 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   `OneShotSSL.Permit.arm/1`), then Diagnostics and, with nothing in between
   but `diagnostics ok`, the bind with `accepted_options/0`: `permit_options(0)`
   with only the plug replaced by the fixture-only `__MODULE__.Fixed` (one
-  fixed length-delimited `GET` response, `Telelem.Serve.HTTP` is not used)
-  and only `http_1_options` `max_requests` raised from the policy's `1` to
-  `2`, so a completed response does not end the connection. Bandit's
+  fixed length-delimited `GET` response, `Telelem.Serve.HTTP` is not used),
+  which does not ask for a close, so a completed response does not end the
+  connection. Bandit's
   `handshake_timeout`, `read_timeout`, `shutdown_timeout` and every other
   option keep their values. It prints `ready` like `:permit`, then `accepted
   pid <os pid>` (decimal; the test uses it only to read `/proc`). The child
@@ -920,12 +920,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
 
   @doc false
   # The `:accepted` mode's Bandit options: `permit_options(0)` with only the
-  # plug and `http_1_options` `max_requests` replaced; see the moduledoc.
-  def accepted_options do
-    permit_options(0)
-    |> Keyword.replace!(:plug, {__MODULE__.Fixed, @path})
-    |> Keyword.update!(:http_1_options, &Keyword.replace!(&1, :max_requests, 2))
-  end
+  # plug replaced; see the moduledoc.
+  def accepted_options, do: Keyword.replace!(permit_options(0), :plug, {__MODULE__.Fixed, @path})
 
   @doc false
   # Called by `HeldListenSSL.listen/2` in the listener process before

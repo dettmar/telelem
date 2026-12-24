@@ -48,9 +48,10 @@ defmodule Telelem.Serve.Listener do
   most 250 ms). `:ok` only if both stopped normally and they and the socket's owner are
   dead. A timeout kills nothing.
   Thousand Island's own drain is longer: it gives an open connection `shutdown_timeout`
-  (default 15 s, unchanged here), and it stops its 100 acceptor supervisors one after the
-  other, so a lower value would not bound the whole stop. A connection that outlasts the
-  1000 ms gives `:error` and may stay open until the VM halts.
+  (default 15 s, unchanged here), and it stops its acceptor supervisors one after the
+  other, so a lower value would not bound the whole stop. An idle connection, kept after a
+  complete stream, closes at once. One that is busy, or that has not sent its first byte,
+  and outlasts the 1000 ms gives `:error` and may stay open until the VM halts.
 
   Limits: the starts, the final check and the address read are not bounded here. The final
   check is a snapshot. The fence acts on the runner's exit only: not on a runner that is

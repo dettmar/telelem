@@ -442,7 +442,7 @@ defmodule Telelem.Serve.HTTPTest do
 
   # ── Real Requester protocol, real Handoff ───────────────────────────────
 
-  test "completion: real Requester.serve, chunked 200 with owned headers and no content-length; only the server writes the terminator, once",
+  test "completion: real Requester.serve, chunked 200 with owned headers and no content-length; the terminator is written once",
        ctx do
     c = handoff_pipeline(ctx, Transport.new([@body]))
     h = c.h
@@ -990,13 +990,15 @@ defmodule Telelem.Serve.HTTPTest do
 
     conn = prior.(Adapter.conn(test, [{:ok, "abc"}], hdrs(3)))
     done = HTTP.serve(conn, ctx.opts, runner)
-    assert %Plug.Conn{state: :chunked, status: 200} = done
+    # Ended here, so the server writes nothing more.
+    assert %Plug.Conn{state: :sent, status: 200} = done
     assert_receive {:adapter, :send_chunked, 1, 200, headers}
     # The earlier plug's x-request-id is gone; the adapter's own id is added once.
     assert headers == HTTP.stream_headers() ++ [{"x-telelem-rid", @rid}]
     assert_receive {:adapter, :chunk, 2, "x"}
     assert_receive {:adapter, :chunk, 3, @marker}
-    refute_received {:adapter, :chunk, _, ""}
+    assert_receive {:adapter, :chunk, 4, ""}
+    refute_received {:adapter, :chunk, _, _}
     refute_received :hook_ran
 
     conn = prior.(Adapter.conn(test, [], hdrs(3, auth: nil)))
