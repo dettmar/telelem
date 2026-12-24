@@ -776,7 +776,7 @@ defmodule Telelem.WireUpstreamTest do
         send(test, {:raw_request, recv_request(s, "")})
 
         for {p, i} <- Enum.with_index(parts) do
-          if i > 0, do: Process.sleep(30)
+          if i > 0, do: Process.sleep(if(length(parts) > 2, do: 5, else: 30))
           _ = :ssl.send(s, p)
         end
 
@@ -869,6 +869,119 @@ defmodule Telelem.WireUpstreamTest do
       assert r.reason == :finished
       assert List.last(for {:data, d} <- r.msgs, do: d) == @done
       assert {:done, {:upstream_done, "stop"}} in r.msgs
+    end
+  end
+
+  # ── interim (1xx) responses: only the final response decides ──
+
+  @early "HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n"
+
+  test "a stream after one or two interim responses completes, however the bytes are split",
+       ctx do
+    final = raw_response(:chunked)
+    # Cuts inside the interim status line, its empty line and the final status line.
+    whole = @early <> final
+    n = byte_size(@early)
+
+    cut = fn at ->
+      [binary_part(whole, 0, at), binary_part(whole, at, byte_size(whole) - at)]
+    end
+
+    for parts <-
+          [
+            [whole],
+            [@early, final],
+            [@early <> @early <> final],
+            [@early, @early, final],
+            ["HTTP/1.1 100 Continue\r\n\r\n" <> final],
+            # Mint also ends lines at a bare LF.
+            ["HTTP/1.1 103 Early Hints\nlink: </x>\n\n" <> final]
+          ] ++ Enum.map([5, n - 3, n - 2, n - 1, n + 5], cut) do
+      r = run_raw(ctx, parts)
+      assert r.reason == :finished, inspect({parts, r.reason})
+      assert for({:data, d} <- r.msgs, do: d) == sse_events()
+      assert {:done, {:upstream_done, "stop"}} in r.msgs
+      assert r.report.attempts.primary.charge == :possible
+    end
+  end
+
+  # `bytes` whole, then cut in two at each offset, then in pieces of 100 bytes.
+  defp splits(bytes, cuts) do
+    pieces = for <<piece::binary-size(100) <- bytes>>, do: piece
+    left = rem(byte_size(bytes), 100)
+
+    [[bytes], pieces ++ [binary_part(bytes, byte_size(bytes), -left)]] ++
+      for at <- cuts,
+          do: [binary_part(bytes, 0, at), binary_part(bytes, at, byte_size(bytes) - at)]
+  end
+
+  test "a long interim status line or header does not make the outcome depend on the split",
+       ctx do
+    x = String.duplicate("x", 300)
+    lf = &String.replace(&1, "\r\n", "\n")
+    reason = "HTTP/1.1 103 " <> x <> "\r\n\r\n"
+    link = "HTTP/1.1 103 Early Hints\nlink: <" <> x <> ">\n\n"
+    [head, _] = String.split(raw_response(:chunked), "\r\n\r\n", parts: 2)
+    lf_stream = lf.(head <> "\r\n\r\n") <> chunked(sse_events())
+
+    for early <- [reason, link],
+        n = byte_size(early),
+        {final, expected} <- [
+          {raw_response(:chunked), :finished},
+          # Every line of the final head ends in a bare LF too.
+          {lf_stream, :finished},
+          {raw_response(:http10_chunked),
+           {:protocol_violation, {:unsupported_framing, {:http_version, {:http, {1, 0}}}}}}
+        ],
+        # Before, inside and after the line ends, and around the 12-byte starts.
+        parts <- splits(early <> final, [11, 12, 290, n - 4, n - 3, n - 2, n - 1, n, n + 11]) do
+      r = run_raw(ctx, parts)
+      assert r.reason == expected, inspect({Enum.map(parts, &byte_size/1), r.reason})
+      data = for {:data, d} <- r.msgs, do: d
+      assert data == if(expected == :finished, do: sse_events(), else: [])
+    end
+  end
+
+  test "an interim response vouches for nothing in the final one", ctx do
+    # The interim head claims what a stream needs; the final response lacks it.
+    early =
+      "HTTP/1.1 103 Early Hints\r\n" <> @sse_head <> "transfer-encoding: chunked\r\n\r\n"
+
+    lf = "HTTP/1.1 103 Early Hints\n\n"
+    http10 = {:unsupported_framing, {:http_version, {:http, {1, 0}}}}
+
+    for {parts, reason} <- [
+          {[early <> raw_response(:http10_chunked)], {:protocol_violation, http10}},
+          {[early, raw_response(:http10_chunked)], {:protocol_violation, http10}},
+          {[lf <> raw_response(:http10_chunked)], {:protocol_violation, http10}},
+          {[early <> raw_response(:close_delimited)],
+           {:protocol_violation, {:unsupported_framing, :close_delimited}}},
+          {[early <> "HTTP/1.1 429 Busy\r\ncontent-length: 2\r\n\r\n{}"],
+           {:upstream_status, 429, "{}"}},
+          # No final response at all.
+          {[early], {:upstream_broken, :closed, %{done_held: false}}}
+        ] do
+      r = run_raw(ctx, parts)
+      assert r.reason == reason, inspect({parts, r.reason})
+      assert r.msgs == [{:failed, :no_winner}]
+      assert r.report.attempts.primary.charge == :possible
+    end
+  end
+
+  test "a 101 is final: a stream after it is another protocol's bytes, never forwarded", ctx do
+    switch = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\n"
+
+    for parts <- [
+          [switch <> "\r\n" <> raw_response(:chunked)],
+          [switch <> "\r\n", raw_response(:chunked)],
+          [@early <> switch <> "\r\n" <> raw_response(:chunked)],
+          # Even one that calls itself a stream.
+          [switch <> @sse_head <> "transfer-encoding: chunked\r\n\r\n" <> chunked(sse_events())]
+        ] do
+      r = run_raw(ctx, parts)
+      assert {:upstream_status, 101, _} = r.reason
+      assert r.msgs == [{:failed, :no_winner}]
+      assert r.report.attempts.primary.charge == :possible
     end
   end
 end
