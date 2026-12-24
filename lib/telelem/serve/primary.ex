@@ -247,8 +247,7 @@ defmodule Telelem.Serve.Primary do
       %{request_id: id, handoff: pid | nil,
         activation: :not_sent | :refused | :unconfirmed | :confirmed,
         go: :not_sent | :unconfirmed,
-        cancel: :submitted | :not_submitted,
-        deadline_passed: boolean}
+        cancel: :submitted | :not_submitted}
 
     * `activation`: what step 5 established. `:not_sent`: no activation
       was submitted (`handoff: nil`; a late inactive child may exist, see
@@ -263,9 +262,6 @@ defmodule Telelem.Serve.Primary do
       typed errors (it sends GO only on its success path); `:unconfirmed`
       when it raised, threw, exited or returned an unknown shape.
     * `cancel`: whether this call submitted the one requester cancel (below).
-    * `deadline_passed`: whether `now >= D` when this call gave up. `S` and `A`
-      are at most `D`, so `D` itself can end a start under any of the reasons
-      below; only this says that it had passed.
 
   Errors:
 
@@ -377,8 +373,7 @@ defmodule Telelem.Serve.Primary do
           handoff: pid() | nil,
           activation: activation(),
           go: :not_sent | :unconfirmed,
-          cancel: :submitted | :not_submitted,
-          deadline_passed: boolean()
+          cancel: :submitted | :not_submitted
         }
   @type reason ::
           :invalid_config
@@ -499,7 +494,7 @@ defmodule Telelem.Serve.Primary do
 
       case coordinator(cfg, meta, d, s, d - t1) do
         {:ok, h} -> launch(cfg, id, h, d, {payload, backup}, guard_opts)
-        {:error, why, h, activation} -> coordinator_failed(why, id, h, d, activation)
+        {:error, why, h, activation} -> coordinator_failed(why, id, h, activation)
       end
     end
   end
@@ -629,7 +624,7 @@ defmodule Telelem.Serve.Primary do
   end
 
   # Possibly active and exactly known: one cancel. Otherwise none.
-  defp coordinator_failed(why, id, h, d, activation) do
+  defp coordinator_failed(why, id, h, activation) do
     cancel =
       case why do
         :unconfirmed -> submit_cancel(h)
@@ -639,14 +634,7 @@ defmodule Telelem.Serve.Primary do
 
     {:error,
      {:coordinator, why,
-      %{
-        request_id: id,
-        handoff: h,
-        activation: activation,
-        go: :not_sent,
-        cancel: cancel,
-        deadline_passed: now() >= d
-      }}}
+      %{request_id: id, handoff: h, activation: activation, go: :not_sent, cancel: cancel}}}
   end
 
   # From here on the coordinator's activation is confirmed.
@@ -669,13 +657,13 @@ defmodule Telelem.Serve.Primary do
            }}
 
         {:not_sent, why} ->
-          launch_failed(why, :not_sent, id, h, d)
+          launch_failed(why, :not_sent, id, h)
 
         :unconfirmed ->
-          launch_failed(:unconfirmed, :unconfirmed, id, h, d)
+          launch_failed(:unconfirmed, :unconfirmed, id, h)
       end
     else
-      launch_failed(:deadline_exceeded, :not_sent, id, h, d)
+      launch_failed(:deadline_exceeded, :not_sent, id, h)
     end
   end
 
@@ -727,17 +715,10 @@ defmodule Telelem.Serve.Primary do
     end
   end
 
-  defp launch_failed(why, go, id, h, d) do
+  defp launch_failed(why, go, id, h) do
     {:error,
      {:launch, why,
-      %{
-        request_id: id,
-        handoff: h,
-        activation: :confirmed,
-        go: go,
-        cancel: submit_cancel(h),
-        deadline_passed: now() >= d
-      }}}
+      %{request_id: id, handoff: h, activation: :confirmed, go: go, cancel: submit_cancel(h)}}}
   end
 
   # The one requester cancel: submitted, never awaited. Nothing consumed.

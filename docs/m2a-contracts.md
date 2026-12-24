@@ -55,13 +55,13 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 | Before the first byte of a stream | HTTP | `code` | `type` |
 | --- | --- | --- | --- |
-| The upstream answered 429 | 429 | `upstream_rate_limited` | `upstream_error` |
-| The upstream answered anything else that is not status 200 with `text/event-stream` | 502 | `upstream_error` | `upstream_error` |
-| The request's deadline ended it, the connect timed out, or the upstream sent nothing for the response timeout | 504 | `gateway_timeout` | `gateway_error` |
+| The upstream's complete response was a 429 | 429 | `upstream_rate_limited` | `upstream_error` |
+| It was any other complete response that is not an event stream with status 200 | 502 | `upstream_error` | `upstream_error` |
+| The gateway recorded a timeout | 504 | `gateway_timeout` | `gateway_error` |
 | Admission refused it, or the start failed | 503 | `unavailable` | `gateway_error` |
-| Anything else, such as a refused connect, a TLS failure, a broken answer or a lost authority | 502 | `bad_gateway` | `gateway_error` |
+| No more specific cause was recorded, for example after a refused connect, a TLS failure, a broken response or a lost authority | 502 | `bad_gateway` | `gateway_error` |
 
-The upstream has answered once its final (not 1xx) response head is complete. The attempt ends there: the gateway closes the connection without waiting for the body, so a body that stalls, breaks off or never ends does not change the answer. A head that is still incomplete at the deadline is a 504. The deadline gives a 504 whichever process sees it first, also during the start; any other start failure is a 503.
+The answer states what the gateway recorded, not everything that happened. 429 and `upstream_status`: only if the gateway read the upstream's complete response, body included, and recorded it before answering. 504: only if the gateway recorded a timeout. 502 `bad_gateway`: no more specific cause was recorded; it does not rule out a timeout or an unfinished upstream error. Near the deadline a silent upstream can give either 504 or 502.
 
 Only `upstream_status`, an integer, comes from the upstream; it is present exactly when `type` is `upstream_error`. No upstream body, header (`Retry-After` included) or error text is passed on. An upstream 401 is a 502 here, because it is about the gateway's credential and not the client's. The status changes nothing else: no error answer from an upstream leads to a retry or a backup, and the dispatched unit stays encumbered. The ID says only where to look: the receipt still needs `receipt_read`, and it may be missing or evicted. A request refused before its coordinator can be active has no receipt. It gets the fixed `{"error":"..."}` body and no ID.
 

@@ -381,10 +381,10 @@ defmodule Telelem.Serve.HTTP do
 
           {"error":{"message":"...","type":"...","param":null,"code":"..."}}
 
-      `code` is the table's code. `type` is `upstream_error` if the upstream
-      answered, else `gateway_error`. `message` is fixed text for the code. If
-      the upstream answered, the object also has `upstream_status`, an integer,
-      and the message names it. Nothing else of the upstream's answer is kept
+      `code` is the table's code. `type` is `upstream_error` if the gateway
+      recorded a complete upstream response, else `gateway_error`. `message` is
+      fixed text for the code. An `upstream_error` also has `upstream_status`, an
+      integer, and the message names it. Nothing else of the upstream's answer is kept
       or sent: no body, header or reason phrase.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
@@ -414,22 +414,23 @@ defmodule Telelem.Serve.HTTP do
       (above) if the evidence has a request id, unless the coordinator was
       certainly never active (`activation: :not_sent | :refused`); else a fixed
       response.
-        * The upstream answered without a usable stream (`upstream: {:status,
-          n}`): `:upstream_rate_limited` (429) for 429, else `:upstream_error`
-          (502). A 401 is not passed on as one: it is about the gateway's
-          credential, not the client's.
-        * The request's deadline ended it: `:gateway_timeout`, whichever process
-          saw that first (the coordinator, the requester, the attempt's owner or
-          its guard: `upstream: :deadline`), and also during the start
-          (`deadline_passed: true`). So are a connect that timed out, an upstream
-          silent for the response timeout (both `upstream: :timeout`) and a
-          backup launch that ran out of time (`{:fallback, :expired |
-          :deadline_exceeded}`).
-        * A primary launch or coordinator start that used up its own shorter
-          limit before the deadline is `:unavailable`, like every other failed
-          start.
-        * Anything else after the start is `:bad_gateway`, also when an attempt
-          ended before the deadline and its owner's report was not observed.
+        * `upstream: {:status, n}`: `:upstream_rate_limited` (429) for 429, else
+          `:upstream_error` (502). A 401 is not passed on as one: it is about the
+          gateway's credential, not the client's.
+        * A recorded timeout: `:gateway_timeout`. That is one that the
+          coordinator, the requester or the attempt's owner reported (`upstream:
+          :deadline | :timeout`), or a backup launch that ran out of time
+          (`{:fallback, :expired | :deadline_exceeded}`).
+        * A failed launch of the primary, for whatever reason, is `:unavailable`.
+        * Anything else after the start is `:bad_gateway`, also when the attempt's
+          guard stopped it or its owner's report was not observed.
+
+      The answer states what the gateway recorded, not everything that happened.
+      429 and `upstream_status`: only if the gateway read the upstream's complete
+      response, body included, and recorded it before answering. 504: only if the
+      gateway recorded a timeout. 502 `bad_gateway`: no more specific cause was
+      recorded; it does not rule out a timeout or an unfinished upstream error.
+      Near the deadline a silent upstream can give either 504 or 502.
     * `{:aborted, ...}`, an inconsistent `:complete`, a `:no_write` after a
       writer call, an unknown result or a raise/throw/exit from `run/5`
       after a writer call, or a fixed response whose send raises, throws or
@@ -1124,9 +1125,8 @@ defmodule Telelem.Serve.HTTP do
 
   # See "Failed request" in the moduledoc.
   defp failed(conn, why, ev) do
-    ev = if is_map(ev), do: ev, else: %{}
-    upstream = Map.get(ev, :upstream)
-    code = if Map.get(ev, :deadline_passed), do: :gateway_timeout, else: code(why, upstream)
+    upstream = if is_map(ev), do: Map.get(ev, :upstream)
+    code = code(why, upstream)
 
     with id when is_binary(id) <- failed_id(why, ev),
          {:ok, message} <- Map.fetch(@failed_messages, code) do
@@ -1157,10 +1157,13 @@ defmodule Telelem.Serve.HTTP do
     IO.iodata_to_binary(object([[~s("error":), error]]))
   end
 
-  # Response codes from the log-safe `why` and the attempt's own end only.
-  defp code({:outcome, {:failed, _}}, {:status, 429}), do: :upstream_rate_limited
-  defp code({:outcome, {:failed, _}}, {:status, _}), do: :upstream_error
-  defp code({:outcome, {:failed, _}}, r) when r in [:deadline, :timeout], do: :gateway_timeout
+  # Response codes from the log-safe `why` and the owner's report only.
+  defp code({:outcome, {:failed, :no_winner}}, {:status, 429}), do: :upstream_rate_limited
+  defp code({:outcome, {:failed, :no_winner}}, {:status, _}), do: :upstream_error
+
+  defp code({:outcome, {:failed, :no_winner}}, r) when r in [:deadline, :timeout],
+    do: :gateway_timeout
+
   defp code(why, _upstream), do: code(why)
 
   defp code({:start, {:ingress, :unauthenticated}}), do: :unauthenticated

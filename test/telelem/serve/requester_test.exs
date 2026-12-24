@@ -239,18 +239,10 @@ defmodule Telelem.Serve.RequesterTest do
     # Sent only on the witness's normal end, so a witness crash cannot pass as this.
     await_mailbox!(r, &match?({:telelem_owner_witness, _, :activation_never_released}, &1))
     assert %{activation: :confirmed, go: :not_sent, cancel: :submitted, handoff: h} = failure
-    assert map_size(failure) == 6 and failure.deadline_passed == false
+    assert map_size(failure) == 5
     assert is_pid(h)
     rid = failure.request_id
-
-    assert sev == %{
-             request_id: rid,
-             activation: :confirmed,
-             go: :not_sent,
-             cancel: :submitted,
-             deadline_passed: false
-           }
-
+    assert sev == %{request_id: rid, activation: :confirmed, go: :not_sent, cancel: :submitted}
     safe!(res)
     reason = Primary.cancel_reason()
     assert calls(tr, r, :args) == [{Handoff, :submit_cancel, [h, reason]}]
@@ -590,11 +582,7 @@ defmodule Telelem.Serve.RequesterTest do
           {{:ended, :deadline, %{}}, :deadline},
           {{:ended, {:stopped, :after_connect, :deadline}, %{}}, :deadline},
           {{:ended, :upstream_timeout, %{}}, :timeout},
-          {{:connect_failed, :ambiguous, :timeout}, :timeout},
-          {{:connect_failed, :ambiguous, :tls_alert}, :other},
-          # A guard's stop before D is not the deadline's.
-          {{:ended, :guard_stop, %{}}, :other},
-          {{:ended, {:stopped, :before_request, :guard_stop}, %{}}, :other},
+          {{:connect_failed, :ambiguous, :timeout}, :other},
           {{:ended, {:error, secret}, %{}}, :other}
         ] do
       c = start!(ctx, 5_000)
@@ -631,42 +619,26 @@ defmodule Telelem.Serve.RequesterTest do
     end
   end
 
-  test "D seen first by the attempt's guard: its stop, or its kill without a report, is the deadline; elected or not",
+  test "after the deadline only the owner's own report makes it one: not a guard's stop, not a killed owner",
        ctx do
-    for {open, close} <- [{&attach!/1, &lose!/1}, {&elect!/1, &lose_elected!/1}],
-        event <- [
-          {:ended, :guard_stop, %{}},
-          {:ended, {:stopped, :before_request, :guard_stop}, %{}},
-          :killed
+    for {event, want} <- [
+          {{:ended, :deadline, %{}}, :deadline},
+          {{:ended, :guard_stop, %{}}, :other},
+          {:killed, :not_observed}
         ] do
       c = start!(ctx, 200)
       serve!(c, writer(self()), stream_grace_ms: 60_000, observe_ms: 60_000)
+      lose!(c)
+      wait_until!(c.d)
+      {req, report} = {c.req, {:telelem_wire, c.att, :primary, event}}
 
-      if event == :killed do
-        open.(c)
-        wait_until!(c.d)
-        Process.exit(c.att, :kill)
-      else
-        close.(c)
-        wait_until!(c.d)
-        {req, report} = {c.req, {:telelem_wire, c.att, :primary, event}}
-        att!(c, fn -> send(req, report) end)
-      end
+      if event == :killed,
+        do: Process.exit(c.att, :kill),
+        else: att!(c, fn -> send(req, report) end)
 
-      assert_receive {:result, _, {:no_write, {:outcome, {:failed, _}}, ev, _} = res}, @t
-      safe!(res)
-      assert %{upstream: :deadline, header: :not_called, cancel: :not_submitted} = ev
-      refute_received {:writer, _, _, _}
+      assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
+      assert ev.upstream == want
     end
-
-    # An upstream's answer stays one, however late its report is read.
-    c = start!(ctx, 200)
-    serve!(c, writer(self()), stream_grace_ms: 60_000, observe_ms: 60_000)
-    lose!(c)
-    wait_until!(c.d)
-    {req, status} = {c.req, {:ended, {:upstream_status, 429}, %{}}}
-    att!(c, fn -> send(req, {:telelem_wire, self(), :primary, status}) end)
-    assert_receive {:result, _, {:no_write, _, %{upstream: {:status, 429}}, _}}, @t
   end
 
   # The killed authority is reported by its supervisor; keep it out of the output.
@@ -683,14 +655,13 @@ defmodule Telelem.Serve.RequesterTest do
 
     for {d_ms, opts} <- [
           {5_000, [observe_ms: 50]},
-          # Not before D, so without a report it is the deadline.
           {300, [observe_ms: 60_000, stream_grace_ms: 0]}
         ] do
       c = start!(ctx, d_ms)
       serve!(c, writer(self()), opts)
       lose!(c)
       assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
-      assert ev.upstream == if(d_ms == 300, do: :deadline, else: :not_observed)
+      assert ev.upstream == :not_observed
       assert Process.alive?(c.att)
     end
 
@@ -970,22 +941,10 @@ defmodule Telelem.Serve.RequesterTest do
 
   # The attempt dispatches and closes with no winner.
   defp lose!(c) do
-    attach!(c)
-    h = c.h
-    assert att!(c, fn -> Handoff.cleaned(h, :primary, :possible) end) == :ok
-  end
-
-  # The same, elected but with nothing transferred.
-  defp lose_elected!(c) do
-    elect!(c)
-    h = c.h
-    assert att!(c, fn -> Handoff.cleaned(h, :primary, :possible) end) == :ok
-  end
-
-  defp attach!(c) do
     h = c.h
     assert {:ok, _} = att!(c, fn -> Handoff.attach(h, :primary) end)
     assert att!(c, fn -> Handoff.begin_dispatch(h, :primary) end) == :ok
+    assert att!(c, fn -> Handoff.cleaned(h, :primary, :possible) end) == :ok
   end
 
   defp finish(c, term) do
