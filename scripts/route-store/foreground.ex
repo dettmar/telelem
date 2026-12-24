@@ -416,6 +416,10 @@ defmodule RouteStore.Foreground.Composition do
   # new VM starts with all of it and knows nothing of an earlier one's exposure.
   @units 512
   @request_units 1
+  # Finished grants the ledger keeps one by one, for inspecting a fault; older ones only
+  # as totals, with their units still held. Needs a new op id for every reservation: the
+  # coordinator (Telelem.Handoff) makes a fresh reference for each one.
+  @keep_closed 64
   # Telelem.Instance's own defaults, stated because the foreground relies on them.
   @authority_restarts 3
   @authority_restart_s 5
@@ -483,6 +487,7 @@ defmodule RouteStore.Foreground.Composition do
       id: :telelem_listener_disabled,
       scope: %{tenant: tenant, route: route},
       limits: %{slots: 1, units: @units},
+      keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
       # No worker is ever started, so this transport is never called.
       transport: {:telelem_no_transport, nil},

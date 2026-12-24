@@ -40,7 +40,8 @@ defmodule RouteStore.DispatchBudgetTest do
 
     * Every request of the budget is a complete 200 under its own grant.
     * Each dispatched grant ends unresolved with its unit encumbered. Nothing is
-      settled, spent or refunded.
+      settled, spent or refunded. The ledger keeps the last 64 grants; the others are
+      in its `folded` totals, with their units.
     * The receipts store keeps all 2,048 events (four per request; it has room for
       32,768): the first receipt is as complete as the last. No event was dropped.
     * Past the budget: the fixed 503, an unchanged ledger, no upstream request. The
@@ -68,6 +69,7 @@ defmodule RouteStore.DispatchBudgetTest do
   @token "synthetic-rehearsal-token-0001"
   # Written out here rather than read from the composition or the store.
   @budget 512
+  @kept_grants 64
   @events_per_request 4
   @marker "data: [DONE]\n\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
@@ -102,8 +104,12 @@ defmodule RouteStore.DispatchBudgetTest do
     assert %{incarnation: 1, limits: %{slots: 1, units: @budget}} = snap
     assert %{active: 0, reserved_units: 0, spent_units: 0} = snap
     assert %{encumbered_units: @budget, available_units: 0} = snap
-    assert Enum.sort(Map.keys(snap.grants)) == Enum.sort(gids)
+    assert length(Enum.uniq(gids)) == @budget
+    assert Enum.sort(Map.keys(snap.grants)) == Enum.sort(Enum.take(gids, -@kept_grants))
     assert Enum.all?(Map.values(snap.grants), &match?(%{state: :unresolved, units: 1}, &1))
+    folded = @budget - @kept_grants
+    assert %{unresolved: ^folded, unresolved_units: ^folded} = snap.folded
+    assert %{released: 0, settled: 0, settled_units: 0} = snap.folded
 
     retained = @budget * @events_per_request
     assert %{retained: ^retained, receipts: @budget, evicted: 0} = Store.stats(c.receipts)
