@@ -4,12 +4,12 @@
 
 **Scope.** Use throwaway credentials and synthetic data only. The gateway listens on the loopback of its own container. That container has no other network and publishes no port, so clients must join its network, as shown below. `up` checks neither the data nor whether you may run it: each run needs its own authorization. A native crash may hand the gateway's memory to this host's crash handler, and trusted host users could observe the process.
 
-**Status: not yet run live.** Nobody has followed this guide from start to finish.
+**Status: tested in parts.** No automated test follows this guide from start to finish.
 
-- `up` is tested only with a stand-in for Docker. It has not started a real gateway.
+- `up` is tested only with a stand-in for Docker. No test starts the built gateway with it.
 - The operator key, the route operations, the MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
-- No MCP client or SDK has been tried. The `mcp` helper below is plain `curl`.
-- The web page's script has not run against a gateway, and the browser command below has not been tried.
+- No test uses an MCP client, or an SDK with this gateway. The `mcp` helper below is plain `curl`.
+- No test runs the web page's script or the browser command below.
 
 You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). The web page also needs `openssl` and a container image with Chromium. Run every command in one Bash shell, from a clean checkout.
 
