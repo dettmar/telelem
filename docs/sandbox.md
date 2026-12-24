@@ -131,6 +131,8 @@ Send the request only after the lanes have printed their `telelem-wire/1` line. 
 2. Events of one `data:` line with a JSON object, the last of them with the `finish_reason` `stop`, `tool_calls` or `length`.
 3. `data: [DONE]`, then the final empty chunk.
 
+The gateway may send its next request on the same connection. If your upstream does not support that, answer with `Connection: close`. Send nothing on a connection between two requests, and close an idle one after 5 seconds or later: the gateway drops it after 3. To see a refused connection, wait those 3 seconds after the last request, or end the upstream (`docs/m2a-contracts.md` §2, "Upstream connections").
+
 For other answers, see "Truthful termination rules" in `docs/transport-experiment.md`: the gateway uses the same upstream reader as the M1 test gateway.
 
 ### Receipt

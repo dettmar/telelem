@@ -4,8 +4,9 @@ defmodule Telelem.Wire.Holder do
   runs, its `Telelem.Wire.Upstream` attempt owns the connection; the holder
   never sends, never parses and never starts a connection.
 
-  Off in the shipped profile: nothing there starts a holder or passes one to
-  an attempt (`:reuse`, see `Telelem.Wire.Upstream`, "Kept connections").
+  The ordinary composition starts one, under `start_supervisor/1`, and
+  `Telelem.Serve.Primary` passes it to every attempt (`:reuse`, see
+  `Telelem.Wire.Upstream`, "Kept connections").
 
   ## What it promises
 
@@ -42,6 +43,13 @@ defmodule Telelem.Wire.Holder do
   sockets here, and then the reuse. The most recently used connection is handed
   out first.
 
+  ## Loss and restart
+
+  `start_supervisor/1` starts a holder again after a crash, with an empty list, at
+  most 3 times within 60 s. One crash more ends the supervisor too, and nothing
+  starts another. A request that finds no holder, or a dead one, opens its own
+  connection and closes it. So losing a holder costs speed, not requests.
+
   ## Changing hands
 
   Every blocking `ssl` call is made for the attempt, not for the holder, in a
@@ -75,8 +83,11 @@ defmodule Telelem.Wire.Holder do
     * A blocked `ssl` process is not ended, only counted. Its socket stays open
       until the peer goes away.
     * A new holder does not know the sockets an earlier one was still closing.
-    * Bytes still on their way when `take/3` looks. See
-      `Telelem.Wire.Upstream`, "Kept connections".
+      They are not part of its `:max_idle`.
+    * A connection that an attempt closes itself is not counted here.
+    * Bytes still on their way when `take/3` looks. The attempt looks again, but
+      later ones can reach the client. See `Telelem.Wire.Upstream`, "Kept
+      connections".
   """
   use GenServer
 
@@ -85,6 +96,7 @@ defmodule Telelem.Wire.Holder do
 
   @defaults [max_idle: 128, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000]
   @call_ms 100
+  @restarts [max_restarts: 3, max_seconds: 60]
   @tags [:ssl, :ssl_closed, :ssl_error]
 
   @typedoc "A connection with the time of its handshake and the requests it has carried."
@@ -104,6 +116,26 @@ defmodule Telelem.Wire.Holder do
     end
 
     GenServer.start_link(__MODULE__, Map.new(Keyword.merge(@defaults, opts)))
+  end
+
+  @doc """
+  Starts a supervisor with one holder ("Loss and restart"). It is linked to the
+  caller; `opts` are those of `start_link/1`.
+  """
+  @spec start_supervisor(keyword()) :: Supervisor.on_start()
+  def start_supervisor(opts \\ []),
+    do: Supervisor.start_link([{__MODULE__, opts}], [strategy: :one_for_one] ++ @restarts)
+
+  @doc """
+  The holder that a supervisor from `start_supervisor/1` has now, or nil: there is
+  none, or no answer within `call_ms/0`. It may be gone by the time it is used.
+  """
+  @spec current(pid()) :: pid() | nil
+  def current(sup) do
+    case call(sup, :which_children, @call_ms) do
+      [{__MODULE__, pid, _, _}] when is_pid(pid) -> pid
+      _ -> nil
+    end
   end
 
   @doc """

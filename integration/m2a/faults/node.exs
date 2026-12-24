@@ -28,6 +28,7 @@ defmodule Telelem.Integration.FaultNode do
   alias Telelem.Ops.FileStore
   alias Telelem.Receipts.{Producer, Writer}
   alias Telelem.Serve.{Bearer, Diagnostics, Listener, LoggerContainment}
+  alias Telelem.Wire.Holder
 
   @tenant "local"
   @second "second"
@@ -292,6 +293,23 @@ defmodule Telelem.Integration.FaultNode do
 
       pids ->
         {%{error: "not_one_connection", connections: length(pids)}, node}
+    end
+  end
+
+  # ── Upstream connections ────────────────────────────────────────────────
+
+  # The kept connections by state, and the open files of this whole process (`ls` itself
+  # opens one).
+  defp command("holder", node) do
+    {:ok, files} = File.ls("/proc/self/fd")
+    counts = with pid when is_pid(pid) <- Holder.current(node.comp.holder), do: Holder.counts(pid)
+    {%{holder: counts, open_files: length(files)}, node}
+  end
+
+  defp command("kill-holder", node) do
+    case Holder.current(node.comp.holder) do
+      nil -> {%{error: "no_holder"}, node}
+      pid -> {%{killed: inspect(pid), down: inspect(kill(pid))}, node}
     end
   end
 

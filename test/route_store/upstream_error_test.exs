@@ -541,8 +541,9 @@ defmodule RouteStore.UpstreamErrorTest do
     port
   end
 
-  # Raw TLS: sends the bytes for the request's body, then nothing until the gateway closes.
-  # `{:close, bytes}`: closes right after them.
+  # Raw TLS: sends the bytes for the request's body, then nothing until the next request on
+  # that connection (the gateway keeps it only after a completed answer) or its close.
+  # `{:close, bytes}`: closes right after them. One connection at a time.
   defp stalling_port!(%{server: server}, answers) do
     opts = [:binary, ip: {127, 0, 0, 1}, active: false, cert: server[:cert], key: server[:key]]
     {:ok, listener} = :ssl.listen(0, opts)
@@ -556,7 +557,13 @@ defmodule RouteStore.UpstreamErrorTest do
   defp stall(listener, answers, test) do
     with {:ok, sock} <- :ssl.transport_accept(listener) do
       {:ok, sock} = :ssl.handshake(sock, @io)
-      body = stalled_request(sock, Map.keys(answers), "")
+      answer(sock, answers, test)
+      stall(listener, answers, test)
+    end
+  end
+
+  defp answer(sock, answers, test) do
+    with {:ok, body} <- stalled_request(sock, Map.keys(answers), "") do
       send(test, {:arrival, "a", body})
 
       case answers[body] do
@@ -566,19 +573,22 @@ defmodule RouteStore.UpstreamErrorTest do
 
         bytes ->
           :ok = :ssl.send(sock, bytes)
-          {:error, _} = :ssl.recv(sock, 0, @io)
+          answer(sock, answers, test)
       end
-
-      stall(listener, answers, test)
     end
   end
 
+  # Nothing at all, or a whole request: never a part of one.
   defp stalled_request(sock, bodies, seen) do
-    {:ok, bytes} = :ssl.recv(sock, 0, @io)
-    seen = seen <> bytes
+    case :ssl.recv(sock, 0, @io) do
+      {:ok, bytes} ->
+        seen = seen <> bytes
+        body = Enum.find(bodies, &String.ends_with?(seen, "\r\n\r\n" <> &1))
+        if body, do: {:ok, body}, else: stalled_request(sock, bodies, seen)
 
-    Enum.find(bodies, &String.ends_with?(seen, "\r\n\r\n" <> &1)) ||
-      stalled_request(sock, bodies, seen)
+      {:error, _} when seen == "" ->
+        :closed
+    end
   end
 
   defp pki do
