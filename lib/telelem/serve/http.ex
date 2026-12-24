@@ -384,8 +384,10 @@ defmodule Telelem.Serve.HTTP do
       `code` is the table's code. `type` is `upstream_error` if the gateway
       recorded a complete upstream response, else `gateway_error`. `message` is
       fixed text for the code. An `upstream_error` also has `upstream_status`, an
-      integer, and the message names it. Nothing else of the upstream's answer is kept
-      or sent: no body, header or reason phrase.
+      integer, and the message names it. It also has one `retry-after` header if the
+      upstream sent exactly one that is a whole number of seconds, `0..3600`; it is
+      written from the integer. Nothing else of the upstream's answer is kept or
+      sent: no body, other header or reason phrase.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
       does not compress it), `connection: close` and exactly one
@@ -1131,12 +1133,17 @@ defmodule Telelem.Serve.HTTP do
     with id when is_binary(id) <- failed_id(why, ev),
          {:ok, message} <- Map.fetch(@failed_messages, code) do
       {status, _} = Map.fetch!(@responses, code)
-      headers = fixed_headers(code) ++ [{"x-telelem-rid", id}]
+      headers = fixed_headers(code) ++ [{"x-telelem-rid", id}] ++ retry_after(upstream, ev)
       send_fixed(conn, status, headers, failed_json(code, message, upstream))
     else
       _ -> respond(conn, code)
     end
   end
+
+  defp retry_after({:status, _}, %{retry_after: n}) when n in 0..3600,
+    do: [{"retry-after", Integer.to_string(n)}]
+
+  defp retry_after(_upstream, _ev), do: []
 
   # No id for a start whose coordinator was certainly never active: there is no
   # receipt to look up.

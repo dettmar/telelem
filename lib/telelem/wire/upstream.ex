@@ -88,7 +88,9 @@ defmodule Telelem.Wire.Upstream do
       Still no request bytes were written, but it is not a refusal (timeout,
       untrusted certificate, ...); the controller must not fail over.
     * `{:ended, reason, stats}`: final, after the socket is closed and
-      `Handoff.cleaned/3` was acknowledged.
+      `Handoff.cleaned/3` was acknowledged. For a complete response that was
+      not a usable stream (`:upstream_status`), `stats.retry_after` is its
+      `Retry-After` as `retry_after/1` reads it, or nil.
 
   A `{:telelem_wire_probe, from, ref}` message is answered with
   `{ref, snapshot}`: a live view of retained bytes, credit and arming, for
@@ -188,8 +190,8 @@ defmodule Telelem.Wire.Upstream do
   nothing then). `kind`, `reason` and every nested term are atoms from fixed
   lists, an HTTP status integer, or `:other`. No upstream body, error
   message, TLS alert text, coordinator or requester reason term, socket,
-  pid, host or certificate is copied. `stats` carry counters, `claim` and a
-  `cleaned_ack` of `:ok | :error`.
+  pid, host or certificate is copied. `stats` carry counters, `claim`, a
+  `cleaned_ack` of `:ok | :error` and, as above, `retry_after`.
 
   **Timeout clamps applied (the only ones this slice can apply):**
 
@@ -539,6 +541,7 @@ defmodule Telelem.Wire.Upstream do
       framing: nil,
       role: :candidate,
       err_body: "",
+      retry_after: nil,
       rest: "",
       pending: :queue.new(),
       pending_bytes: 0,
@@ -913,7 +916,10 @@ defmodule Telelem.Wire.Upstream do
 
   defp handle(s, responses), do: Enum.reduce(responses, s, &response/2)
 
-  defp response({:status, ref, code}, %{ref: ref} = s), do: %{s | status: code}
+  # A later status (the one after a 1xx) drops what the earlier head said; its own
+  # head is still to be read.
+  defp response({:status, ref, code}, %{ref: ref} = s),
+    do: %{s | status: code, retry_after: :unread}
 
   defp response({:headers, ref, hs}, %{ref: ref, phase: :awaiting_status} = s) do
     ct = for({"content-type", v} <- hs, do: v) |> List.first()
@@ -922,7 +928,7 @@ defmodule Telelem.Wire.Upstream do
 
     cond do
       not (s.status == 200 and is_binary(ct) and String.starts_with?(ct, "text/event-stream")) ->
-        %{s | phase: :error_body, framing: framing}
+        %{s | phase: :error_body, framing: framing, retry_after: retry_after(hs)}
 
       framing == :chunked ->
         %{s | phase: :streaming, framing: :chunked}
@@ -937,6 +943,10 @@ defmodule Telelem.Wire.Upstream do
         )
     end
   end
+
+  # The head after an interim one: read for its Retry-After only.
+  defp response({:headers, ref, hs}, %{ref: ref, phase: :error_body, retry_after: :unread} = s),
+    do: %{s | retry_after: retry_after(hs)}
 
   defp response({:headers, ref, _trailers}, %{ref: ref} = s), do: s
 
@@ -1137,8 +1147,10 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  defp maybe_end(%{phase: :error_body, ended: :done} = s),
-    do: stop(s, {:upstream_status, s.status, s.err_body})
+  defp maybe_end(%{phase: :error_body, ended: :done} = s) do
+    s = %{s | stats: Map.put(s.stats, :retry_after, s.retry_after)}
+    stop(s, {:upstream_status, s.status, s.err_body})
+  end
 
   defp maybe_end(s), do: stop(s, end_reason(s))
 
@@ -1243,6 +1255,23 @@ defmodule Telelem.Wire.Upstream do
       te == ["chunked"] -> :chunked
       te == [] -> :close_delimited
       true -> {:transfer_encoding, te}
+    end
+  end
+
+  @max_retry_after 3600
+
+  @doc false
+  # The one `Retry-After` of a response head as whole seconds, `0..3600`, else
+  # nil: a repeated header, a date, a sign, any other byte, more than four digits
+  # or a larger number. It is dropped, not clamped: a shorter wait is not what the
+  # upstream asked for. Only the integer leaves here, never the header's bytes.
+  def retry_after(headers) do
+    with [v] <- for({"retry-after", v} <- headers, do: v),
+         true <- v =~ ~r/\A[0-9]{1,4}\z/,
+         n when n <= @max_retry_after <- String.to_integer(v) do
+      n
+    else
+      _ -> nil
     end
   end
 

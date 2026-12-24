@@ -23,6 +23,7 @@ defmodule RouteStore.UpstreamErrorTest.Upstream do
       status ->
         conn
         |> put_resp_content_type("application/json")
+        # Above the bound, so not passed on.
         |> put_resp_header("retry-after", "7331")
         |> put_resp_header("www-authenticate", "Bearer realm=UPSTREAM-MARKER-realm")
         |> put_resp_header("x-request-id", "UPSTREAM-MARKER-id")
@@ -45,7 +46,7 @@ defmodule RouteStore.UpstreamErrorTest do
   this VM. The body of a request tells the upstream what to answer.
 
   For each: the exact status and headers and the body (so nothing of the upstream's body
-  or headers), at most one arrival, and the receipt under the answer's own request id.
+  or headers but a bounded `Retry-After`), at most one arrival, and the receipt under the answer's own request id.
   A dispatched unit is not given back.
 
   An upstream that never completes its response ends at the deadline. Which process sees
@@ -117,6 +118,45 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "a Retry-After is passed on as whole seconds, and no other header", %{tmp_dir: dir} do
+    pki = pki()
+    tail = "x-upstream: MARKER\r\ncontent-length: 2\r\n\r\n{}"
+    limited = "HTTP/1.1 429 Too Many Requests\r\n"
+    early = "HTTP/1.1 103 Early Hints\r\nretry-after: 9\r\n\r\n"
+    chunked = "transfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+    trailer = "retry-after: 9\r\n\r\n"
+
+    rows = [
+      {"seconds", limited <> "Retry-After: 0030\r\n" <> tail, 429, ["30"]},
+      {"other-status", "HTTP/1.1 503 Busy\r\nretry-after: 3600\r\n" <> tail, 502, ["3600"]},
+      {"none", limited <> tail, 429, []},
+      {"large", limited <> "retry-after: 3601\r\n" <> tail, 429, []},
+      {"negative", limited <> "retry-after: -1\r\n" <> tail, 429, []},
+      {"date", limited <> "retry-after: Wed, 21 Oct 2026 07:28:00 GMT\r\n" <> tail, 429, []},
+      {"twice", limited <> "retry-after: 5\r\nretry-after: 5\r\n" <> tail, 429, []},
+      {"folded", limited <> "retry-after: 5\r\n x-injected: MARKER\r\n" <> tail, 429, []},
+      {"trailer", limited <> chunked <> trailer, 429, []},
+      # After interim responses only the final head counts.
+      {"early", early <> limited <> tail, 429, []},
+      {"final", early <> limited <> "Retry-After: 31\r\n" <> tail, 429, ["31"]},
+      {"only-trailer", early <> limited <> chunked <> trailer, 429, []},
+      {"every", early <> early <> limited <> "retry-after: 31\r\n" <> chunked <> trailer, 429,
+       ["31"]}
+    ]
+
+    answers = for {name, bytes, _, _} <- rows, into: %{}, do: {name, bytes}
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    for {name, _, status, seconds} <- rows do
+      {_id, body} = refused!(c, name, status, seconds)
+      assert %{"error" => %{"type" => "upstream_error"}} = JSON.decode!(body)
+      assert arrivals() == [{:arrival, "a", name}]
+    end
+
+    assert C.stop(c) == :ok
+  end
+
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
@@ -184,7 +224,7 @@ defmodule RouteStore.UpstreamErrorTest do
   # One request in its own process, as a server runs it, and its answer checked but for
   # the body: `{request id, body}`. Returns once the attempt's owner is gone, so that the
   # one slot is free.
-  defp refused!(c, body, status) do
+  defp refused!(c, body, status, retry_after \\ []) do
     conn =
       Task.async(fn ->
         Plug.Test.conn(:post, "/v1/chat/completions", body)
@@ -196,7 +236,8 @@ defmodule RouteStore.UpstreamErrorTest do
 
     assert conn.status in List.wrap(status), "#{body}: #{conn.status}"
     assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
-    assert Enum.sort(conn.resp_headers) == @headers ++ [{"x-telelem-rid", id}]
+    retry_after = for v <- retry_after, do: {"retry-after", v}
+    assert Enum.sort(conn.resp_headers) == @headers ++ retry_after ++ [{"x-telelem-rid", id}]
     refute conn.resp_body =~ "MARKER"
     await_idle!(c, System.monotonic_time(:millisecond) + @io)
     {id, conn.resp_body}

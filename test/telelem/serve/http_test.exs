@@ -863,6 +863,29 @@ defmodule Telelem.Serve.HTTPTest do
     end
   end
 
+  test "a retry-after is sent only with an upstream status, once, from an integer in bounds",
+       ctx do
+    lost = {:outcome, {:failed, :no_winner}}
+
+    for {upstream, seconds, sent} <- [
+          {{:status, 429}, 0, ["0"]},
+          {{:status, 503}, 3600, ["3600"]},
+          {{:status, 429}, nil, []},
+          {{:status, 429}, 3601, []},
+          {{:status, 429}, -1, []},
+          {{:status, 429}, 5.0, []},
+          {{:status, 429}, "5", []},
+          {{:status, 429}, "5\r\nx-injected: MARKER", []},
+          {:timeout, 5, []},
+          {:other, 5, []}
+        ] do
+      ev = %{request_id: @rid, upstream: upstream}
+      {line, plain, body} = split(no_write!(ctx, lost, ev))
+      {^line, headers, ^body} = split(no_write!(ctx, lost, Map.put(ev, :retry_after, seconds)))
+      assert headers == Enum.sort(plain ++ for(v <- sent, do: {"retry-after", v}))
+    end
+  end
+
   test "the abort log line is the fixed exception; the auth value is not in it (default formatter)",
        ctx do
     aborted = fn _cfg, _auth, _rd, _w, _o -> {:aborted, :x, %{}, %{}} end
