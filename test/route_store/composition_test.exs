@@ -158,7 +158,7 @@ defmodule RouteStore.CompositionTest do
     assert inst == Instance.handle(c.instance)
     assert rcpt == c.receipts and tree == c.tree
 
-    assert {:ok, %{mode: :sandbox, limits: %{max_pending: 256, max_retained: 1024}}} =
+    assert {:ok, %{mode: :sandbox, limits: %{max_pending: 1_024, max_retained: 32_768}}} =
              Producer.binding(cfg.producer, c.receipts)
 
     # Ops context over exactly this FileStore pid; the bindings are the same term.

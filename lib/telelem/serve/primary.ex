@@ -159,7 +159,7 @@ defmodule Telelem.Serve.Primary do
       `Store.producer/1` (a 5 s `GenServer.call`: a busy store delays setup,
       never a request) and accepted only if `Producer.binding/2` confirms it
       is that store's canonical handle, with actual mode `:sandbox` and
-      limits within the §2 ceilings (256 / 1024 / 512).
+      limits within the §2 ceilings (`Producer.within_ceilings?/1`).
     * `:tree`: the exact root pid of a `Telelem.Serve.Tree`. It is resolved
       **once**, here, with `Telelem.Serve.Tree.resolve/2` (default 5 s
       bound); any resolve error is `{:invalid, :tree}`. The resulting
@@ -357,8 +357,6 @@ defmodule Telelem.Serve.Primary do
   @start_opt_keys [:controller, :observer]
   @max_units 2_147_483_647
   @max_coordinator_ms 60_000
-  # Contract §2 initial ceilings (the same ones Handoff checks at init).
-  @ceilings %{max_pending: 256, max_retained: 1_024, max_event_bytes: 512}
   @launch_failures [:expired, :start_failed, :guard_down, :witness_down]
   @cancel_reason :launch_failed
 
@@ -448,7 +446,7 @@ defmodule Telelem.Serve.Primary do
   defp canonical_producer(store) do
     with {:returned, %Producer{} = p} <- contained(fn -> Store.producer(store) end),
          {:ok, %{mode: :sandbox, limits: l}} <- Producer.binding(p, store),
-         true <- Enum.all?(@ceilings, fn {k, max} -> Map.fetch!(l, k) <= max end) do
+         true <- Producer.within_ceilings?(l) do
       {:ok, p}
     else
       _ -> {:error, {:invalid, :store}}

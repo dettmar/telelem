@@ -246,6 +246,15 @@ defmodule Telelem.WireUpstreamTest do
     assert eventually(fn -> sockets_to(ctx.port) == [] end)
   end
 
+  # The option itself, not a timing: without it Linux can hold the request until
+  # the upstream acknowledges the last handshake message (about 40 ms).
+  test "the ungated upstream socket is opened with nodelay", ctx do
+    start(ctx)
+    upstream!()
+    assert [sock] = sockets_to(ctx.port)
+    assert :inet.getopts(sock, [:nodelay]) == {:ok, [nodelay: true]}
+  end
+
   test "cancel while paused for credit closes the TLS socket within the cleanup timeout", ctx do
     a = start(ctx)
     up = upstream!()

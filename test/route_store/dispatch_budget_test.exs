@@ -42,9 +42,8 @@ defmodule RouteStore.DispatchBudgetTest do
     * Each dispatched grant ends unresolved with its unit encumbered. Nothing is
       settled, spent or refunded. The ledger keeps the last 64 grants; the others are
       in its `folded` totals, with their units.
-    * The receipts store keeps its own bound: the last 1024 events, so the last 256
-      receipts of four events, complete. Older receipts are not found. No event was
-      dropped before it was retained.
+    * The receipts store keeps all 2,048 events (four per request; it has room for
+      32,768): the first receipt is as complete as the last. No event was dropped.
     * Past the budget: the fixed 503, an unchanged ledger, no upstream request. The
       composition lost nothing, still answers a receipt read and stops `:ok`.
 
@@ -71,7 +70,6 @@ defmodule RouteStore.DispatchBudgetTest do
   # Written out here rather than read from the composition or the store.
   @budget 512
   @kept_grants 64
-  @retained 1_024
   @events_per_request 4
   @marker "data: [DONE]\n\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
@@ -113,14 +111,11 @@ defmodule RouteStore.DispatchBudgetTest do
     assert %{unresolved: ^folded, unresolved_units: ^folded} = snap.folded
     assert %{released: 0, settled: 0, settled_units: 0} = snap.folded
 
-    evicted = @budget * @events_per_request - @retained
-    kept = div(@retained, @events_per_request)
-    assert %{retained: @retained, receipts: ^kept, evicted: ^evicted} = Store.stats(c.receipts)
+    retained = @budget * @events_per_request
+    assert %{retained: ^retained, receipts: @budget, evicted: 0} = Store.stats(c.receipts)
     assert %{overflow: 0, rejected: 0, store_down: 0} = Store.stats(c.receipts)
-    {gone, held} = Enum.split(ids, @budget - kept)
-    assert {404, _} = receipt(c.http, List.last(gone))
 
-    for id <- [hd(held), List.last(held)] do
+    for id <- [hd(ids), List.last(ids)] do
       assert {200, json} = receipt(c.http, id)
 
       assert %{"completeness" => "complete", "observed_outcome" => "done", "events" => evs} =
