@@ -170,6 +170,12 @@ defmodule Telelem.Wire.Upstream do
        and before every `transfer/2`, and every wait (for the upstream or
        for downstream credit) is bounded by the time left to `d`. Reaching
        `d` stops the attempt (`:deadline`); no `finish` is attempted.
+    7. A complete final (not 1xx) response head that is not status 200 with
+       `text/event-stream` stops the attempt at once with
+       `{:upstream_status, code}`, before the clock check: the body is not
+       waited for or kept, since nothing of it is ever passed on. The claim
+       stays `:possible`, as for any end after step 4. (Legacy attempts read
+       that body first.)
 
   Every end closes the Mint connection (and so its socket) before the
   voluntary `Handoff.cleaned/3`. After the attach, `cleaned/3` is sent only
@@ -831,6 +837,8 @@ defmodule Telelem.Wire.Upstream do
   # ── main loop ───────────────────────────────────────────────────────────
 
   defp loop(s) do
+    # Gated: a head that already decides the attempt, whatever its body does.
+    if refused_by_head?(s), do: stop(s, {:upstream_status, s.status, ""})
     # Gated: the deadline ends the attempt even while deliveries keep coming.
     if expired?(s), do: stop(s, :deadline)
     s = s |> forward() |> maybe_end() |> maybe_arm()
@@ -882,6 +890,13 @@ defmodule Telelem.Wire.Upstream do
           else: stop(s, {:upstream_timeout, s.limits.response_timeout_ms})
     end
   end
+
+  # `:error_body` is entered only on a complete head. After a 1xx one it stays, and
+  # the status is then the final response's as soon as Mint has its status line.
+  defp refused_by_head?(%{gate: g, phase: :error_body, status: code}),
+    do: g != nil and code not in 100..199
+
+  defp refused_by_head?(_s), do: false
 
   # Only time out while waiting for the upstream; waiting for credit is the
   # downstream's business (its send timeout ends it). Gated: both waits are

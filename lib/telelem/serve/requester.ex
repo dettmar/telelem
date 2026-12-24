@@ -91,7 +91,8 @@ defmodule Telelem.Serve.Requester do
       :handoff_down | :other}}`, `{:coordinator, {:refused, atom}}` (Handoff's
       activation refusals, else `:other`), `{:coordinator, :unconfirmed |
       :unrecognized}`, `{:launch, Primary.launch_why()}`, else `:other`.
-      `start_evidence` is `%{request_id, activation, go, cancel}` from the
+      `start_evidence` is `%{request_id, activation, go, cancel,
+      deadline_passed}` from the
       `failure` map (closed values, unknown ones `:other`), or `%{}` when
       the reason has none.
     * `:no_write` (from `serve/3`): no writer callback was invoked by this
@@ -125,11 +126,11 @@ defmodule Telelem.Serve.Requester do
   (`:submitted | :not_submitted`).
   Writer error reasons are not kept or forwarded.
 
-  `upstream` says how the last launched attempt's owner ended, only for the
-  outcome `{:failed, :no_winner}` (see "The owner's report"):
-  `{:status, 100..599}` (a complete upstream answer that was not a usable
-  stream), `:deadline` (the owner saw `D` pass), `:timeout` (no upstream data
-  for the response timeout) or `:other`; else `:not_observed`.
+  `upstream` says how the last launched attempt ended, only for an outcome that
+  its own end caused (see "The owner's report"): `{:status, 100..599}` (a
+  complete response head that was not a usable stream), `:deadline` (`D`
+  passed), `:timeout` (no upstream data for the response timeout, or a connect
+  that timed out) or `:other`; else `:not_observed`.
 
   `outcome` (and `why = {:outcome, outcome}`) is `:not_observed`, `:done`
   (the upstream terminal is only in `private`), or `{:incomplete |
@@ -151,14 +152,21 @@ defmodule Telelem.Serve.Requester do
   messages, and `h`'s own `{:closed, _}` (never awaited). On return its
   monitors are removed (flushing only their own `:DOWN`).
 
-  **The owner's report.** The coordinator's `{:failed, :no_winner}` does not say
-  why the attempt closed. Its owner does, in the one sanitized
+  **The owner's report.** The coordinator's `{:failed, :no_winner}`,
+  `:winner_closed` or `{:winner_down, _}` does not say why the attempt closed.
+  Its owner does, in the one sanitized
   `{:telelem_wire, owner, id, event}` it sends its controller, but only after
   the coordinator has answered it, so usually just after the outcome. If this
   process is the controller, it takes exactly that one message, from exactly
   the last launched owner. It waits at most `observe_ms`, not beyond the stream
   bound below, and no longer than the owner lives. Nothing is sent, launched or
   retried for it, and the outcome stands whatever it says.
+
+  `D` is seen by the owner and by its OwnerGuard, each on its own timer, and
+  either may act first. A guard's stop names no cause, and an owner that the
+  guard killed reports nothing. So those two are `:deadline` exactly if
+  `now >= D` once they are observed here: the guard never stops an owner for
+  the deadline before `D`, and the clock is the same.
 
   ## Protocol (one request, `D = handle.deadline_ms`)
 
@@ -222,7 +230,9 @@ defmodule Telelem.Serve.Requester do
   handled next, and the backup's own attach is refused. Otherwise a failed
   launch submits the one cancel (`Primary.cancel_reason/0`) and ends
   `{:fallback, launch_why}`, `launch_why` a `Primary.launch_why()`, or
-  `:not_prepared` for a handle without a backup.
+  `:not_prepared` for a handle without a backup. It is `:deadline_exceeded`
+  whenever `now >= D` by then: the launch's own limit can be `D`, and which of
+  its processes ends it then is not ordered.
 
   **The one cancel.** On a failed backup launch, a local header/data
   failure, an invalid chunk, a
@@ -468,13 +478,34 @@ defmodule Telelem.Serve.Requester do
 
   # ── The owner's report ──────────────────────────────────────────────────
 
-  # See "The owner's report" in the moduledoc. The owner sends it before it
-  # exits, so its :DOWN means that there is none.
-  defp owner_report(%{controller: c} = s, {:failed, :no_winner}) when c == self() do
+  # See "The owner's report" in the moduledoc.
+  defp owner_report(s, {:failed, r}) when r in [:no_winner, :winner_closed],
+    do: put_ev(s, :upstream, attempt_end(s))
+
+  defp owner_report(s, {:failed, {:winner_down, _}}), do: put_ev(s, :upstream, attempt_end(s))
+  defp owner_report(s, _outcome), do: s
+
+  defp attempt_end(s) do
+    case await_report(s) do
+      unexplained when unexplained in [:guard_stop, :not_observed] ->
+        cond do
+          now() >= s.d -> :deadline
+          unexplained == :guard_stop -> :other
+          true -> :not_observed
+        end
+
+      explained ->
+        explained
+    end
+  end
+
+  # The owner sends its report before it exits, so its :DOWN means that there is
+  # none.
+  defp await_report(%{controller: c} = s) when c == self() do
     owner = s.backup_owner || s.owner
     mon = Process.monitor(owner)
 
-    upstream =
+    report =
       receive do
         {:telelem_wire, ^owner, _id, event} -> owner_end(event)
         {:DOWN, ^mon, :process, _, _} -> :not_observed
@@ -483,15 +514,18 @@ defmodule Telelem.Serve.Requester do
       end
 
     Process.demonitor(mon, [:flush])
-    put_ev(s, :upstream, upstream)
+    report
   end
 
-  defp owner_report(s, _outcome), do: s
+  defp await_report(_s), do: :not_observed
 
   defp owner_end({:ended, {:upstream_status, code}, _}) when code in 100..599, do: {:status, code}
   defp owner_end({:ended, :deadline, _}), do: :deadline
   defp owner_end({:ended, {:stopped, _stage, :deadline}, _}), do: :deadline
+  defp owner_end({:ended, :guard_stop, _}), do: :guard_stop
+  defp owner_end({:ended, {:stopped, _stage, :guard_stop}, _}), do: :guard_stop
   defp owner_end({:ended, :upstream_timeout, _}), do: :timeout
+  defp owner_end({:connect_failed, _class, :timeout}), do: :timeout
   defp owner_end(_event), do: :other
 
   # ── Fallback ────────────────────────────────────────────────────────────
@@ -506,8 +540,12 @@ defmodule Telelem.Serve.Requester do
          {:ok, owner} <- launch_backup(backup) do
       stream(%{s | backup_owner: owner})
     else
-      {:error, why} -> settled(s) || cancel_end(s, Primary.cancel_reason(), {:fallback, why})
-      disposition -> disposition
+      {:error, why} ->
+        why = if now() >= s.d, do: :deadline_exceeded, else: why
+        settled(s) || cancel_end(s, Primary.cancel_reason(), {:fallback, why})
+
+      disposition ->
+        disposition
     end
   end
 
@@ -752,7 +790,8 @@ defmodule Telelem.Serve.Requester do
       request_id: if(is_binary(f[:request_id]), do: f[:request_id]),
       activation: closed(f[:activation], [:not_sent, :refused, :unconfirmed, :confirmed]),
       go: closed(f[:go], [:not_sent, :unconfirmed]),
-      cancel: closed(f[:cancel], [:submitted, :not_submitted])
+      cancel: closed(f[:cancel], [:submitted, :not_submitted]),
+      deadline_passed: f[:deadline_passed] == true
     }
   end
 

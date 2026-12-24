@@ -42,13 +42,19 @@ defmodule RouteStore.UpstreamErrorTest do
   Each request runs `Telelem.Serve.HTTP.call/2` in its own process on Plug's test adapter
   (no client socket, no listener). Its attempt is the real guarded
   `Telelem.Wire.Upstream`, which dials a synthetic Bandit upstream over TLS on loopback in
-  this VM. The body of a request tells the upstream what to answer.
+  this VM. The body of a request tells the upstream what to answer. Where the bytes or
+  their timing matter, the upstream is a raw TLS socket instead.
 
   For each: the exact status and headers and the body (so nothing of the upstream's body
   or headers), at most one arrival, and the receipt under the answer's own request id.
   A dispatched unit is not given back.
 
-  Not covered: the real SDK, a client socket, an upstream error whose body never ends.
+  The deadline is seen by several processes. One case forces the order in which the
+  attempt's guard acts first, with `:sys.suspend/1` on the authority and
+  `:erlang.suspend_process/1` on the attempt's owner. Another repeats a short deadline,
+  where any of them may be first.
+
+  Not covered: the real SDK, a client socket.
 
       scripts/mix test test/route_store/upstream_error_test.exs
   """
@@ -138,6 +144,98 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "a complete head decides, whatever the body does: it stalls inside a chunk, also after a 103, or breaks off",
+       %{tmp_dir: dir} do
+    pki = pki()
+    json = "content-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+    partial = ~s(80\r\n{"error":{"message":"UPSTREAM-MARKER)
+    limited = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 7331\r\n" <> json <> partial
+
+    answers = %{
+      "stall" => {limited, :hold},
+      "hints" => {"HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n" <> limited, :hold},
+      "break" => {"HTTP/1.1 500 Internal Server Error\r\n" <> json <> partial, :close}
+    }
+
+    ports = %{"a" => raw_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    for {body, status, upstream} <- [
+          {"stall", 429, 429},
+          {"hints", 429, 429},
+          {"break", 502, 500}
+        ] do
+      {id, json} = refused!(c, body, status)
+      assert %{"error" => %{"upstream_status" => ^upstream}} = JSON.decode!(json)
+      # The gateway closed the connection; a lane that holds never does.
+      assert_receive {:lane_closed, ^body}, @io
+      assert arrivals() == [{:arrival, "raw", body}]
+      assert kinds!(c, id, "possible") == @dispatched
+    end
+
+    assert C.stop(c) == :ok
+  end
+
+  test "boundary: a head still incomplete at the deadline is no answer yet: 504", %{tmp_dir: dir} do
+    pki = pki()
+    head = "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n"
+    ports = %{"a" => raw_port!(pki, %{"head" => {head, :hold}}), "b" => refusing_port()}
+    c = composition!(dir, ports, pki.ca_pem, 1_500)
+    {_id, body} = refused!(c, "head", 504)
+    assert %{"error" => %{"code" => "gateway_timeout"} = error} = JSON.decode!(body)
+    refute is_map_key(error, "upstream_status")
+    assert arrivals() == [{:arrival, "raw", "head"}]
+    assert C.stop(c) == :ok
+  end
+
+  test "the deadline seen first by the attempt's guard, forced: 504", %{tmp_dir: dir} do
+    pki = pki()
+    ports = %{"a" => raw_port!(pki, %{}, :held_handshake), "b" => refusing_port()}
+    c = composition!(dir, ports, pki.ca_pem, 3_000)
+    authority = Instance.authority(c.http.primary.authority)
+    request = chat(c, "never sent")
+
+    # The attempt is reserved and its connect waits for the lane's handshake.
+    assert_receive {:accepted, lane}, @io
+    assert [%{state: :reserved, owner: owner}] = Map.values(snapshot(c).grants)
+
+    # Hold it with the send permission in its mailbox, before its last check.
+    :ok = :sys.suspend(authority)
+    send(lane, :shake)
+    await_mail!(authority, &match?({:"$gen_call", _, {:authorize, _}}, &1))
+    true = :erlang.suspend_process(owner)
+    :ok = :sys.resume(authority)
+    await_mail!(owner, &match?({_, :ok}, &1))
+
+    # The guard's stop, sent at the deadline: that check takes it before the clock.
+    await_mail!(owner, &match?({:telelem_owner_stop, _}, &1))
+    true = :erlang.resume_process(owner)
+
+    {id, body} = refusal!(c, request, 504)
+    assert %{"error" => %{"code" => "gateway_timeout"}} = JSON.decode!(body)
+    assert_receive {:lane_closed, nil}, @io
+    assert arrivals() == []
+    assert kinds!(c, id, "possible") == @dispatched
+    assert C.stop(c) == :ok
+  end
+
+  test "a short deadline, repeated: always 504, whichever process sees it first", %{tmp_dir: dir} do
+    pki = pki()
+    ports = %{"a" => upstream_port!(pki, "a"), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 200)
+
+    for n <- 1..10 do
+      conn = Task.await(chat(c, "silent"), @io)
+      # On a slow machine it can pass during the start: the same status, maybe with no id.
+      assert {n, conn.status} == {n, 504}
+      assert conn.resp_body =~ ~s("gateway_timeout")
+      await_idle!(c, now() + @io)
+    end
+
+    refute Enum.any?(arrivals(), &match?({_, "b", _}, &1))
+    assert C.stop(c) == :ok
+  end
+
   test "a silent upstream until the deadline: 504, with a request id", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => upstream_port!(pki, "a"), "b" => upstream_port!(pki, "b")}
@@ -155,24 +253,27 @@ defmodule RouteStore.UpstreamErrorTest do
 
   # ── requests ────────────────────────────────────────────────────────────
 
-  # One request in its own process, as a server runs it, and its answer checked but for
-  # the body: `{request id, body}`. Returns once the attempt's owner is gone, so that the
-  # one slot is free.
-  defp refused!(c, body, status) do
-    conn =
-      Task.async(fn ->
-        Plug.Test.conn(:post, "/v1/chat/completions", body)
-        |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
-        |> Plug.Conn.put_req_header("content-length", "#{byte_size(body)}")
-        |> HTTP.call(c.http)
-      end)
-      |> Task.await(@io)
+  # One request in its own process, as a server runs it.
+  defp chat(c, body) do
+    Task.async(fn ->
+      Plug.Test.conn(:post, "/v1/chat/completions", body)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+      |> Plug.Conn.put_req_header("content-length", "#{byte_size(body)}")
+      |> HTTP.call(c.http)
+    end)
+  end
 
-    assert {body, conn.status} == {body, status}
+  defp refused!(c, body, status), do: refusal!(c, chat(c, body), status)
+
+  # The request's answer, checked but for the body: `{request id, body}`. Returns once
+  # the attempt's owner is gone, so that the one slot is free.
+  defp refusal!(c, request, status) do
+    conn = Task.await(request, @io)
+    assert {conn.status, conn.resp_body} == {status, conn.resp_body}
     assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
     assert Enum.sort(conn.resp_headers) == @headers ++ [{"x-telelem-rid", id}]
     refute conn.resp_body =~ "MARKER"
-    await_idle!(c, System.monotonic_time(:millisecond) + @io)
+    await_idle!(c, now() + @io)
     {id, conn.resp_body}
   end
 
@@ -180,10 +281,24 @@ defmodule RouteStore.UpstreamErrorTest do
   defp await_idle!(c, until) do
     cond do
       snapshot(c).active == 0 -> :ok
-      System.monotonic_time(:millisecond) >= until -> flunk("the slot was not freed")
+      now() >= until -> flunk("the slot was not freed")
       true -> await_idle!(c, until)
     end
   end
+
+  # The same for a live process's mailbox.
+  defp await_mail!(pid, pred, until \\ nil) do
+    until = until || now() + @io
+    {:messages, messages} = Process.info(pid, :messages)
+
+    cond do
+      Enum.any?(messages, pred) -> :ok
+      now() >= until -> flunk("no matching message in #{inspect(pid)}")
+      true -> await_mail!(pid, pred, until)
+    end
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   defp snapshot(c), do: Authority.snapshot(Instance.authority(c.http.primary.authority))
 
@@ -305,6 +420,58 @@ defmodule RouteStore.UpstreamErrorTest do
 
     {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
     port
+  end
+
+  # A raw TLS upstream. It answers a request with the bytes for its body, then holds the
+  # connection or closes it. `:held_handshake` waits for the test's `:shake` first.
+  defp raw_port!(%{server: server}, answers, mode \\ :open) do
+    tls = [cert: server[:cert], key: server[:key]]
+    opts = [:binary, ip: {127, 0, 0, 1}, active: false, reuseaddr: true, log_level: :none]
+    {:ok, listener} = :ssl.listen(0, opts ++ tls)
+    {:ok, {_, port}} = :ssl.sockname(listener)
+    test = self()
+    start_supervised!({Task, fn -> raw_accept(listener, answers, mode, test) end})
+    port
+  end
+
+  # The listener closes with the test, which ends this.
+  defp raw_accept(listener, answers, mode, test) do
+    with {:ok, sock} <- :ssl.transport_accept(listener) do
+      raw_serve(sock, answers, mode, test)
+      raw_accept(listener, answers, mode, test)
+    end
+  end
+
+  defp raw_serve(sock, answers, mode, test) do
+    send(test, {:accepted, self()})
+    if mode == :held_handshake, do: receive(do: (:shake -> :ok))
+    {:ok, sock} = :ssl.handshake(sock, @io)
+    body = raw_request(sock, "")
+
+    if body do
+      send(test, {:arrival, "raw", body})
+      {bytes, then} = Map.fetch!(answers, body)
+      :ok = :ssl.send(sock, bytes)
+      if then == :hold, do: {:error, _} = :ssl.recv(sock, 0, @io)
+    end
+
+    :ssl.close(sock)
+    send(test, {:lane_closed, body})
+  end
+
+  # The one request's body, or nil if the connection ends without a whole request.
+  defp raw_request(sock, seen) do
+    with [head, body] <- String.split(seen, "\r\n\r\n", parts: 2),
+         [_, n] <- Regex.run(~r/\r\ncontent-length: (\d+)/i, head),
+         true <- byte_size(body) == String.to_integer(n) do
+      body
+    else
+      _ ->
+        case :ssl.recv(sock, 0, @io) do
+          {:ok, bytes} -> raw_request(sock, seen <> bytes)
+          {:error, _} -> nil
+        end
+    end
   end
 
   defp pki do

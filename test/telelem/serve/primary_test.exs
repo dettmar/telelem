@@ -464,7 +464,9 @@ defmodule Telelem.Serve.PrimaryTest do
     assert %{handoff: nil, activation: :not_sent, go: :not_sent, cancel: :not_submitted} =
              failure
 
-    assert map_size(failure) == 5 and is_binary(failure.request_id)
+    assert map_size(failure) == 6 and failure.deadline_passed == false and
+             is_binary(failure.request_id)
+
     for x <- [@auth, @body, ctx.target, ctx.target.host], do: refute(contains?(res, x))
 
     # Still the old pins; nothing was looked up, rebound or started anywhere.
@@ -547,7 +549,9 @@ defmodule Telelem.Serve.PrimaryTest do
       assert %{handoff: nil, activation: :not_sent, go: :not_sent, cancel: :not_submitted} =
                failure
 
-      assert map_size(failure) == 5 and is_binary(failure.request_id)
+      assert map_size(failure) == 6 and failure.deadline_passed == false and
+               is_binary(failure.request_id)
+
       for x <- [@auth, @body, ctx.target, ctx.target.host], do: refute(contains?(res, x))
 
       # The one start request is still queued (not withdrawn); its caller,
@@ -610,7 +614,7 @@ defmodule Telelem.Serve.PrimaryTest do
       end
 
     assert %{activation: :confirmed, go: :not_sent, cancel: :submitted, handoff: h} = failure
-    assert map_size(failure) == 5
+    assert map_size(failure) == 6 and failure.deadline_passed == false
     hm = Process.monitor(h)
     launch_failed!(ctx, res, h, failure.request_id)
     assert_receive {:DOWN, ^hm, :process, ^h, _}, @t
@@ -680,7 +684,7 @@ defmodule Telelem.Serve.PrimaryTest do
     assert %{handoff: ^h, activation: :unconfirmed, go: :not_sent, cancel: :submitted} =
              failure
 
-    assert map_size(failure) == 5
+    assert map_size(failure) == 6 and failure.deadline_passed == false
     for x <- [@auth, @body, ctx.target, ctx.target.host], do: refute(contains?(res, x))
 
     reason = Primary.cancel_reason()

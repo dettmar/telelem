@@ -830,6 +830,8 @@ defmodule Telelem.Serve.HTTPTest do
           {lost, :timeout, :gateway_timeout},
           {lost, :other, :bad_gateway},
           {lost, :not_observed, :bad_gateway},
+          {{:outcome, {:failed, :winner_closed}}, :deadline, :gateway_timeout},
+          {{:outcome, {:failed, :winner_down}}, :deadline, :gateway_timeout},
           {refused, :not_observed, :unavailable},
           {{:outcome, {:failed, :dispatch_deadline}}, :not_observed, :gateway_timeout},
           {{:outcome, {:failed, :authority_down}}, :not_observed, :bad_gateway},
@@ -841,19 +843,23 @@ defmodule Telelem.Serve.HTTPTest do
     end
 
     # A start names its request only if its coordinator may have been active.
-    for {why, activation, code} <- [
-          {{:launch, :deadline_exceeded}, :confirmed, :gateway_timeout},
-          {{:launch, :expired}, :confirmed, :unavailable},
-          {{:coordinator, :unconfirmed}, :unconfirmed, :unavailable}
-        ] do
-      out = no_write!(ctx, {:start, why}, %{request_id: @rid, activation: activation})
-      assert assert_failed!(out, code) == @rid, inspect(why)
-    end
+    # Its limit can be the deadline: then it is a 504, whatever ended it.
+    for {passed, code} <- [{true, :gateway_timeout}, {false, :unavailable}] do
+      ev = %{request_id: @rid, deadline_passed: passed}
 
-    for activation <- [:not_sent, :refused] do
-      why = {:start, {:coordinator, {:not_sent, :expired}}}
-      out = no_write!(ctx, why, %{request_id: @rid, activation: activation})
-      assert_fixed!(out, :unavailable)
+      for {why, activation} <- [
+            {{:launch, :expired}, :confirmed},
+            {{:launch, :witness_down}, :confirmed},
+            {{:coordinator, :unconfirmed}, :unconfirmed}
+          ] do
+        out = no_write!(ctx, {:start, why}, Map.put(ev, :activation, activation))
+        assert assert_failed!(out, code) == @rid, inspect(why)
+      end
+
+      for activation <- [:not_sent, :refused] do
+        why = {:start, {:coordinator, {:not_sent, :expired}}}
+        assert_fixed!(no_write!(ctx, why, Map.put(ev, :activation, activation)), code)
+      end
     end
 
     # An id that is not one is never sent.
