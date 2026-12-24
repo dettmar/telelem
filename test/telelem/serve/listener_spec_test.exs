@@ -17,10 +17,16 @@ defmodule Telelem.Serve.ListenerSpecTest do
       log_protocol_errors: false,
       log_client_closures: false
     ],
-    http_1_options: [enabled: true, max_requests: 1, log_unknown_messages: false],
+    http_1_options: [enabled: true, max_requests: 1_000, log_unknown_messages: false],
     http_2_options: [enabled: false],
     websocket_options: [enabled: false, compress: false, log_protocol_errors: false],
-    thousand_island_options: [silent_terminate_on_error: true]
+    thousand_island_options: [
+      num_acceptors: 4,
+      num_connections: 128,
+      max_connections_retry_count: 1_000_000_000,
+      read_timeout: 15_000,
+      silent_terminate_on_error: true
+    ]
   ]
 
   @groups [:http_options, :http_1_options, :http_2_options, :websocket_options]
@@ -64,19 +70,24 @@ defmodule Telelem.Serve.ListenerSpecTest do
     refute :inet6 in opts
 
     ti = Keyword.fetch!(opts, :thousand_island_options)
-    assert Keyword.keys(ti) == [:silent_terminate_on_error]
+    refute Enum.any?(ti, fn {key, _} -> key in [:port, :transport_module, :transport_options] end)
+    refute Enum.any?(ti, fn {key, _} -> key in [:handler_module, :supervisor_options] end)
 
     # Only atoms, booleans, integers and empty lists: no binaries (paths, PEM
     # or DER), PIDs, references, functions, ranges or maps.
     assert leaves(opts) |> Enum.all?(&(is_atom(&1) or is_integer(&1) or &1 == []))
   end
 
-  test "policy semantics: HTTPS HTTP/1.1, one request, no HTTP/2, WebSocket or compression" do
+  test "policy semantics: HTTPS HTTP/1.1, bounded reuse, no HTTP/2, WebSocket or compression" do
     opts = ListenerSpec.options()
     assert opts[:scheme] == :https
     assert opts[:startup_log] == false
     assert opts[:http_1_options][:enabled] == true
-    assert opts[:http_1_options][:max_requests] == 1
+    assert opts[:http_1_options][:max_requests] == 1_000
+    ti = opts[:thousand_island_options]
+    # In all, whatever the split over the acceptors.
+    assert ti[:num_acceptors] * ti[:num_connections] == 512
+    assert ti[:read_timeout] == 15_000
     assert opts[:http_1_options][:log_unknown_messages] == false
     assert opts[:http_2_options][:enabled] == false
     assert opts[:websocket_options][:enabled] == false
@@ -139,14 +150,15 @@ defmodule Telelem.Serve.ListenerSpecTest do
     assert matches_type?(opts[:startup_log], typed.options[:startup_log])
   end
 
-  test "the Thousand Island option exists in the pinned server and handler configs" do
+  test "the Thousand Island options exist in the pinned server config, and the last in the handler's" do
     server_keys = ThousandIsland.ServerConfig.__struct__() |> Map.from_struct() |> Map.keys()
     handler_keys = ThousandIsland.HandlerConfig.__struct__() |> Map.from_struct() |> Map.keys()
 
     for key <- Keyword.keys(ListenerSpec.options()[:thousand_island_options]) do
       assert key in server_keys
-      assert key in handler_keys
     end
+
+    assert :silent_terminate_on_error in handler_keys and :read_timeout in handler_keys
 
     assert ThousandIsland.ServerConfig.__struct__().silent_terminate_on_error == false
   end

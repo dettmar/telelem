@@ -19,6 +19,10 @@ defmodule Telelem.Serve.FaultNodeTest do
   The third uses every other command once: an observer that is killed during a stream, a
   coordinator that is killed during one, a paused receipts store, and the process list.
 
+  The last ones are about kept client connections on the complete composition: receipts and
+  credentials per request, authority loss, a client that leaves, slots, the connection limit
+  with a stop, and the output of a crash. `keepalive_test.exs` has the rules one by one.
+
   The client is a raw TLS socket, so a cut response is one without the last chunk. State
   that settles later is read again until it is as expected. No elapsed time is evidence:
   timeouts only end a hang.
@@ -33,6 +37,7 @@ defmodule Telelem.Serve.FaultNodeTest do
 
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
+  alias Telelem.Test.Serve.RawClient
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -71,7 +76,8 @@ defmodule Telelem.Serve.FaultNodeTest do
   defmodule Upstream do
     @moduledoc false
     # Reports each request, sends one event, and completes the stream. A request that says
-    # "silent" waits for `:go` before the headers, one that says "hold" after that event.
+    # "silent" waits for `:go` before the headers, one that says "hold" after that event. One
+    # that says "flood" also waits there, then sends events until the gateway hangs up.
     @behaviour Plug
     import Plug.Conn
 
@@ -85,10 +91,23 @@ defmodule Telelem.Serve.FaultNodeTest do
       send(test, {:upstream, id, text, self()})
       if text == "silent", do: receive(do: (:go -> :ok))
       conn = conn |> put_resp_content_type("text/event-stream") |> send_chunked(200)
-      {:ok, conn} = chunk(conn, event(%{content: "from " <> id}, nil))
-      if text == "hold", do: receive(do: (:go -> :ok))
+      {:ok, conn} = chunk(conn, event(%{content: "from #{id}: #{text}"}, nil))
+      if text in ["hold", "flood"], do: receive(do: (:go -> :ok))
+      if text == "flood", do: flood(conn, test), else: complete(conn)
+    end
+
+    defp complete(conn) do
       {:ok, conn} = chunk(conn, event(%{}, "stop"))
       {:ok, conn} = chunk(conn, "data: [DONE]\n\n")
+      conn
+    end
+
+    defp flood(conn, test) do
+      case chunk(conn, event(%{content: String.duplicate("x", 10_000)}, nil)) do
+        {:ok, conn} -> flood(conn, test)
+        {:error, _} -> send(test, :hung_up)
+      end
+
       conn
     end
 
@@ -274,6 +293,191 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert arrivals() == [{"a", "serve"}, {"a", "serve"}]
   end
 
+  test "a kept connection: each request has its own receipt, credential and authority",
+       %{tmp_dir: tmp} do
+    node = start_node(tmp)
+    sock = connect(node)
+
+    ids =
+      for text <- ["one", "two", "three"] do
+        response = kept!(node, sock, text)
+        [id] = RawClient.values(response, "x-telelem-rid")
+        done = json(receipt(node, node.client, id))
+        assert %{"completeness" => "complete", "observed_outcome" => "done"} = done
+        assert kinds(done) == ~w(ingress dispatch commit terminal)
+        id
+      end
+
+    assert length(Enum.uniq(ids)) == 3
+
+    # The connection is still open, and nothing of the three requests is left.
+    assert %{"spent_units" => 0, "encumbered_units" => 3} = settled(node)
+    idle = &(&1["processes"] |> Map.keys() |> Enum.filter(fn mfa -> mfa =~ ~r/Handoff|Wire/ end))
+    await(node, "processes", &(idle.(&1) == []))
+    assert %{"connections" => 1} = ask(node, "connections")
+
+    # Its authority dies while it is idle: the next request on it has the successor.
+    assert %{"incarnation" => 2} = ask(node, "kill-authority")
+    kept!(node, sock, "four")
+    assert %{"grants" => grants} = settled(node)
+    assert List.last(grants)["grant"] =~ ~r/\A2\./
+
+    # And during a request: that one is cut and the connection closed, so the request sent
+    # behind it is never started.
+    RawClient.send!(sock, bytes(node.client, "hold") <> bytes(node.client, "behind"))
+    assert_receive {:upstream, "a", "hold", _upstream}, @io_ms
+    seen = read_until(sock, "from a")
+    assert %{"incarnation" => 3} = ask(node, "kill-authority")
+    cut = RawClient.until_closed!(sock, seen)
+    assert RawClient.parse(cut) == :more
+    refute cut =~ "[DONE]"
+    lost = json(receipt(node, node.client, rid(cut)))
+    assert %{"observed_outcome" => "incomplete", "exposure" => "possible"} = lost
+    settled(node)
+
+    # A credential counts for its own request only: one that may not dispatch, then none.
+    for {auth, status} <- [{["Bearer ", node.second], 403}, {nil, 401}] do
+      sock = connect(node)
+      kept!(node, sock, "mine")
+      RawClient.send!(sock, bytes_as(auth, "theirs"))
+      raw = RawClient.until_closed!(sock)
+      assert {:ok, %{status: ^status, rest: ""}} = RawClient.parse(raw)
+      settled(node)
+    end
+
+    stop_node(node)
+    assert for({_, text} <- arrivals(), do: text) == ~w(one two three four mine mine)
+  end
+
+  test "a client that leaves during a later request: its attempt and slot end, others go on",
+       %{tmp_dir: tmp} do
+    node = start_node(tmp)
+    [leaves, stays] = for _ <- 1..2, do: connect(node)
+    for sock <- [leaves, stays], do: kept!(node, sock, "before")
+
+    RawClient.send!(leaves, bytes(node.client, "flood"))
+    assert_receive {:upstream, "a", "flood", upstream}, @io_ms
+    cut = read_until(leaves, "from a")
+    :ok = :ssl.close(leaves)
+    assert %{"active" => 1} = ask(node, "grants")
+    send(upstream, :go)
+    assert_receive :hung_up, @io_ms
+    settled(node)
+
+    left = json(receipt(node, node.client, rid(cut)))
+    assert %{"completeness" => "complete", "observed_outcome" => "incomplete"} = left
+
+    after_it = kept!(node, stays, "after")
+    refute after_it.body =~ "xxx"
+    settled(node)
+    await(node, "connections", &(&1["connections"] == 1))
+    stop_node(node)
+  end
+
+  test "128 kept clients at full speed: each answer is its own or a 503, and every slot returns",
+       %{tmp_dir: tmp} do
+    node = start_node(tmp)
+
+    results =
+      1..128
+      |> Task.async_stream(&busy_client(node, &1, 5), max_concurrency: 128, timeout: 60_000)
+      |> Enum.flat_map(fn {:ok, results} -> results end)
+
+    # A slot is freed just after its answer, so a few requests can find none free. How many
+    # depends on the machine, so no number is expected here.
+    served = Enum.count(results, &(&1 == :served))
+
+    assert %{"active" => 0} = settled(node)
+    kept!(node, connect(node), "after")
+    stop_node(node)
+    # A request without a slot reached no upstream.
+    assert length(arrivals()) == served + 1
+  end
+
+  test "the limit is 512 kept connections; an orderly stop with all of them idle",
+       %{tmp_dir: tmp} do
+    node = start_node(tmp)
+    test = self()
+
+    # Each of the four acceptors serves 128 and holds one more before its handshake.
+    for _ <- 1..516 do
+      spawn_link(fn ->
+        sock = RawClient.connect!(node.listener, node.cacerts, 60_000)
+        :ok = :ssl.controlling_process(sock, test)
+        send(test, {:connected, sock})
+      end)
+    end
+
+    socks =
+      for _ <- 1..512 do
+        assert_receive {:connected, sock}, 30_000
+        sock
+      end
+
+    socks
+    |> Task.async_stream(&kept!(node, &1, "one of many"), max_concurrency: 32, timeout: 60_000)
+    |> Enum.each(fn {:ok, _response} -> :ok end)
+
+    assert %{"connections" => 512} = ask(node, "connections")
+    refute_received {:connected, _}
+
+    # Room for one: exactly one of those that wait gets it.
+    :ok = :ssl.close(hd(socks))
+    assert_receive {:connected, next}, @io_ms
+    kept!(node, next, "next")
+    refute_received {:connected, _}
+    settled(node)
+
+    # The node reports a stop only if its listener did so within its own 1,000 ms.
+    stop_node(node)
+    for sock <- [next | tl(socks)], do: assert(RawClient.until_closed!(sock) == "")
+  end
+
+  test "a crash on a later request of a kept connection prints nothing", %{tmp_dir: tmp} do
+    node = start_node(tmp)
+    sock = connect(node)
+    kept!(node, sock, "first")
+    settled(node)
+
+    # From the second request on, the raw request is a message to the connection process, and
+    # so part of its crash report. `keepalive_test.exs` has the control: in a VM without the
+    # gateway's containment, this same crash does print the request.
+    assert %{"broken" => _} = ask(node, "break-connection")
+    RawClient.send!(sock, bytes(node.client, "crash"))
+    assert RawClient.until_closed!(sock) == ""
+    await(node, "connections", &(&1["connections"] == 0))
+
+    # Another client is served. Each line of standard output was the answer to a command.
+    kept!(node, connect(node), "next")
+    settled(node)
+    stop_node(node)
+    assert File.read!(node.stderr) == ""
+    refute_received {_port, {:data, _}}
+    assert for({_, text} <- arrivals(), do: text) == ~w(first next)
+  end
+
+  # `rounds` requests, each sent as soon as the answer before it is complete.
+  defp busy_client(node, n, rounds) do
+    {results, _sock} =
+      Enum.map_reduce(1..rounds, connect(node), fn round, sock ->
+        text = "client #{n} round #{round}"
+        RawClient.send!(sock, bytes(node.client, text))
+
+        case RawClient.response!(sock) do
+          %{status: 200, rest: ""} = response ->
+            assert own?(response, text)
+            {:served, sock}
+
+          %{status: 503, rest: ""} = refused ->
+            assert RawClient.values(refused, "connection") == ["close"]
+            :ssl.close(sock)
+            {:no_slot, connect(node)}
+        end
+      end)
+
+    results
+  end
+
   # ── Commands ────────────────────────────────────────────────────────────
 
   defp ask(node, command) do
@@ -308,6 +512,33 @@ defmodule Telelem.Serve.FaultNodeTest do
     end
   end
 
+  # ── Requests on a kept connection ───────────────────────────────────────
+
+  defp connect(node), do: RawClient.connect!(node.listener, node.cacerts)
+
+  # One complete stream that carries this request's own text, on a connection that stays open.
+  defp kept!(node, sock, text) do
+    RawClient.send!(sock, bytes(node.client, text))
+    response = RawClient.response!(sock)
+    assert response.status == 200 and response.rest == "" and own?(response, text)
+    assert RawClient.values(response, "connection") == []
+    response
+  end
+
+  defp own?(response, text) do
+    [first | _] = String.split(response.body, "\n\n")
+    first =~ ~s("from a: #{text}") and String.ends_with?(response.body, "data: [DONE]\n\n")
+  end
+
+  defp bytes(token, text), do: bytes_as(["Bearer ", token], text)
+
+  defp bytes_as(auth, text) do
+    body = chat_body(text)
+    length = {"content-length", Integer.to_string(byte_size(body))}
+    headers = if auth, do: [length, {"authorization", auth}], else: [length]
+    RawClient.request("POST", "/v1/chat/completions", headers, body)
+  end
+
   # ── Requests: one per connection, none retried ──────────────────────────
 
   # A stream held after its first event: {socket, upstream handler, bytes so far}.
@@ -317,12 +548,18 @@ defmodule Telelem.Serve.FaultNodeTest do
     {sock, upstream, read_until(sock, "from a")}
   end
 
-  defp chat(node, text) do
+  defp chat_body(text) do
     messages = [%{role: "user", content: text}]
-    body = JSON.encode!(%{model: "synthetic", stream: true, messages: messages})
+    JSON.encode!(%{model: "synthetic", stream: true, messages: messages})
+  end
+
+  defp chat(node, text) do
+    body = chat_body(text)
 
     head = [
       "content-type: application/json\r\n",
+      # `rest/1` reads to the end of the connection.
+      "connection: close\r\n",
       "content-length: #{byte_size(body)}\r\n"
     ]
 

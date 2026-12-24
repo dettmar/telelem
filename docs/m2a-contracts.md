@@ -49,6 +49,17 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 **A completed answer.** `done` needs all of this from the upstream: a `finish_reason` of `stop`, `tool_calls` or `length` and no other, then the exact `[DONE]`, then the end of the chunked body. `length` counts since D-028: the model stopped at a token limit, so the text or the tool arguments can be cut short, but the stream itself is whole. The client gets the upstream's finish event unchanged, `[DONE]` and a normal end, and should check `finish_reason`; the receipt says `done` and does not give the reason. Any other reason (`content_filter`, `function_call` or an unknown one), a missing reason or `[DONE]`, or a body that breaks off is not a completed answer. Once the response has started, the client then gets no `[DONE]` and a connection closed without the final chunk, and the receipt says `incomplete`.
 
+**Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
+
+- Each request is checked, authenticated and routed on its own, and has its own ID, receipt and authority. Nothing of an earlier request on the connection counts for it.
+- Requests sent ahead on one connection are answered in order, one at a time. If an earlier one does not end in a completed answer, those behind it are never started.
+- One connection carries at most 1,000 requests. The last answer says `Connection: close`.
+- The gateway closes a connection that waits 15 seconds for its next request. A client can send a request just as that happens; that request was not started. Clients should drop idle connections sooner.
+- At most 512 client connections are open, in four groups of 128. A new client whose group is full waits, before its TLS handshake, until that group has room, even if another group has some.
+- A slot is free again just after the answer that used it. A client that sends its next request at once can find its own slot still taken. If all other slots are taken too, that request gets the usual 503 and a close. This needs about 128 busy clients.
+
+The connection to the upstream is not reused: each attempt opens its own.
+
 **Failed requests on the primary route.** An error answer to a request that can have a receipt carries the request ID in one `x-telelem-rid` header, as a stream does. Its body is the error object that OpenAI SDKs read, with fixed text:
 
 ```json
