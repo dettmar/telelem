@@ -916,9 +916,10 @@ defmodule Telelem.Wire.Upstream do
 
   defp handle(s, responses), do: Enum.reduce(responses, s, &response/2)
 
-  # A later status (after a 1xx) drops what was read from the earlier head.
+  # A later status (the one after a 1xx) drops what the earlier head said; its own
+  # head is still to be read.
   defp response({:status, ref, code}, %{ref: ref} = s),
-    do: %{s | status: code, retry_after: nil}
+    do: %{s | status: code, retry_after: :unread}
 
   defp response({:headers, ref, hs}, %{ref: ref, phase: :awaiting_status} = s) do
     ct = for({"content-type", v} <- hs, do: v) |> List.first()
@@ -942,6 +943,10 @@ defmodule Telelem.Wire.Upstream do
         )
     end
   end
+
+  # The head after an interim one: read for its Retry-After only.
+  defp response({:headers, ref, hs}, %{ref: ref, phase: :error_body, retry_after: :unread} = s),
+    do: %{s | retry_after: retry_after(hs)}
 
   defp response({:headers, ref, _trailers}, %{ref: ref} = s), do: s
 

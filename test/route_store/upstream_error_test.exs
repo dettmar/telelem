@@ -124,6 +124,7 @@ defmodule RouteStore.UpstreamErrorTest do
     limited = "HTTP/1.1 429 Too Many Requests\r\n"
     early = "HTTP/1.1 103 Early Hints\r\nretry-after: 9\r\n\r\n"
     chunked = "transfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+    trailer = "retry-after: 9\r\n\r\n"
 
     rows = [
       {"seconds", limited <> "Retry-After: 0030\r\n" <> tail, 429, ["30"]},
@@ -134,8 +135,13 @@ defmodule RouteStore.UpstreamErrorTest do
       {"date", limited <> "retry-after: Wed, 21 Oct 2026 07:28:00 GMT\r\n" <> tail, 429, []},
       {"twice", limited <> "retry-after: 5\r\nretry-after: 5\r\n" <> tail, 429, []},
       {"folded", limited <> "retry-after: 5\r\n x-injected: MARKER\r\n" <> tail, 429, []},
+      {"trailer", limited <> chunked <> trailer, 429, []},
+      # After interim responses only the final head counts.
       {"early", early <> limited <> tail, 429, []},
-      {"trailer", limited <> chunked <> "retry-after: 9\r\n\r\n", 429, []}
+      {"final", early <> limited <> "Retry-After: 31\r\n" <> tail, 429, ["31"]},
+      {"only-trailer", early <> limited <> chunked <> trailer, 429, []},
+      {"every", early <> early <> limited <> "retry-after: 31\r\n" <> chunked <> trailer, 429,
+       ["31"]}
     ]
 
     answers = for {name, bytes, _, _} <- rows, into: %{}, do: {name, bytes}
