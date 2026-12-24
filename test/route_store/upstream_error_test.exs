@@ -177,13 +177,16 @@ defmodule RouteStore.UpstreamErrorTest do
     answers = %{
       "once" => early <> stream,
       "twice" => early <> early <> stream,
+      # Lines of many TLS records: under the bound, and over it and never ended.
+      "long" => "HTTP/1.1 103 #{String.duplicate("x", 100_000)}\r\n\r\n" <> stream,
+      "endless" => "HTTP/1.1 103 " <> String.duplicate("x", 140_000),
       "switch" => "HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\n" <> stream
     }
 
     ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
     c = composition!(dir, ports, pki.ca_pem, 10_000)
 
-    for {name, spent} <- [{"once", 1}, {"twice", 2}] do
+    for {name, spent} <- [{"once", 1}, {"twice", 2}, {"long", 3}] do
       conn = chat!(c, name)
       assert {conn.status, conn.resp_body} == {200, Enum.join(events)}
       assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
@@ -196,7 +199,14 @@ defmodule RouteStore.UpstreamErrorTest do
     assert %{"error" => %{"upstream_status" => 101}} = JSON.decode!(body)
     assert kinds!(c, id, "possible") == @dispatched
     assert arrivals() == [{:arrival, "a", "switch"}]
-    assert %{encumbered_units: 3, spent_units: 0} = snapshot(c)
+    # Refused at the bound, not at the deadline.
+    started = System.monotonic_time(:millisecond)
+    {id, body} = refused!(c, "endless", 502)
+    assert System.monotonic_time(:millisecond) - started < 5_000
+    assert %{"error" => %{"code" => "bad_gateway"}} = JSON.decode!(body)
+    assert kinds!(c, id, "possible") == @dispatched
+    assert arrivals() == [{:arrival, "a", "endless"}]
+    assert %{encumbered_units: 5, spent_units: 0} = snapshot(c)
     assert C.stop(c) == :ok
   end
 

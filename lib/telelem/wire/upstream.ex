@@ -51,6 +51,9 @@ defmodule Telelem.Wire.Upstream do
       (`{:unsupported_framing, framing}`) before anything is forwarded.
       Interim (1xx) responses before it are skipped: only the final response's
       status line and headers count. A 101 is final, and so not a stream.
+      A status line, the headers of one response, or a chunk-size line of
+      `high_water` bytes or more ends the attempt (`:upstream_broken`), however
+      it was split: a partial line that large would stop the reader for good.
     * The exact `data: [DONE]` event is **held**, not forwarded, until Mint
       reports the chunked body complete (`{:done, ref}` with chunked framing:
       the zero-length terminator chunk arrived). It is never `transfer/2`ed.
@@ -537,7 +540,7 @@ defmodule Telelem.Wire.Upstream do
       dispatched: false,
       status: nil,
       phase: :awaiting_status,
-      # {:pending, first_bytes} until a status line is seen on the wire,
+      # {:pending, first_bytes} until a status line's 12-byte start is seen,
       # {:interim, last_bytes} inside the head of a 1xx, then, for the final
       # response, {:http, {major, minor}} or :unparsed.
       wire: {:pending, ""},
@@ -687,6 +690,7 @@ defmodule Telelem.Wire.Upstream do
       opts = [
         mode: :passive,
         protocols: [:http1],
+        max_header_list_size: s.limits.high_water - 1,
         transport_opts:
           VerifiedTarget.tls_opts(t) ++
             [
@@ -728,6 +732,7 @@ defmodule Telelem.Wire.Upstream do
     opts = [
       mode: :passive,
       protocols: [:http1],
+      max_header_list_size: s.limits.high_water - 1,
       transport_opts:
         trust ++
           [
@@ -861,7 +866,7 @@ defmodule Telelem.Wire.Upstream do
             max_delivery: max(st.max_delivery, n)
         }
 
-        on_socket(%{s | stats: st, armed: false} |> sniff_status_line(data), msg)
+        on_socket(%{s | stats: st, armed: false} |> sniff_version(data), msg)
 
       {:ssl_closed, ^sock} = msg ->
         on_socket(%{s | armed: false}, msg)
@@ -1218,35 +1223,31 @@ defmodule Telelem.Wire.Upstream do
       s.ended == :done and s.framing == :chunked and is_binary(s.held_done) and
         match?({:ok, _}, s.terminal)
 
-  # The final response's own status line, read from the plaintext we hand to Mint
-  # (Mint does not report the HTTP version). The heads of interim responses are
-  # skipped, ending where Mint ends them: at the first empty line, CRLF or bare LF.
-  @max_status_line 256
-  defp sniff_status_line(%{wire: {:pending, buf}} = s, data),
+  # The final response's HTTP version, read from the plaintext we hand to Mint (which
+  # does not report it). It depends on the bytes only, never on how they were split:
+  # like Mint, it is decided by the fixed 12-byte start of a status line, and the head
+  # of an interim response ends at the first empty line, CRLF or bare LF. At most 11
+  # bytes are kept between deliveries. Mint validates the lines and bounds their size.
+  defp sniff_version(%{wire: {:pending, buf}} = s, data),
     do: %{s | wire: status_line(buf <> data)}
 
-  defp sniff_status_line(%{wire: {:interim, tail}} = s, data),
+  defp sniff_version(%{wire: {:interim, tail}} = s, data),
     do: %{s | wire: skip_head(tail <> data)}
 
-  defp sniff_status_line(s, _data), do: s
+  defp sniff_version(s, _data), do: s
 
-  defp status_line(buf) do
-    case :binary.match(buf, "\r\n") do
-      {pos, _} ->
-        case parse_status_line(binary_part(buf, 0, pos)) do
-          :interim -> skip_head(buf)
-          wire -> wire
-        end
+  defp status_line(buf) when byte_size(buf) < 12, do: {:pending, buf}
 
-      :nomatch when byte_size(buf) > @max_status_line ->
-        :unparsed
+  defp status_line(<<"HTTP/1.", _, " 1", b, c, rest::binary>>) when {b, c} != {?0, ?1},
+    do: skip_head(rest)
 
-      :nomatch ->
-        {:pending, buf}
-    end
-  end
+  defp status_line(<<"HTTP/", ma, ".", mi, " ", _::binary>>)
+       when ma in ?0..?9 and mi in ?0..?9,
+       do: {:http, {ma - ?0, mi - ?0}}
 
-  # Between deliveries only the last two bytes matter: the empty line may straddle.
+  defp status_line(_), do: :unparsed
+
+  # The empty line may straddle two deliveries: keep the last two bytes.
   defp skip_head(buf) do
     size = byte_size(buf)
 
@@ -1255,16 +1256,6 @@ defmodule Telelem.Wire.Upstream do
       :nomatch -> {:interim, binary_part(buf, size, -min(size, 2))}
     end
   end
-
-  defp parse_status_line(<<"HTTP/1.", mi, " 1", b, c, _::binary>>)
-       when mi in ?0..?9 and b in ?0..?9 and c in ?0..?9 and {b, c} != {?0, ?1},
-       do: :interim
-
-  defp parse_status_line(<<"HTTP/", ma, ".", mi, " ", _::binary>>)
-       when ma in ?0..?9 and mi in ?0..?9,
-       do: {:http, {ma - ?0, mi - ?0}}
-
-  defp parse_status_line(_), do: :unparsed
 
   # Supported framing in this slice: HTTP/1.1, exactly `transfer-encoding:
   # chunked`, no content-length. Everything else is named, never accepted.

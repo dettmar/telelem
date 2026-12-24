@@ -776,7 +776,7 @@ defmodule Telelem.WireUpstreamTest do
         send(test, {:raw_request, recv_request(s, "")})
 
         for {p, i} <- Enum.with_index(parts) do
-          if i > 0, do: Process.sleep(30)
+          if i > 0, do: Process.sleep(if(length(parts) > 2, do: 5, else: 30))
           _ = :ssl.send(s, p)
         end
 
@@ -902,6 +902,66 @@ defmodule Telelem.WireUpstreamTest do
       assert for({:data, d} <- r.msgs, do: d) == sse_events()
       assert {:done, {:upstream_done, "stop"}} in r.msgs
       assert r.report.attempts.primary.charge == :possible
+    end
+  end
+
+  # `bytes` whole, then cut in two at each offset, then in pieces of 100 bytes.
+  defp splits(bytes, cuts) do
+    pieces = for <<piece::binary-size(100) <- bytes>>, do: piece
+    left = rem(byte_size(bytes), 100)
+
+    [[bytes], pieces ++ [binary_part(bytes, byte_size(bytes), -left)]] ++
+      for at <- cuts,
+          do: [binary_part(bytes, 0, at), binary_part(bytes, at, byte_size(bytes) - at)]
+  end
+
+  test "a long interim status line or header does not make the outcome depend on the split",
+       ctx do
+    x = String.duplicate("x", 300)
+    lf = &String.replace(&1, "\r\n", "\n")
+    reason = "HTTP/1.1 103 " <> x <> "\r\n\r\n"
+    link = "HTTP/1.1 103 Early Hints\nlink: <" <> x <> ">\n\n"
+    [head, _] = String.split(raw_response(:chunked), "\r\n\r\n", parts: 2)
+    lf_stream = lf.(head <> "\r\n\r\n") <> chunked(sse_events())
+
+    for early <- [reason, link],
+        n = byte_size(early),
+        {final, expected} <- [
+          {raw_response(:chunked), :finished},
+          # Every line of the final head ends in a bare LF too.
+          {lf_stream, :finished},
+          {raw_response(:http10_chunked),
+           {:protocol_violation, {:unsupported_framing, {:http_version, {:http, {1, 0}}}}}}
+        ],
+        # Before, inside and after the line ends, and around the 12-byte starts.
+        parts <- splits(early <> final, [11, 12, 290, n - 4, n - 3, n - 2, n - 1, n, n + 11]) do
+      r = run_raw(ctx, parts)
+      assert r.reason == expected, inspect({Enum.map(parts, &byte_size/1), r.reason})
+      data = for {:data, d} <- r.msgs, do: d
+      assert data == if(expected == :finished, do: sse_events(), else: [])
+    end
+  end
+
+  test "a status line or header section has one bound, however it is split", ctx do
+    max = @small[:high_water] - 1
+    status = &("HTTP/1.1 103 " <> String.duplicate("x", &1 - 15) <> "\r\n")
+    section = &("link: " <> String.duplicate("x", &1 - 10) <> "\r\n\r\n")
+    ok = "HTTP/1.1 103 Early Hints\r\n"
+
+    for {make, before, rest} <- [{status, "", "\r\n"}, {section, ok, ""}],
+        {size, fits} <- [{max, true}, {max + 1, false}, {2 * max, false}],
+        early = before <> make.(size) <> rest,
+        n = byte_size(early),
+        parts <- splits(early <> raw_response(:chunked), [500, n - 5, n - 4, n - 1, n]) do
+      r = run_raw(ctx, parts)
+      what = inspect({size, Enum.map(parts, &byte_size/1), r.reason})
+
+      if fits do
+        assert r.reason == :finished, what
+      else
+        assert {:upstream_broken, {_, _, ^max}, %{done_held: false}} = r.reason, what
+        assert r.msgs == [{:failed, :no_winner}]
+      end
     end
   end
 
