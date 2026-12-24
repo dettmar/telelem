@@ -112,7 +112,7 @@ defmodule Telelem.HandoffReceiptsTest do
       Keyword.put(good, :producer, Map.put(p, :extra, 1)),
       Keyword.put(good, :producer, forged),
       Keyword.put(good, :producer, ref_bad),
-      Keyword.put(good, :producer, %{p | max_pending: 257}),
+      Keyword.put(good, :producer, %{p | max_pending: 1_025}),
       Keyword.put(good, :producer, %{p | max_event_bytes: 4_096}),
       # Smaller than the store's actual limits: still not the canonical handle.
       Keyword.put(good, :producer, %{p | max_pending: 8}),
@@ -175,11 +175,11 @@ defmodule Telelem.HandoffReceiptsTest do
     # Each actual ceiling exceeded alone (the handle is the genuine one).
     over =
       for {id, opt} <- [
-            over_pending: [max_pending: 257],
-            over_retained: [max_retained: 1_025],
+            over_pending: [max_pending: 1_025],
+            over_retained: [max_retained: 32_769],
             # The effective (first) value is over the ceiling; a later
             # in-ceiling duplicate must not make the descriptor say otherwise.
-            over_retained_dup: [max_retained: 1_025, max_retained: 4],
+            over_retained_dup: [max_retained: 32_769, max_retained: 4],
             over_bytes: [max_event_bytes: 513]
           ] do
         st = start_store!(id, opt)
@@ -193,7 +193,9 @@ defmodule Telelem.HandoffReceiptsTest do
 
     # Positive controls: exactly at the ceilings, and each store with its own
     # handle and actual mode. Evidence lands only in the pinned store.
-    at = start_store!(:at_ceiling, max_pending: 256, max_retained: 1_024, max_event_bytes: 512)
+    at =
+      start_store!(:at_ceiling, max_pending: 1_024, max_retained: 32_768, max_event_bytes: 512)
+
     {:ok, _} = try_h(ctx, "at", at, Store.producer(at))
     {:ok, _} = try_h(ctx, "own-b", b, pb)
     {:ok, _} = try_h(ctx, "own-s", serving, ps, :serving)

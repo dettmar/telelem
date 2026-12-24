@@ -42,7 +42,7 @@ End of input halts the node with status 5. A failed step prints `{"event":"faile
 - **A4.** One ordinary request, then `grants` and `old-grants`.
 - **A5.** `attach-observer`, then one request. `observer` must show `owner_down`; without that control the row is void. Then `kill-observer` while a stream is held, and let the stream finish.
 - **Producer death.** `kill-coordinator` while a stream is held. The receipt must have no terminal.
-- **Pending overflow.** `pause-store`, then serial requests until `store` shows `pending` equal to `max_pending` and `overflow` above 0. A request leaves four events, so about 65 are enough. Then `resume-store` and read the receipts.
+- **Pending overflow.** `pause-store`, then serial requests until `store` shows `pending` equal to `max_pending` and `overflow` above 0. A request leaves four events, so 257 are enough. Then `resume-store` and read the receipts.
 - **Tenant isolation.** `second-receipt`. Each token must read its own receipt, or the row is void. The other tenant's receipt and a missing one must be the same 404 in both directions, apart from the `date` header.
 
 Kill the authority at most three times in five seconds. One more ends the instance, as in the gateway; the answer is then `no_successor`.
