@@ -58,7 +58,7 @@ defmodule Telelem.WireHolderTest do
 
   Not covered: `Primary` and the composition (`route_store/upstream_reuse_test.exs`);
   a real provider; bytes that arrive between the attempt's last look and its
-  request (no hook, see `Upstream`, "Kept connections").
+  request (the same file).
 
       scripts/mix test test/telelem/wire_holder_test.exs --seed 0
   """

@@ -92,7 +92,16 @@ The rest, about 250, is for the gateway's own files (about 20 in a test) and for
 
 *Known limits:*
 
-- **Bytes that nobody asked for.** Directly before the request the attempt looks once more whether anything arrived on a kept connection. Bytes that the upstream sends after that look and before it has the request cannot be told from the answer; HTTP/1.1 has no way to do so. They pass for the answer only if they are a complete, valid event stream with status 200, and they can only come from the same deployment and the same tenant's connection.
+- **Bytes that nobody asked for.** Directly before the request the attempt looks once more whether anything arrived on a kept connection. If the upstream sends something after that look and before it has the request, the gateway takes it for the answer; HTTP/1.1 has no way to tell. **So a client can get output that belongs to another request.** That request was for the same tenant and deployment, because only those share a connection. What the client sees depends on the bytes:
+
+  | The upstream sent, unasked | The client gets | Receipt |
+  | --- | --- | --- |
+  | The start of an event stream with status 200, with at least one valid event | Each valid event as it arrives, then a cut stream: no `[DONE]`, no final chunk. The text it already has is still wrong | `incomplete` |
+  | A whole event stream that counts as a completed answer | That answer, as a success | `done` |
+  | A whole error answer | The error for that status, for example a 502 with `upstream_status` 408 | `failed` |
+  | Bytes that are no valid answer | Normally a 502 | `failed` |
+
+  An interim (1xx) response is skipped, as always. A missing `[DONE]` marks the answer as unfinished. It does not take back what was delivered. After the second row the real answer is still to come. If it arrives while the connection is idle, the connection is closed; if it falls into the same gap of a later request, that request gets it.
 - **A connection that cannot be closed.** If an upstream stops reading and blocks the process that handles its TLS connection, the gateway does not end that process. The connection stays open until the upstream goes away. With the holder it counts toward the 128, so there it can only use up the reuse.
 - **What the 128 leaves out.** Connections that an attempt closes itself, for example after an error, are not in it. Normally they are in the slot of that attempt. If closing takes longer than the attempt may live, they are in neither number. A new holder also does not know the connections that the one before it was still closing.
 - **An upstream that no longer listens** but keeps its open connections can still get requests on them.

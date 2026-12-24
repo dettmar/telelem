@@ -18,8 +18,8 @@ defmodule RouteStore.UpstreamReuseTest do
   twice. So every failure here has fallback switched on and a "b" that would answer.
 
   Not covered: the fixed limits and the ownership steps (`wire_holder_test.exs`), many
-  clients at once (`fault_node_test.exs`, `request_limits_test.exs`), the entry's bind
-  step, and an upstream's bytes that arrive between the last look and the request.
+  clients at once (`fault_node_test.exs`, `request_limits_test.exs`) and the entry's bind
+  step.
 
       scripts/mix test test/route_store/upstream_reuse_test.exs --seed 0
   """
@@ -198,6 +198,61 @@ defmodule RouteStore.UpstreamReuseTest do
       assert receipt!(g, id) == {"failed", @failed_events}
       assert_receive {:a, {:closed, 1}}, @t
       assert requests(:a) == []
+      assert conns(:a) == 1
+      untouched!(:b)
+      stopped!(g)
+    end
+  end
+
+  # A known limit and not a wish: contract §2, "Bytes that nobody asked for". If one of
+  # these fails because less gets through, change the contract with it.
+  for {name, stray, ending} <- [
+        {"the start of a stream: the client gets its text, then a cut", :start, :cut},
+        {"a whole stream: the client gets it as a success", :answer, :whole},
+        {"an error answer: the client gets that error", @timeout, :error}
+      ] do
+    @stray stray
+    @ending ending
+    test "KNOWN LIMIT, bytes of another request after the last look and before the request, #{name}",
+         ctx do
+      # The upstream answers the second request with a close, or not at all.
+      late = if @ending == :cut, do: [:close], else: []
+      g = gateway!(ctx, a: fn {n, k} -> if {n, k} == {1, 2}, do: late, else: ok("from #{n}") end)
+      served!(g, "one", "from 1")
+      kept!(g, 1)
+      assert requests(:a) == [{1, 1, "one"}]
+
+      # `ssl` sends through a process of its own, which the last look does not ask.
+      %{idle: [%{lease: lease}]} = g.c.holder |> Holder.current() |> :sys.get_state()
+      sender = lease.conn |> Mint.HTTP.get_socket() |> elem(3)
+      true = :erlang.suspend_process(sender)
+      ask = Task.async(fn -> chat(g, "two") end)
+      sending? = &match?({:"$gen_call", _, {:application_data, _}}, &1)
+      {_, {owner, _}, _} = await_mail!(sender, sending?)
+
+      # The look is over and no byte has left.
+      Peer.tell(peers(), 1, [bytes(@stray)])
+      await_mail!(owner, &match?({:ssl, _, _}, &1))
+      assert requests(:a) == []
+      true = :erlang.resume_process(sender)
+      raw = Task.await(ask, @t)
+
+      case @ending do
+        :cut ->
+          assert raw =~ "of another request"
+          assert {"incomplete", events} = receipt!(g, cut!(raw))
+          assert {"commit", 1, "a", "none", "possible"} in events
+
+        :whole ->
+          assert receipt!(g, whole!(raw, "smuggled")) == {"done", @done_events}
+
+        :error ->
+          assert {:ok, %{status: 502} = response} = RawClient.parse(raw)
+          assert %{"error" => %{"upstream_status" => 408}} = JSON.decode!(response.body)
+          assert receipt!(g, id!(response)) == {"failed", @failed_events}
+      end
+
+      assert_receive {:a, {:request, 1, 2, "two"}}, @t
       assert conns(:a) == 1
       untouched!(:b)
       stopped!(g)
@@ -576,6 +631,7 @@ defmodule RouteStore.UpstreamReuseTest do
   defp bytes(:event), do: chunk(event("x"))
   defp bytes(:partial), do: chunk("data: {\"cho")
   defp bytes(:answer), do: Enum.join(ok("smuggled"))
+  defp bytes(:start), do: @head <> chunk(event("of another request"))
   defp bytes(step), do: step
 
   defp chunk(b), do: Integer.to_string(byte_size(b), 16) <> "\r\n" <> b <> "\r\n"

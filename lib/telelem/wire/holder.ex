@@ -85,8 +85,9 @@ defmodule Telelem.Wire.Holder do
     * A new holder does not know the sockets an earlier one was still closing.
       They are not part of its `:max_idle`.
     * A connection that an attempt closes itself is not counted here.
-    * Bytes still on their way when `take/3` looks. See
-      `Telelem.Wire.Upstream`, "Kept connections".
+    * Bytes still on their way when `take/3` looks. The attempt looks again, but
+      later ones can reach the client. See `Telelem.Wire.Upstream`, "Kept
+      connections".
   """
   use GenServer
 

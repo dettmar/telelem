@@ -251,7 +251,12 @@ defmodule Telelem.Wire.Upstream do
   **What this cannot exclude.** Between that last look and the request's
   arrival, the upstream can close (the request then ends as above) or send
   bytes nobody asked for. HTTP/1.1 has no way to tell such bytes from the
-  answer. They pass for one only if they are a complete, valid event stream.
+  answer, so they are read as one. **Valid events are forwarded as they arrive,
+  before anything is known about the end.** So the client can get part of an
+  answer to another request of the same tenant and deployment. A complete stream
+  decides only whether the request also ends as a success: without one there is
+  no `[DONE]` and the outcome is `incomplete`, but what was forwarded stays with
+  the client.
 
   ## Guarded owner (TEL-012, `Telelem.Wire.OwnerGuard` only)
 
