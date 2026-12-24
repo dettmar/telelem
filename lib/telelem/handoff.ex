@@ -239,8 +239,8 @@ defmodule Telelem.Handoff do
       `Telelem.Receipts.Producer.binding/2` (ETS reads only) that the handle
       is exactly the canonical handle in the pinned store's binding
       descriptor, and that the store's **actual** mode equals `meta.mode` and
-      its actual `max_pending <= 256`, `max_retained <= 1024` and
-      `max_event_bytes <= 512` (the §2 ceilings). Any other handle (another
+      its actual limits are within the §2 ceilings
+      (`Telelem.Receipts.Producer.within_ceilings?/1`). Any other handle (another
       store's, even of the same mode; an altered copy; one whose store has
       exited) is `{:bad_option, :receipts}`. If the store exits after this
       check, the coordinator keeps the same writer, its later records drop as
@@ -2221,11 +2221,6 @@ defmodule Telelem.Handoff do
   defp with_backup(meta, :none), do: meta
   defp with_backup(meta, id), do: Map.put(meta, :backup_deployment_id, id)
 
-  # Contract §2 initial ceilings, checked against the store's actual
-  # configuration (Producer.binding/2), not against the handle's fields.
-  @receipt_max_pending 256
-  @receipt_max_retained 1_024
-  @receipt_max_event_bytes 512
   @int64_max 0x7FFFFFFFFFFFFFFF
 
   # `[store:, producer:, store_mode:, meta:]` (keyword list or map, exactly
@@ -2274,16 +2269,13 @@ defmodule Telelem.Handoff do
 
   # The handle must be exactly the canonical producer of the pinned store
   # (ETS reads only, see Producer.binding/2), and that store's actual mode
-  # and limits must be the request's mode and within the contract ceilings.
+  # and limits (not the handle's fields) must be the request's mode and
+  # within the contract §2 ceilings.
   # The expected store is the trusted `store:` pin, never the handle.
   defp receipts_bound?(p, store, mode) do
     case Telelem.Receipts.Producer.binding(p, store) do
-      {:ok, %{mode: ^mode, limits: l}} ->
-        l.max_pending <= @receipt_max_pending and l.max_retained <= @receipt_max_retained and
-          l.max_event_bytes <= @receipt_max_event_bytes
-
-      _ ->
-        false
+      {:ok, %{mode: ^mode, limits: l}} -> Telelem.Receipts.Producer.within_ceilings?(l)
+      _ -> false
     end
   end
 

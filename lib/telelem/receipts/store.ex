@@ -11,7 +11,7 @@ defmodule Telelem.Receipts.Store do
   every `lookup/3` and `stats/1`, so a read sees every record whose
   publication completed before the read was issued.
 
-  ## Limits (options, contract defaults)
+  ## Limits (options and their defaults)
 
     * `max_pending: 256` – pending slots (hard bound on unswept records)
     * `max_retained: 1024` – retained records; the oldest published record is
@@ -27,6 +27,9 @@ defmodule Telelem.Receipts.Store do
     * `max_event_bytes: 512` – canonical encoding per event
     * `loss_slots: 1024` – fixed number of per-receipt loss flags
     * `sweep_ms: 10` – pending sweep interval
+
+  The defaults are small. Serving accepts a store with larger limits, up to
+  the contract ceilings (`Telelem.Receipts.Producer.within_ceilings?/1`).
 
   These bound event storage, not VM or process memory (records, the per-
   request index and the receipt built for a reply are ordinary heap data).
