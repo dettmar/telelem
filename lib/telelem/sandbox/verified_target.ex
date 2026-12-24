@@ -27,6 +27,23 @@ defmodule Telelem.Sandbox.VerifiedTarget do
 
   `check/2` accepts only a `%VerifiedTarget{}` whose every field satisfies the
   above; anything else (wrong struct, extra or wrong-typed fields) is denied.
+
+  **Remembered CA verdicts.** `check/2` runs many times per request. Whether a
+  certificate is a canonical CA certificate depends on its bytes alone, so
+  `build/4` remembers the certificates of each target it accepts, and `check/2`
+  decodes only certificates it does not find there.
+
+    * The key is the complete DER, compared byte for byte. Any other bytes, one
+      changed bit included, are decoded and checked as before.
+    * Only accepted certificates are remembered. `check/2` never adds one, so a
+      request cannot.
+    * The newest 128 are kept, enough for the largest `Bindings`. One that
+      was dropped is decoded on every check again: slower, same answer.
+    * Every other rule, `ca_sha256` included, is applied on every call.
+    * It is not a trust decision and holds none. `ssl` gets the CA from
+      `tls_opts/1` on every connection and verifies the peer's chain, dates and
+      name itself. Dates were never part of `check/2`: an expired CA is refused
+      in the handshake, also when it expires while the VM runs.
   """
 
   require Record
@@ -46,6 +63,10 @@ defmodule Telelem.Sandbox.VerifiedTarget do
   alias Telelem.Sandbox.Id
 
   @basic_constraints {2, 5, 29, 19}
+
+  # `:persistent_term`: a list of accepted CA DERs, newest first. 16 targets of 8.
+  @accepted {__MODULE__, :accepted_cas}
+  @max_accepted 128
 
   @enforce_keys [:deployment_id, :scheme, :host, :address, :port, :cacerts, :ca_sha256]
   defstruct @enforce_keys
@@ -75,11 +96,17 @@ defmodule Telelem.Sandbox.VerifiedTarget do
         ca_sha256: Enum.map(List.wrap(cacerts), &sha256/1)
       }
 
-      with :ok <- check(t, id), do: {:ok, t}
+      with :ok <- check(t, id) do
+        remember(cacerts)
+        {:ok, t}
+      end
     end
   end
 
-  @doc "Re-validate a target bound under `id`. Pure; no I/O."
+  @doc """
+  Re-validate a target bound under `id`. No I/O and no side effect; the answer
+  depends only on the arguments.
+  """
   @spec check(term(), String.t()) :: :ok | {:error, atom()}
   def check(%__MODULE__{} = t, id) do
     cond do
@@ -132,9 +159,23 @@ defmodule Telelem.Sandbox.VerifiedTarget do
 
   @doc false
   def ca_set?(ders) when is_list(ders) and length(ders) in 1..8,
-    do: Enum.all?(ders, &ca_cert?/1) and length(Enum.uniq(ders)) == length(ders)
+    do: Enum.all?(ders, &accepted_ca?/1) and length(Enum.uniq(ders)) == length(ders)
 
   def ca_set?(_), do: false
+
+  defp accepted_ca?(der), do: der in :persistent_term.get(@accepted, []) or ca_cert?(der)
+
+  # Only for certificates that `check/2` has just accepted. Two concurrent builds
+  # can lose an addition, which costs time later but changes no answer. A `put`
+  # makes the VM scan every process, so there is none without a new certificate.
+  defp remember(ders) do
+    known = :persistent_term.get(@accepted, [])
+
+    case ders -- known do
+      [] -> :ok
+      new -> :persistent_term.put(@accepted, Enum.take(new ++ known, @max_accepted))
+    end
+  end
 
   @doc false
   def ca_cert?(der) when is_binary(der) do
