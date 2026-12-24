@@ -140,9 +140,9 @@ RID=$(jq -r '.sdk.x_telelem_rid[0]' "$WORK/peer.json")
 call "$WORK/receipt.json" web "$DIR/keys/client-token" "/v1/receipts/$RID" && jq . "$WORK/receipt.json"
 ```
 
-A streamed response carries its request ID in the `x-telelem-rid` header.
+A streamed response carries its request ID in the `x-telelem-rid` header. So does an error answer to a request that can have a receipt, such as the 502 when both lanes refuse or the 502 with `"upstream_status":401` when the lane refuses the gateway. `docs/m2a-contracts.md` §2 lists these answers.
 
-**An error answer to an SDK request has no request ID,** in its headers or its body. An example is the 502 with `{"error":"bad_gateway"}` when both lanes refuse. The request may still have left a receipt, but the gateway has no way to look up its ID. Only the test process in `integration/m2a/faults/README.md` can list the IDs, and only for its own requests.
+A request refused earlier, for example for its key, has no receipt and no ID. If a client lost the ID, the gateway has no way to look it up: only the test process in `integration/m2a/faults/README.md` can list IDs, and only for its own requests.
 
 ### Change the route
 

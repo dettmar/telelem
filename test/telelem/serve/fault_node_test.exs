@@ -13,7 +13,7 @@ defmodule Telelem.Serve.FaultNodeTest do
       the `date` line) in both directions, while each tenant can read its own.
 
   The second kills it while the upstream holds the request before its headers. The client's
-  502 names no request, so the node's list of receipt ids gives the one new id, and the
+  502 names the request by the one id that is new in the node's list of receipt ids, and the
   receipt is then read with the client's token over HTTP: failed, exposure possible.
 
   The third uses every other command once: an observer that is killed during a stream, a
@@ -189,11 +189,11 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert %{"down" => ":killed", "successor" => second} = ask(node, "kill-authority")
     assert is_binary(second)
 
-    # A fixed answer that does not name the request.
+    # A fixed answer whose only trace of the request is its id.
     refused = rest(sock)
     assert String.starts_with?(refused, "HTTP/1.1 502"), refused
-    refute refused =~ ~r/x-telelem-rid/i
-    refute refused =~ id
+    assert rid(refused) == id
+    assert refused =~ ~s("code":"bad_gateway"}})
     assert receipt_ids(node) == earlier ++ [{"local", id}]
 
     # Its receipt, over the authenticated endpoint.

@@ -358,9 +358,10 @@ defmodule Telelem.Serve.HTTP do
 
   Every response this module starts has its own exact header list
   (replacing whatever earlier plugs set), no `before_send` hooks and no
-  response cookies, and `connection: close`. Only the stream response
-  carries a request id header (below); no fixed response carries a request
-  id, and a receipt read carries only the requested one, in its body.
+  response cookies, and `connection: close`. Only the stream response and a
+  failed request (both below) carry a request id header; no fixed response
+  carries a request id, and a receipt read carries only the requested one, in
+  its body.
 
     * **Fixed responses** (`responses/0`): one of a closed table of statuses
       and fixed JSON bodies, with `content-type: application/json`,
@@ -373,6 +374,18 @@ defmodule Telelem.Serve.HTTP do
       disposition's private part, the auth input or request data. A missing
       route and a foreign tenant (`{:ingress, :no_route}`) get the same
       `:not_found` as an unknown path.
+    * **Failed request**: the answer to a request whose coordinator was, or may
+      have been, active, so that it can have a receipt. It has a status and the
+      headers of the fixed table, exactly one `x-telelem-rid` as on the stream,
+      and the error object that OpenAI SDKs read:
+
+          {"error":{"message":"...","type":"...","param":null,"code":"..."}}
+
+      `code` is the table's code. `type` is `upstream_error` if the gateway
+      recorded a complete upstream response, else `gateway_error`. `message` is
+      fixed text for the code. An `upstream_error` also has `upstream_status`, an
+      integer, and the message names it. Nothing else of the upstream's answer is kept
+      or sent: no body, header or reason phrase.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
       does not compress it), `connection: close` and exactly one
@@ -396,11 +409,28 @@ defmodule Telelem.Serve.HTTP do
       owner. This module writes no empty
       chunk; returning the chunked conn lets the server end it (Bandit's
       `commit_response!` writes the terminator).
-    * `{:no_write, why, ...}` with no writer call invoked: one fixed
-      response chosen from the log-safe `why` only. A backup launch that ran
-      out of time (`{:fallback, :expired | :deadline_exceeded}`) is
-      `:gateway_timeout`, like every other expired deadline after the start;
-      any other failed launch is `:bad_gateway`.
+    * `{:no_write, why, evidence, _}` with no writer call invoked: one answer
+      chosen from the log-safe `why` and `evidence` only. It is a failed request
+      (above) if the evidence has a request id, unless the coordinator was
+      certainly never active (`activation: :not_sent | :refused`); else a fixed
+      response.
+        * `upstream: {:status, n}`: `:upstream_rate_limited` (429) for 429, else
+          `:upstream_error` (502). A 401 is not passed on as one: it is about the
+          gateway's credential, not the client's.
+        * A recorded timeout: `:gateway_timeout`. That is one that the
+          coordinator, the requester or the attempt's owner reported (`upstream:
+          :deadline | :timeout`), or a backup launch that ran out of time
+          (`{:fallback, :expired | :deadline_exceeded}`).
+        * A failed launch of the primary, for whatever reason, is `:unavailable`.
+        * Anything else after the start is `:bad_gateway`, also when the attempt's
+          guard stopped it or its owner's report was not observed.
+
+      The answer states what the gateway recorded, not everything that happened.
+      429 and `upstream_status`: only if the gateway read the upstream's complete
+      response, body included, and recorded it before answering. 504: only if the
+      gateway recorded a timeout. 502 `bad_gateway`: no more specific cause was
+      recorded; it does not rule out a timeout or an unfinished upstream error.
+      Near the deadline a silent upstream can give either 504 or 502.
     * `{:aborted, ...}`, an inconsistent `:complete`, a `:no_write` after a
       writer call, an unknown result or a raise/throw/exit from `run/5`
       after a writer call, or a fixed response whose send raises, throws or
@@ -483,10 +513,21 @@ defmodule Telelem.Serve.HTTP do
     payload_too_large: {413, ~s({"error":"payload_too_large"})},
     expectation_failed: {417, ~s({"error":"expectation_failed"})},
     internal: {500, ~s({"error":"internal"})},
+    upstream_rate_limited: {429, ~s({"error":"upstream_rate_limited"})},
     bad_gateway: {502, ~s({"error":"bad_gateway"})},
+    upstream_error: {502, ~s({"error":"upstream_error"})},
     unavailable: {503, ~s({"error":"unavailable"})},
     gateway_timeout: {504, ~s({"error":"gateway_timeout"})},
     version_not_supported: {505, ~s({"error":"version_not_supported"})}
+  }
+
+  # The fixed text of a failed request, for every code one can have.
+  @failed_messages %{
+    bad_gateway: "The request failed before a response started.",
+    gateway_timeout: "The request ran out of time before a response started.",
+    unavailable: "The gateway cannot serve this request now.",
+    upstream_error: "The upstream gave no usable stream. Its HTTP status was ",
+    upstream_rate_limited: "The upstream is limiting requests. Its HTTP status was "
   }
 
   @fixed_headers [
@@ -1059,8 +1100,8 @@ defmodule Telelem.Serve.HTTP do
 
   defp finish({:returned, {:aborted, _why, _ev, _private}}, _slot), do: abort!()
 
-  defp finish({:returned, {:no_write, why, _ev, _private}}, %{calls: 0} = slot),
-    do: respond(slot.conn, code(why))
+  defp finish({:returned, {:no_write, why, ev, _private}}, %{calls: 0} = slot),
+    do: failed(slot.conn, why, ev)
 
   defp finish({:returned, {:no_write, {:invalid, _}}}, %{calls: 0} = slot),
     do: respond(slot.conn, :internal)
@@ -1082,7 +1123,49 @@ defmodule Telelem.Serve.HTTP do
 
   defp chunked_conn?(_conn, _mod, _owner), do: false
 
-  # Fixed response codes from the log-safe `why` only.
+  # See "Failed request" in the moduledoc.
+  defp failed(conn, why, ev) do
+    upstream = if is_map(ev), do: Map.get(ev, :upstream)
+    code = code(why, upstream)
+
+    with id when is_binary(id) <- failed_id(why, ev),
+         {:ok, message} <- Map.fetch(@failed_messages, code) do
+      {status, _} = Map.fetch!(@responses, code)
+      headers = fixed_headers(code) ++ [{"x-telelem-rid", id}]
+      send_fixed(conn, status, headers, failed_json(code, message, upstream))
+    else
+      _ -> respond(conn, code)
+    end
+  end
+
+  # No id for a start whose coordinator was certainly never active: there is no
+  # receipt to look up.
+  defp failed_id({:start, _}, %{activation: a}) when a not in [:confirmed, :unconfirmed], do: nil
+  defp failed_id(_why, %{request_id: id}), do: if(Id.valid?(id), do: id)
+  defp failed_id(_why, _ev), do: nil
+
+  defp failed_json(code, message, {:status, n}) do
+    fields = [message: "#{message}#{n}.", type: :upstream_error, param: nil]
+    error_json(fields ++ [code: code, upstream_status: n])
+  end
+
+  defp failed_json(code, message, _upstream),
+    do: error_json(message: message, type: :gateway_error, param: nil, code: code)
+
+  defp error_json(fields) do
+    error = fields |> Enum.map(&pair/1) |> object()
+    IO.iodata_to_binary(object([[~s("error":), error]]))
+  end
+
+  # Response codes from the log-safe `why` and the owner's report only.
+  defp code({:outcome, {:failed, :no_winner}}, {:status, 429}), do: :upstream_rate_limited
+  defp code({:outcome, {:failed, :no_winner}}, {:status, _}), do: :upstream_error
+
+  defp code({:outcome, {:failed, :no_winner}}, r) when r in [:deadline, :timeout],
+    do: :gateway_timeout
+
+  defp code(why, _upstream), do: code(why)
+
   defp code({:start, {:ingress, :unauthenticated}}), do: :unauthenticated
   defp code({:start, {:ingress, r}}) when r in @forbidden, do: :forbidden
   defp code({:start, {:ingress, :no_route}}), do: :not_found

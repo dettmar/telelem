@@ -127,7 +127,11 @@ defmodule RouteStore.DispatchBudgetTest do
 
     for _ <- 1..2 do
       conn = chat(c.http)
-      assert {conn.status, conn.resp_body} == {503, ~s({"error":"unavailable"})}
+      assert conn.status == 503
+      assert %{"error" => %{"code" => "unavailable"}} = JSON.decode!(conn.resp_body)
+      assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
+      assert {200, json} = receipt(c.http, id)
+      assert %{"observed_outcome" => "failed", "exposure" => "none"} = JSON.decode!(json)
       assert Authority.snapshot(authority) == snap
     end
 
