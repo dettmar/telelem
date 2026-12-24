@@ -40,7 +40,8 @@ defmodule RouteStore.CompositionTest do
       the hold that was never dispatched, kept the dispatched one's unit, and refuses
       both old grants. With the rest of the budget dispatched too, a request gets 503
       at admission. The earlier receipt is still read, and the stop is `:ok`.
-      (`dispatch_budget_test.exs` spends the whole budget on requests.)
+      (`dispatch_budget_test.exs` spends a small budget on requests;
+      `request_limits_test.exs` has the tests with many requests at once.)
 
   Runs `async: false` so the before/after inet port and socket counts see no
   other test's sockets.
@@ -66,8 +67,9 @@ defmodule RouteStore.CompositionTest do
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
-  # The composition's fixed dispatch budget, written out here rather than read from it.
-  @budget 512
+  # The composition's fixed limits, written out here rather than read from it.
+  @slots 128
+  @budget 1_000_000
 
   setup %{tmp_dir: dir} do
     sb = Path.join(dir, "sbx")
@@ -149,8 +151,9 @@ defmodule RouteStore.CompositionTest do
     assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
     assert snap.incarnation == 1
 
-    # One attempt at a time, the whole budget unspent; each attempt costs one unit (below).
-    assert %{limits: %{slots: 1, units: @budget}, available_units: @budget} = snap
+    # The shipped limits, the whole budget unspent; each attempt costs one unit (below).
+    assert %{limits: %{slots: @slots, units: @budget}, available_units: @budget} = snap
+    assert snap.available_slots == @slots
 
     # Bounded sandbox receipts store at the contract ceilings, canonical producer.
     cfg = c.http.primary
@@ -623,7 +626,7 @@ defmodule RouteStore.CompositionTest do
     {:ok, ^sent} = Authority.authorize(second, sent)
     kill!(second)
     third = successor!(3)
-    assert Authority.reserve(third, "more", owner, 1) == {:error, :no_slot}
+    assert %{active: 1, encumbered_units: 1} = Authority.snapshot(third)
     kill!(owner)
     assert_receive {:telelem_admission, _, {:owner_down, ^owner, [{^sent, {:ok, ^sent}}]}}, @t
 
@@ -639,7 +642,7 @@ defmodule RouteStore.CompositionTest do
     kill!(last)
     assert_receive {:telelem_admission, _, {:owner_down, ^last, [{^rest, {:ok, ^rest}}]}}, @t
 
-    # The slot is free and the budget is spent, so an ordinary request is refused at
+    # Every slot is free and the budget is spent, so an ordinary request is refused at
     # admission, by a coordinator that ran (its receipt), and nothing is refunded for it.
     assert {503, _} = post_chat(c.http)
     assert %{receipts: 2} = Store.stats(c.receipts)
