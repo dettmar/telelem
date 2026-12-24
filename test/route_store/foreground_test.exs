@@ -1514,6 +1514,9 @@ defmodule RouteStore.ForegroundTest do
       # The socket's owner ends with its supervisor.
       ends = if part == :server, do: [pid, ctx.listener.socket_owner], else: [pid]
       refs = for p <- ends, do: {Process.monitor(p), p}
+      # The kill goes to pid only, so it can overtake the monitor request still on its way
+      # to the owner, whose :DOWN then says :noproc. A reply proves the request arrived.
+      for p <- ends, do: :sys.get_state(p)
       Process.exit(pid, :kill)
       for {ref, p} <- refs, do: assert_receive({:DOWN, ^ref, :process, ^p, :killed})
       if part == :socket_owner, do: assert(Process.alive?(ctx.listener.server))

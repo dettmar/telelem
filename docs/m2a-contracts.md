@@ -96,7 +96,7 @@ The rest, about 250, is for the gateway's own files (about 20 in a test) and for
 
   | The upstream sent, unasked | The client gets | Receipt |
   | --- | --- | --- |
-  | The start of an event stream with status 200, with at least one valid event | Each valid event as it arrives, then a cut stream: no `[DONE]`, no final chunk. The text it already has is still wrong | `incomplete` |
+  | The start of an event stream with status 200, with at least one valid event | Each valid event as it arrives, then, once the response has started, a cut stream: no `[DONE]`, no final chunk. The text it already has is still wrong. A valid role-only event does not start the response: if the stream breaks off after only that, the client normally gets a 502 and the receipt says `failed` | `incomplete` |
   | A whole event stream that counts as a completed answer | That answer, as a success | `done` |
   | A whole error answer | The error for that status, for example a 502 with `upstream_status` 408 | `failed` |
   | Bytes that are no valid answer | Normally a 502 | `failed` |
