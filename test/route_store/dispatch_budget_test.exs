@@ -25,9 +25,10 @@ end
 
 defmodule RouteStore.DispatchBudgetTest do
   @moduledoc """
-  The fixed dispatch budget of `RouteStore.Foreground.Composition`, spent in full by
-  serial requests in one unmodified composition: 512 complete streams, then clean
-  refusals.
+  A dispatch budget of `RouteStore.Foreground.Composition`, spent in full by serial
+  requests: complete streams, then clean refusals. The composition is the real one but
+  for the instance's limits: 70 units and one slot in place of the shipped 1,000,000 and
+  128. 70 is a few more than the 64 finished grants that the ledger keeps.
 
   Each request runs `Telelem.Serve.HTTP.call/2` in its own process on Plug's test
   adapter (no client socket, no listener). Its attempt is the real guarded
@@ -36,13 +37,14 @@ defmodule RouteStore.DispatchBudgetTest do
 
   The next request is sent only after the authority has reported the last attempt's
   owner gone. The one slot is held until then, which can be after the response is
-  complete, so a client that does not wait may be refused. That is not tested here.
+  complete, so a client that does not wait may be refused. Requests at the same time are in
+  `request_limits_test.exs`.
 
     * Every request of the budget is a complete 200 under its own grant.
     * Each dispatched grant ends unresolved with its unit encumbered. Nothing is
       settled, spent or refunded. The ledger keeps the last 64 grants; the others are
       in its `folded` totals, with their units.
-    * The receipts store keeps all 2,048 events (four per request; it has room for
+    * The receipts store keeps all 280 events (four per request; it has room for
       32,768): the first receipt is as complete as the last. No event was dropped.
     * Past the budget: the fixed 503, an unchanged ledger, no upstream request. The
       composition lost nothing, still answers a receipt read and stops `:ok`.
@@ -67,15 +69,14 @@ defmodule RouteStore.DispatchBudgetTest do
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
+  @budget 70
   # Written out here rather than read from the composition or the store.
-  @budget 512
   @kept_grants 64
   @events_per_request 4
   @marker "data: [DONE]\n\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
-  @tag timeout: 300_000
-  test "512 serial requests are served in one composition, each keeps its unit, and the next ones are refused cleanly",
+  test "70 serial requests are served in one composition, each keeps its unit, and the next ones are refused cleanly",
        %{tmp_dir: dir} do
     arrivals = :counters.new(1, [])
     events = [sse(%{"content" => "synthetic"}, nil), sse(%{}, "stop"), @marker]
@@ -206,15 +207,17 @@ defmodule RouteStore.DispatchBudgetTest do
 
     {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
 
-    {:ok, c} =
-      C.start(%{
-        store: store,
-        tenant: @tenant,
-        route: @route,
-        bindings: bindings,
-        auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
-      })
+    spec = %{
+      store: store,
+      tenant: @tenant,
+      route: @route,
+      bindings: bindings,
+      auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
+    }
 
+    %{instance: start} = starters = C.starters()
+    small = &start.(Keyword.replace!(&1, :limits, %{slots: 1, units: @budget}))
+    {:ok, c} = C.start(spec, %{starters | instance: small})
     c
   end
 

@@ -408,13 +408,20 @@ defmodule RouteStore.Foreground.Composition do
   @receipts_path "/v1/receipts"
   @stop_timeout_ms 1_000
   @call_timeout_ms 5_000
-  # The fixed dispatch budget: @units in all for this VM's life, @request_units for each
-  # attempt. A refused primary gives its unit back, so its backup fits. A dispatched
+  # The fixed limits, for synthetic loopback runs only; a real provider key needs a new
+  # budget decision. At most @slots attempts hold a slot at once. A request past that is
+  # refused at admission (503), not queued. A slot is free again once the attempt's owner
+  # process has exited. A refused primary gives its slot back before its backup asks for
+  # one, so with every other slot taken another request can get it first: the call is then
+  # refused too, with nothing sent.
+  @slots 128
+  # The dispatch budget, a stop for a runaway loop: @units in all for this VM's life,
+  # @request_units for each attempt. A refused primary gives its unit back. A dispatched
   # attempt keeps it whatever its outcome, also across an authority restart: nothing here
   # settles, reconciles or refunds it. So this VM dispatches at most @units times; then
   # every request is refused at admission (503), with nothing sent upstream. Volatile: a
   # new VM starts with all of it and knows nothing of an earlier one's exposure.
-  @units 512
+  @units 1_000_000
   @request_units 1
   # Finished grants the ledger keeps one by one, for inspecting a fault; older ones only
   # as totals, with their units still held. Needs a new op id for every reservation: the
@@ -486,7 +493,7 @@ defmodule RouteStore.Foreground.Composition do
     [
       id: :telelem_listener_disabled,
       scope: %{tenant: tenant, route: route},
-      limits: %{slots: 1, units: @units},
+      limits: %{slots: @slots, units: @units},
       keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
       # No worker is ever started, so this transport is never called.
