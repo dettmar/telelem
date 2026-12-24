@@ -35,6 +35,41 @@ defmodule RouteStore.UpstreamErrorTest.Upstream do
   end
 end
 
+defmodule RouteStore.UpstreamErrorTest.Client do
+  @moduledoc false
+  # Plug's test adapter, which also tells the test a stream's request id and, after each
+  # write, all of its bytes so far: what a client has of a stream that is then cut off.
+  alias Plug.Adapters.Test.Conn, as: Inner
+
+  def wrap(%{adapter: {Inner, state}} = conn, test),
+    do: %{conn | adapter: {__MODULE__, {state, test}}}
+
+  def get_http_protocol({state, _}), do: Inner.get_http_protocol(state)
+
+  def read_req_body({state, test}, opts) do
+    {tag, data, state} = Inner.read_req_body(state, opts)
+    {tag, data, {state, test}}
+  end
+
+  def send_resp({state, test}, status, headers, body) do
+    {:ok, body, state} = Inner.send_resp(state, status, headers, body)
+    {:ok, body, {state, test}}
+  end
+
+  def send_chunked({state, test}, status, headers) do
+    {:ok, body, state} = Inner.send_chunked(state, status, headers)
+    {_, id} = List.keyfind(headers, "x-telelem-rid", 0)
+    send(test, {:head, id})
+    {:ok, body, {state, test}}
+  end
+
+  def chunk({state, test}, bytes) do
+    {:ok, body, state} = Inner.chunk(state, bytes)
+    send(test, {:written, body})
+    {:ok, body, {state, test}}
+  end
+end
+
 defmodule RouteStore.UpstreamErrorTest do
   @moduledoc """
   What a client gets when the upstream answers with an error or not at all, through one
@@ -52,6 +87,9 @@ defmodule RouteStore.UpstreamErrorTest do
   An upstream that never completes its response ends at the deadline. Which process sees
   that first is not ordered, so those answers may be a 504 or a 502.
 
+  A stream that ends with `finish_reason` `length` is a completed answer only with its
+  `[DONE]` and its whole body, as with `stop`. Any other reason is not one.
+
   Not covered: the real SDK, a client socket.
 
       scripts/mix test test/route_store/upstream_error_test.exs
@@ -59,7 +97,7 @@ defmodule RouteStore.UpstreamErrorTest do
   use ExUnit.Case, async: false
 
   alias RouteStore.Foreground.Composition, as: C
-  alias RouteStore.UpstreamErrorTest.Upstream
+  alias RouteStore.UpstreamErrorTest.{Client, Upstream}
   alias Telelem.Admission.Authority
   alias Telelem.Instance
   alias Telelem.Ops.FileStore
@@ -202,6 +240,61 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "a stream ending with `length` is done; without [DONE] or its whole body, or with another reason, it is cut off",
+       %{tmp_dir: dir} do
+    pki = pki()
+
+    head =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    chunk = &"#{Integer.to_string(byte_size(&1), 16)}\r\n#{&1}\r\n"
+
+    event = fn delta, finish ->
+      choice = %{"index" => 0, "delta" => delta, "finish_reason" => finish}
+      "data: " <> JSON.encode!(%{"choices" => [choice]}) <> "\n\n"
+    end
+
+    hi = event.(%{"content" => "hi"}, nil)
+    [length, filter, unknown] = for r <- ~w(length content_filter other), do: event.(%{}, r)
+    done = "data: [DONE]\n\n"
+    body = &(head <> Enum.map_join(&1, chunk))
+
+    answers = %{
+      "whole" => body.([hi, length, done]) <> "0\r\n\r\n",
+      "no-done" => body.([hi, length]) <> "0\r\n\r\n",
+      "cut" => {:close, body.([hi, length, done])},
+      "filter" => body.([hi, filter, done]) <> "0\r\n\r\n",
+      "unknown" => body.([hi, unknown, done]) <> "0\r\n\r\n"
+    }
+
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    conn = chat!(c, "whole")
+    assert {conn.status, conn.resp_body} == {200, hi <> length <> done}
+    assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
+    assert stream() == {id, conn.resp_body}
+    assert kinds!(c, id, "possible", "done") == ~w(ingress dispatch commit terminal)
+    assert arrivals() == [{:arrival, "a", "whole"}]
+
+    # The client has every event but no `[DONE]`, also when the upstream had sent one.
+    for {name, last} <- [
+          {"no-done", length},
+          {"cut", length},
+          {"filter", filter},
+          {"unknown", unknown}
+        ] do
+      assert {name, chat!(c, name)} == {name, :aborted}
+      assert {id, bytes} = stream()
+      assert {name, bytes} == {name, hi <> last}
+      assert kinds!(c, id, "possible", "incomplete") == ~w(ingress dispatch commit terminal)
+      assert arrivals() == [{:arrival, "a", name}]
+    end
+
+    assert %{encumbered_units: 5, spent_units: 0} = snapshot(c)
+    assert C.stop(c) == :ok
+  end
+
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
@@ -267,19 +360,43 @@ defmodule RouteStore.UpstreamErrorTest do
   end
 
   # One request in its own process, as a server runs it. Returns once the attempt's owner
-  # is gone, so that the one slot is free.
+  # is gone, so that its slot is free. `:aborted` is a response cut off after its first
+  # byte.
   defp chat!(c, body) do
+    test = self()
+
     conn =
       Task.async(fn ->
-        Plug.Test.conn(:post, "/v1/chat/completions", body)
-        |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
-        |> Plug.Conn.put_req_header("content-length", "#{byte_size(body)}")
-        |> HTTP.call(c.http)
+        conn =
+          Plug.Test.conn(:post, "/v1/chat/completions", body)
+          |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+          |> Plug.Conn.put_req_header("content-length", "#{byte_size(body)}")
+          |> Client.wrap(test)
+
+        try do
+          HTTP.call(conn, c.http)
+        rescue
+          HTTP.Aborted -> :aborted
+        end
       end)
       |> Task.await(@io)
 
     await_idle!(c, System.monotonic_time(:millisecond) + @io)
     conn
+  end
+
+  # The last request's stream: `{request id, every byte written}`.
+  defp stream do
+    assert_received {:head, id}
+    {id, written("")}
+  end
+
+  defp written(bytes) do
+    receive do
+      {:written, bytes} -> written(bytes)
+    after
+      0 -> bytes
+    end
   end
 
   # A refused request, its answer checked but for the body: `{request id, body}`.
@@ -425,6 +542,7 @@ defmodule RouteStore.UpstreamErrorTest do
   end
 
   # Raw TLS: sends the bytes for the request's body, then nothing until the gateway closes.
+  # `{:close, bytes}`: closes right after them.
   defp stalling_port!(%{server: server}, answers) do
     opts = [:binary, ip: {127, 0, 0, 1}, active: false, cert: server[:cert], key: server[:key]]
     {:ok, listener} = :ssl.listen(0, opts)
@@ -440,8 +558,17 @@ defmodule RouteStore.UpstreamErrorTest do
       {:ok, sock} = :ssl.handshake(sock, @io)
       body = stalled_request(sock, Map.keys(answers), "")
       send(test, {:arrival, "a", body})
-      :ok = :ssl.send(sock, answers[body])
-      {:error, _} = :ssl.recv(sock, 0, @io)
+
+      case answers[body] do
+        {:close, bytes} ->
+          :ok = :ssl.send(sock, bytes)
+          :ssl.close(sock)
+
+        bytes ->
+          :ok = :ssl.send(sock, bytes)
+          {:error, _} = :ssl.recv(sock, 0, @io)
+      end
+
       stall(listener, answers, test)
     end
   end

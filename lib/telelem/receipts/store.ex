@@ -2,7 +2,7 @@ defmodule Telelem.Receipts.Store do
   @moduledoc """
   Standalone, bounded, payload-free evidence store (M2a contract §2).
 
-  Not wired into serving. A coordinator gets the shared handle with
+  The ordinary composition starts one. A coordinator gets the shared handle with
   `producer/1` and opens one `Telelem.Receipts.Writer` per request; each
   accepted record is published by **one** atomic `:ets.insert_new/2` into a
   fixed-key pending table owned by this process (see
