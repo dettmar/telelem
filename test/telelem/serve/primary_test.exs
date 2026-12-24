@@ -121,7 +121,18 @@ defmodule Telelem.Serve.PrimaryTest do
       Ingress.config(ingress_opts(ctx, clock: {Telelem.Instance.ManualClock, manual}))
 
     serving = start_supervised!({Store, mode: :serving}, id: :serving_store)
-    wide = start_supervised!({Store, mode: :sandbox, max_pending: 257}, id: :wide_store)
+
+    # Exactly at the contract ceilings, then one above each.
+    ceilings = [max_pending: 1_024, max_retained: 32_768, max_event_bytes: 512]
+    full = start_supervised!({Store, [mode: :sandbox] ++ ceilings}, id: :full_store)
+    assert {:ok, %{store: ^full}} = Primary.config(Keyword.put(good, :store, full))
+
+    wide =
+      for {key, max} <- ceilings do
+        opts = [{:mode, :sandbox} | Keyword.put(ceilings, key, max + 1)]
+        start_supervised!({Store, opts}, id: {:wide_store, key})
+      end
+
     dsup = start_supervised!({DynamicSupervisor, strategy: :one_for_one}, id: :bare_dsup)
     stopped = start_supervised!({Tree, []}, id: :stopped_tree, restart: :temporary)
     :ok = stop_supervised(:stopped_tree)
@@ -135,7 +146,6 @@ defmodule Telelem.Serve.PrimaryTest do
       {Keyword.put(good, :authority, idle()), :authority},
       {Keyword.put(good, :authority, dead), :authority},
       {Keyword.put(good, :store, serving), :store},
-      {Keyword.put(good, :store, wide), :store},
       {Keyword.put(good, :store, idle()), :store},
       {Keyword.put(good, :store, dead), :store},
       {Keyword.put(good, :tree, idle()), :tree},
@@ -154,6 +164,7 @@ defmodule Telelem.Serve.PrimaryTest do
       {good ++ [supervisor: ctx.pins.guards], :supervisor},
       {good ++ [units: @units], :config},
       {[{"units", 1} | good], :config}
+      | for(store <- wide, do: {Keyword.put(good, :store, store), :store})
     ]
 
     for {opts, field} <- bad do

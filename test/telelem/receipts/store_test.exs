@@ -655,6 +655,37 @@ defmodule Telelem.Receipts.StoreTest do
              } = Store.stats(store)
     end
 
+    # A slow stream publishes its ingress and dispatch, then 1,000 requests of four
+    # events pass before it ends.
+    test "at the contract ceilings a slow request's receipt outlasts 1,000 others; at the defaults it does not" do
+      ceilings = [max_pending: 1_024, max_retained: 32_768]
+
+      for {id, opts, retained, gaps} <- [
+            {:ceilings, ceilings, 4_004, []},
+            {:defaults, [], 1_024, [:missing_sequence, :no_ingress]}
+          ] do
+        store = start_supervised!({Store, [mode: :sandbox] ++ opts}, id: id)
+        p = Store.producer(store)
+        slow = open(p, "slow") |> ok(:ingress) |> ok(:dispatch, exposure: :possible)
+
+        for n <- 1..1_000 do
+          open(p, "q#{n}")
+          |> ok(:ingress)
+          |> ok(:dispatch, exposure: :possible)
+          |> ok(:commit)
+          |> ok(:terminal)
+
+          # Sweep each request so pending never overflows; isolates retention.
+          Store.stats(store)
+        end
+
+        _ = slow |> ok(:commit) |> ok(:terminal)
+        assert {:ok, %Receipt{gaps: ^gaps, observed_outcome: :done} = r} = lookup(store, "slow")
+        assert r.completeness == if(gaps == [], do: :complete, else: :incomplete)
+        assert %{retained: ^retained, loss?: false} = Store.stats(store)
+      end
+    end
+
     test "eviction marks only its own receipt, even when every loss slot collides" do
       # One shared loss slot: any hashed mark would hit every receipt.
       {store, p} = start(max_retained: 4, loss_slots: 1)

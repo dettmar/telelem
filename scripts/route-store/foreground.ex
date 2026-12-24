@@ -331,7 +331,7 @@ defmodule RouteStore.Foreground.Composition do
   #      spool_dir, no worker is ever started) that may restart its authority up to
   #      @authority_restarts times within @authority_restart_s seconds;
   #   2. that instance's handle (two calls, 5000 ms each);
-  #   3. a bounded Telelem.Receipts.Store (mode :sandbox, the contract defaults);
+  #   3. a bounded Telelem.Receipts.Store (mode :sandbox, @receipt_limits);
   #   4. a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
@@ -416,9 +416,16 @@ defmodule RouteStore.Foreground.Composition do
   # new VM starts with all of it and knows nothing of an earlier one's exposure.
   @units 512
   @request_units 1
+  # Finished grants the ledger keeps one by one, for inspecting a fault; older ones only
+  # as totals, with their units still held. Needs a new op id for every reservation: the
+  # coordinator (Telelem.Handoff) makes a fresh reference for each one.
+  @keep_closed 64
   # Telelem.Instance's own defaults, stated because the foreground relies on them.
   @authority_restarts 3
   @authority_restart_s 5
+  # The receipts store's limits, at the contract §2 ceilings. An event past the first is
+  # dropped and marked, and the request goes on; past the second, the oldest event goes.
+  @receipt_limits [max_pending: 1_024, max_retained: 32_768]
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]
   @operator_subject "rehearsal-operator"
@@ -480,6 +487,7 @@ defmodule RouteStore.Foreground.Composition do
       id: :telelem_listener_disabled,
       scope: %{tenant: tenant, route: route},
       limits: %{slots: 1, units: @units},
+      keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
       # No worker is ever started, so this transport is never called.
       transport: {:telelem_no_transport, nil},
@@ -532,7 +540,7 @@ defmodule RouteStore.Foreground.Composition do
   defp steps(store, tenant, route, b_auth, starters, acc) do
     with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
          {:ok, handle} <- handle(inst, acc),
-         {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox], acc),
+         {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox] ++ @receipt_limits, acc),
          {:ok, root, acc} <- launch(starters.tree, [], acc) do
       configured(store, route, b_auth, {handle, rcpt, root}, acc)
     end

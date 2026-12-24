@@ -212,6 +212,24 @@ defmodule Telelem.Receipts.Producer do
 
   defp limits?(_, _), do: false
 
+  # Contract §2 ceilings. The only definition: Telelem.Handoff and
+  # Telelem.Serve.Primary both ask within_ceilings?/1.
+  @ceilings %{max_pending: 1_024, max_retained: 32_768, max_event_bytes: 512}
+
+  @doc """
+  Whether a store's actual `limits`, as `binding/2` returns them, are within
+  the contract §2 ceilings: at most 1,024 pending and 32,768 retained records,
+  and 512 bytes per event. `loss_slots` has no ceiling.
+  """
+  @spec within_ceilings?(%{
+          :max_pending => pos_integer(),
+          :max_retained => pos_integer(),
+          :max_event_bytes => pos_integer(),
+          optional(atom()) => term()
+        }) :: boolean()
+  def within_ceilings?(limits),
+    do: Enum.all?(@ceilings, fn {k, max} -> Map.fetch!(limits, k) <= max end)
+
   @doc """
   Loss counters from the shared array; does not contact the store.
   `loss?` is true once any record was dropped or rejected; ordinary

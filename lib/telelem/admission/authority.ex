@@ -127,9 +127,14 @@ defmodule Telelem.Admission.Authority do
   `GenServer.call/3`, but the request was already sent and, unless the
   authority dies first, is still applied in mailbox order. A reservation can therefore exist (owned by
   `owner`, monitored, TTL armed) although the caller saw a timeout. The late
-  reply is discarded. To learn the grant id, retry with the same `op_id`
-  (`{:duplicate, grant_id}`); to give it up, `cancel/2` it or let `owner`
-  exit.
+  reply is discarded. To give the reservation up, let `owner` exit, or
+  `cancel/2` it if the grant id is known.
+
+  To learn the grant id, retry with the same `op_id` (`{:duplicate, grant_id}`
+  while the grant is live), but only if the ledger keeps every grant, which is
+  the default. With a bounded `keep_closed` (see `Telelem.Admission.Ledger`) do
+  not retry: the first grant may have finished and been removed, and the retry
+  would then make a second reservation.
   """
   @spec reserve(GenServer.server(), term(), pid(), pos_integer(), timeout()) :: result()
   def reserve(auth, op_id, owner, units, timeout) when is_pid(owner) and is_wait(timeout),
@@ -223,8 +228,10 @@ defmodule Telelem.Admission.Authority do
     table = Keyword.fetch!(opts, :table)
     meta = Directory.meta(table)
 
+    keep_closed = Map.get(meta, :keep_closed, :infinity)
+
     {ledger, fence} =
-      (Directory.ledger(table) || Ledger.new(meta.limits, meta.instance_id))
+      (Directory.ledger(table) || Ledger.new(meta.limits, meta.instance_id, keep_closed))
       |> Ledger.next_incarnation()
 
     # Commit the new incarnation (and the fence) before anything can observe it.

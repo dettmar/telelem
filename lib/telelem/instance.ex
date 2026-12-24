@@ -10,7 +10,8 @@ defmodule Telelem.Instance do
          spool_dir: "/tmp/a",
          transport: {MyTransport, arg},
          clock: {Telelem.Instance.ManualClock, clock_pid},   # default SystemClock
-         reserve_ttl: 50}                          # ms, or nil for no TTL
+         reserve_ttl: 50,                          # ms, or nil for no TTL
+         keep_closed: :infinity}                   # finished grants kept; default
       ]
 
   Tree (`:rest_for_one`), all owned by the instance supervisor:
@@ -36,6 +37,15 @@ defmodule Telelem.Instance do
   the new life starts empty, and `snapshot/1`'s `coverage` reports the prior
   exposure as `:unknown`, never zero. Limits are local and soft: there is no
   durable billing or global hard limit.
+
+  ## Bounded ledger (`:keep_closed`)
+
+  By default the ledger keeps every grant of this instance life. With
+  `keep_closed: n` (a whole number of at least 1) it keeps only the `n` grants
+  that finished last and counts older ones in `snapshot/1`'s `folded`. No unit is
+  refunded by that. The caller must then never reuse an `op_id`: the op id of a
+  removed grant is accepted as a new reservation. See "Finished grants and
+  `keep_closed`" in `Telelem.Admission.Ledger`. Any other value raises.
 
   ## Sandbox rehearsal (no spool)
 
@@ -100,6 +110,7 @@ defmodule Telelem.Instance do
         reserve_ttl: Keyword.get(opts, :reserve_ttl)
       }
       |> Map.merge(spool_meta(opts))
+      |> Map.merge(keep_closed_meta(opts))
 
     table = Directory.new(meta)
 
@@ -117,6 +128,22 @@ defmodule Telelem.Instance do
       max_restarts: Keyword.get(opts, :max_restarts, 3),
       max_seconds: Keyword.get(opts, :max_seconds, 5)
     )
+  end
+
+  # In the meta only if given; absent means :infinity, as in M1.
+  defp keep_closed_meta(opts) do
+    case Keyword.fetch(opts, :keep_closed) do
+      :error ->
+        %{}
+
+      {:ok, keep} when keep == :infinity or (is_integer(keep) and keep >= 1) ->
+        %{keep_closed: keep}
+
+      {:ok, other} ->
+        raise ArgumentError,
+              "Telelem.Instance: :keep_closed must be :infinity or a positive integer, got: " <>
+                inspect(other)
+    end
   end
 
   # Default (M1): `spool_dir` is required and the meta is exactly as before.

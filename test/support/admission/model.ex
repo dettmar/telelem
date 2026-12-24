@@ -4,8 +4,8 @@ defmodule Telelem.Test.Admission.Model do
 
   It shares **no** code with `Telelem.Admission.Ledger`: no aliases, no
   helpers, no cached counters. Every observation is recomputed from the
-  per-op grant list. Grants are keyed by op id (an op has at most one grant,
-  for ever), and owners are symbolic `{index, generation}`.
+  per-op grant list. Grants are keyed by op id (an op has at most one kept
+  grant), and owners are symbolic `{index, generation}`.
 
   Commands (symbolic; the driver maps ops and owners to real ids and pids):
 
@@ -32,12 +32,20 @@ defmodule Telelem.Test.Admission.Model do
       units; dispatched units stay exposed until a settle/reconcile
     * a TTL timer only releases a grant that is still reserved, in its own
       incarnation. A timer from a replaced instance is not delivered.
+    * with `keep: n` only the `n` grants that stopped being live last are
+      kept. An older one is moved to `gone`: its units still count, its token
+      is unknown (or stale, from an earlier incarnation), its timer finds no
+      grant, and its op id is new again
     * replacing the instance forgets the ledger. Exposure from the old life
       is reported as unknown (`prior_instances` > 0), never as zero.
   """
 
-  def new(%{slots: slots, units: units, ttl: ttl}) do
+  def new(%{slots: slots, units: units, ttl: ttl} = config) do
     %{
+      keep: Map.get(config, :keep, :infinity),
+      n: 0,
+      closes: 0,
+      gone: [],
       slots: slots,
       units: units,
       ttl: ttl,
@@ -56,7 +64,13 @@ defmodule Telelem.Test.Admission.Model do
 
   # -- transitions -------------------------------------------------------------
 
-  def step(m, {:reserve, op, ix, units}) do
+  # Every command, then the retention rule on its result.
+  def step(m, cmd) do
+    {result, m} = run(m, cmd)
+    {result, retain(m)}
+  end
+
+  defp run(m, {:reserve, op, ix, units}) do
     me = owner(m, ix)
 
     case m.grants[op] do
@@ -76,7 +90,7 @@ defmodule Telelem.Test.Admission.Model do
         live = Enum.count(Map.values(m.grants), &(&1.st == :reserved or &1.st == :dispatched))
 
         committed =
-          Enum.reduce(Map.values(m.grants), 0, fn g, acc ->
+          Enum.reduce(all(m), 0, fn g, acc ->
             case g.st do
               :settled -> acc + g.actual
               :released -> acc
@@ -92,8 +106,17 @@ defmodule Telelem.Test.Admission.Model do
             {{:error, :insufficient_units}, m}
 
           true ->
-            g = %{owner: me, units: units, st: :reserved, inc: m.inc, actual: nil}
-            timer = {m.now + m.ttl, m.tseq, op, m.inc, m.life}
+            g = %{
+              owner: me,
+              units: units,
+              st: :reserved,
+              inc: m.inc,
+              actual: nil,
+              n: m.n + 1,
+              closed: nil
+            }
+
+            timer = {m.now + m.ttl, m.tseq, {op, g.n}, m.inc, m.life}
 
             {:ok,
              %{
@@ -101,13 +124,14 @@ defmodule Telelem.Test.Admission.Model do
                | grants: Map.put(m.grants, op, g),
                  timers: m.timers ++ [timer],
                  tseq: m.tseq + 1,
+                 n: m.n + 1,
                  foreign: MapSet.delete(m.foreign, op)
              }}
         end
     end
   end
 
-  def step(m, {:authorize, op}) do
+  defp run(m, {:authorize, op}) do
     tokened(m, op, fn
       %{st: :reserved} -> {:ok, :dispatched}
       %{st: :dispatched} -> :duplicate
@@ -115,7 +139,7 @@ defmodule Telelem.Test.Admission.Model do
     end)
   end
 
-  def step(m, {:cancel, op}) do
+  defp run(m, {:cancel, op}) do
     tokened(m, op, fn
       %{st: :reserved} -> {:ok, :released}
       %{st: :dispatched} -> {:ok, :unresolved}
@@ -123,7 +147,7 @@ defmodule Telelem.Test.Admission.Model do
     end)
   end
 
-  def step(m, {:settle, op, actual}) do
+  defp run(m, {:settle, op, actual}) do
     tokened(m, op, fn
       %{st: st} when st in [:dispatched, :unresolved] -> {:ok, {:settled, actual}}
       %{st: :settled, actual: ^actual} -> :duplicate
@@ -132,7 +156,7 @@ defmodule Telelem.Test.Admission.Model do
     end)
   end
 
-  def step(m, {:reconcile, op, actual}) do
+  defp run(m, {:reconcile, op, actual}) do
     case m.grants[op] do
       nil ->
         {missing(m, op), m}
@@ -147,7 +171,7 @@ defmodule Telelem.Test.Admission.Model do
     end
   end
 
-  def step(m, {:kill_owner, ix}) do
+  defp run(m, {:kill_owner, ix}) do
     me = owner(m, ix)
 
     live? =
@@ -163,7 +187,7 @@ defmodule Telelem.Test.Admission.Model do
     {{:killed, live?}, %{m | grants: grants, gens: Map.put(m.gens, ix, elem(me, 1) + 1)}}
   end
 
-  def step(m, :crash_authority) do
+  defp run(m, :crash_authority) do
     grants =
       Map.new(m.grants, fn
         {op, %{st: :reserved} = g} -> {op, %{g | st: :released}}
@@ -173,24 +197,27 @@ defmodule Telelem.Test.Admission.Model do
     {:crashed, %{m | inc: m.inc + 1, grants: grants}}
   end
 
-  def step(m, :replace_instance) do
+  defp run(m, :replace_instance) do
     foreign = MapSet.union(m.foreign, MapSet.new(Map.keys(m.grants)))
-    {:replaced, %{m | inc: 1, grants: %{}, foreign: foreign, life: m.life + 1}}
+    foreign = MapSet.union(foreign, MapSet.new(m.gone, & &1.op))
+    {:replaced, %{m | inc: 1, grants: %{}, gone: [], foreign: foreign, life: m.life + 1}}
   end
 
-  def step(m, {:advance, ms}) do
+  defp run(m, {:advance, ms}) do
     now = m.now + ms
     {due, rest} = Enum.split_with(m.timers, fn {d, _, _, _, _} -> d <= now end)
     due = Enum.sort(due)
 
     {results, m} =
-      Enum.map_reduce(due, %{m | now: now, timers: rest}, fn {_, _, op, inc, life}, m ->
+      Enum.map_reduce(due, %{m | now: now, timers: rest}, fn {_, _, {op, n}, inc, life}, m ->
         g = m.grants[op]
 
         cond do
           life != m.life -> {:undelivered, m}
           inc != m.inc -> {{:error, :stale_incarnation}, m}
-          g.st == :reserved -> {:ok, put_in(m.grants[op].st, :released)}
+          # Removed, and perhaps its op id was reserved again.
+          g == nil or g.n != n -> {{:error, :unknown_grant}, m}
+          g.st == :reserved -> {:ok, retain(put_in(m.grants[op].st, :released))}
           true -> {:duplicate, m}
         end
       end)
@@ -205,10 +232,40 @@ defmodule Telelem.Test.Admission.Model do
       else: {:error, :unknown_grant}
   end
 
+  # Stamps the grants that this step closed, in issue order, then moves the oldest
+  # closed ones over the bound to `gone`.
+  defp retain(m) do
+    m =
+      m.grants
+      |> Enum.filter(fn {_, g} -> g.closed == nil and g.st not in [:reserved, :dispatched] end)
+      |> Enum.sort_by(fn {_, g} -> g.n end)
+      |> Enum.reduce(m, fn {op, _}, m ->
+        m = put_in(m.grants[op].closed, m.closes)
+        %{m | closes: m.closes + 1}
+      end)
+
+    closed = for({op, %{closed: c}} <- m.grants, c != nil, do: {c, op}) |> Enum.sort()
+    over = if m.keep == :infinity, do: 0, else: max(length(closed) - m.keep, 0)
+
+    closed
+    |> Enum.take(over)
+    |> Enum.reduce(m, fn {_, op}, m ->
+      {g, grants} = Map.pop!(m.grants, op)
+      %{m | grants: grants, gone: [Map.put(g, :op, op) | m.gone]}
+    end)
+  end
+
+  defp all(m), do: Map.values(m.grants) ++ m.gone
+
+  # The incarnation of the last grant removed for this op (`gone` is newest first).
+  defp gone_inc(m, op), do: Enum.find_value(m.gone, &(&1.op == op and &1.inc))
+
   defp tokened(m, op, rule) do
     case m.grants[op] do
       nil ->
-        {missing(m, op), m}
+        if gone_inc(m, op) in [nil, m.inc],
+          do: {missing(m, op), m},
+          else: {{:error, :stale_incarnation}, m}
 
       %{inc: inc} when inc != m.inc ->
         {{:error, :stale_incarnation}, m}
@@ -231,7 +288,7 @@ defmodule Telelem.Test.Admission.Model do
 
   @doc "What the authority must report after every transition."
   def observe(m) do
-    gs = Map.values(m.grants)
+    gs = all(m)
     units_in = fn sts -> for(g <- gs, g.st in sts, do: g.units) |> Enum.sum() end
     spent = for(g <- gs, g.st == :settled, do: g.actual) |> Enum.sum()
     active = Enum.count(gs, &(&1.st in [:reserved, :dispatched]))
@@ -248,7 +305,14 @@ defmodule Telelem.Test.Admission.Model do
       available_units: m.units - reserved - exposure - spent,
       prior_instances: m.life,
       prior_exposure: if(m.life == 0, do: :no_prior_instance_in_spool, else: :unknown),
-      states: Map.new(m.grants, fn {op, g} -> {op, g.st} end)
+      states: Map.new(m.grants, fn {op, g} -> {op, g.st} end),
+      folded: %{
+        released: Enum.count(m.gone, &(&1.st == :released)),
+        unresolved: Enum.count(m.gone, &(&1.st == :unresolved)),
+        settled: Enum.count(m.gone, &(&1.st == :settled)),
+        unresolved_units: for(%{st: :unresolved, units: u} <- m.gone, do: u) |> Enum.sum(),
+        settled_units: for(%{st: :settled, actual: a} <- m.gone, do: a) |> Enum.sum()
+      }
     }
   end
 end

@@ -12,9 +12,9 @@ One command per line. The node answers each with one JSON object on one line, in
 
 | Command | Answer | Row |
 | --- | --- | --- |
-| `grants` | Current authority and incarnation, unit counts, and every grant (`INCARNATION.SEQUENCE`) with its state and owner | A1–A4 |
+| `grants` | Current authority and incarnation, unit counts, and every live grant and the newest 64 finished ones (`INCARNATION.SEQUENCE`) with state and owner. `folded` counts the older finished grants; their units stay in the unit counts | A1–A4 |
 | `kill-authority` | The killed pid, the reason in its `:DOWN`, the successor's pid and incarnation | A1–A4 |
-| `old-grants` | Offers every grant of an earlier incarnation to the current authority; `refused` is its reason, or `null` if it was accepted | A4 |
+| `old-grants` | Offers every listed grant of an earlier incarnation to the current authority; `refused` is its reason, or `null` if it was accepted | A4 |
 | `attach-observer` | Attaches the optional observer. There is none until then | A5 |
 | `observer` | How many observations of each kind it has received | A5, control |
 | `kill-observer` | The killed pid and the reason in its `:DOWN` | A5 |
@@ -42,7 +42,7 @@ End of input halts the node with status 5. A failed step prints `{"event":"faile
 - **A4.** One ordinary request, then `grants` and `old-grants`.
 - **A5.** `attach-observer`, then one request. `observer` must show `owner_down`; without that control the row is void. Then `kill-observer` while a stream is held, and let the stream finish.
 - **Producer death.** `kill-coordinator` while a stream is held. The receipt must have no terminal.
-- **Pending overflow.** `pause-store`, then serial requests until `store` shows `pending` equal to `max_pending` and `overflow` above 0. A request leaves four events, so about 65 are enough. Then `resume-store` and read the receipts.
+- **Pending overflow.** `pause-store`, then serial requests until `store` shows `pending` equal to `max_pending` and `overflow` above 0. A request leaves four events, so 257 are enough. Then `resume-store` and read the receipts.
 - **Tenant isolation.** `second-receipt`. Each token must read its own receipt, or the row is void. The other tenant's receipt and a missing one must be the same 404 in both directions, apart from the `date` header.
 
 Kill the authority at most three times in five seconds. One more ends the instance, as in the gateway; the answer is then `no_successor`.
