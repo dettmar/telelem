@@ -1,8 +1,9 @@
 defmodule Telelem.Wire.Upstream do
   @moduledoc """
   One upstream attempt for `Telelem.Handoff` over a real Mint TLS connection
-  (TEL-005). One process owns the Mint connection and its TLS socket for its
-  whole life; nothing else reads, writes or closes it.
+  (TEL-005). One process owns the Mint connection and its TLS socket while its
+  request runs; nothing else reads, writes or closes it. Without `:reuse`, the
+  default, that is the socket's whole life ("Kept connections").
 
   ## Reader: credit-driven, one delivery at a time
 
@@ -129,8 +130,8 @@ defmodule Telelem.Wire.Upstream do
   `max` being `2^32 - 1` for the `*_ms` timeouts and `2^31 - 1` for the byte
   counts and socket buffer sizes, and whose relations `Limits.new/1`
   accepts), `:gate`, and optionally `:terminal_deadline` equal to the gate's
-  deadline; each once. Legacy attempts and the `Limits` defaults are not
-  affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
+  deadline and `:reuse` ("Kept connections"); each once. Legacy attempts and
+  the `Limits` defaults are not affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
   any other key are refused: the destination, trust and transport options
   come only from the target and the limits (plus a fixed `nodelay: true`),
   and no Recorder runs.
@@ -175,9 +176,9 @@ defmodule Telelem.Wire.Upstream do
        for downstream credit) is bounded by the time left to `d`. Reaching
        `d` stops the attempt (`:deadline`); no `finish` is attempted.
 
-  Every end closes the Mint connection (and so its socket) before the
-  voluntary `Handoff.cleaned/3`. After the attach, `cleaned/3` is sent only
-  on its `:ok` or `{:cancel, _}`. `attach_grant/3` cancels only a caller it
+  Every end closes the Mint connection (and so its socket), or gives it to the
+  holder ("Kept connections"), before the voluntary `Handoff.cleaned/3`. After
+  the attach, `cleaned/3` is sent only on its `:ok` or `{:cancel, _}`. `attach_grant/3` cancels only a caller it
   registered, so the coordinator then knows this pid. It is never sent
   after an `{:error, _}` attach: a refusal before registration (for example
   `{:error, :dispatch_deadline}` when the coordinator handles the attach at
@@ -212,6 +213,39 @@ defmodule Telelem.Wire.Upstream do
   grace), `Mint.HTTP.close/1` (OTP's own close behaviour), parsing of one
   delivery, and scheduling. A blocked call delays the next check; nothing
   here proves socket teardown timing or slot quiescence.
+
+  ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
+
+  Off by default, and the shipped profile does not set it; without it (or with
+  `reuse: nil`) nothing below applies. Gated attempts only. `:holder` is the
+  local pid of a `Telelem.Wire.Holder`, `:tenant` the tenant ID of the
+  authenticated request, which is part of the key a connection is kept under.
+
+  **Take**, after the attach and its check (step 2), before any dial. The
+  attempt asks the holder once, for at most `Holder.call_ms/0`. No connection
+  in time: it connects as above.
+
+  **Give back**, instead of the close, before `cleaned/3`. Only after
+  `:finished` (so the end of the chunked body was read and `finish` accepted),
+  and only if Mint has the connection open (`Connection: close` closes it) with
+  no request and nothing buffered, no partial event is left, the socket is
+  passive with no message waiting, and no cancel, stop, coordinator loss or
+  deadline has arrived. After every other end the connection is closed.
+
+  **Failure.** A kept connection proves nothing about what was sent:
+
+    * Found dead, or with any byte on it, before `begin_dispatch`: nothing was
+      sent and no permission asked. It is dropped and the attempt connects
+      anew. Only that new connect can be reported with `Handoff.refused/2`.
+    * After `begin_dispatch` returned `:ok`: the attempt ends, with the claim
+      `:possible`. No second connection, no retry, no backup. This includes the
+      last look directly before the request: whatever the upstream sent by then
+      is not an answer to it.
+
+  **What this cannot exclude.** Between that last look and the request's
+  arrival, the upstream can close (the request then ends as above) or send
+  bytes nobody asked for. HTTP/1.1 has no way to tell such bytes from the
+  answer. They pass for one only if they are a complete, valid event stream.
 
   ## Guarded owner (TEL-012, `Telelem.Wire.OwnerGuard` only)
 
@@ -252,8 +286,8 @@ defmodule Telelem.Wire.Upstream do
   """
 
   alias Telelem.Handoff
-  alias Telelem.Sandbox.VerifiedTarget
-  alias Telelem.Wire.{Limits, Recorder, SSE}
+  alias Telelem.Sandbox.{Id, VerifiedTarget}
+  alias Telelem.Wire.{Holder, Limits, Recorder, SSE}
 
   @tag :telelem_handoff
 
@@ -318,7 +352,7 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  @gate_keys [:handoff, :id, :controller, :body, :limits, :gate, :terminal_deadline]
+  @gate_keys [:handoff, :id, :controller, :body, :limits, :gate, :terminal_deadline, :reuse]
   @gate_required [:handoff, :id, :controller, :body, :limits, :gate]
 
   # Gated attempts only: every numeric field of `Limits`, an integer in
@@ -401,6 +435,9 @@ defmodule Telelem.Wire.Upstream do
     unless is_pid(opts[:handoff]), do: gate_error(":handoff must be a pid")
     unless is_pid(opts[:controller]), do: gate_error(":controller must be a pid")
 
+    unless reuse?(opts[:reuse]),
+      do: gate_error(":reuse must be exactly [holder: local pid, tenant: id]")
+
     limits =
       case opts[:limits] do
         %Limits{} = l -> l
@@ -428,6 +465,15 @@ defmodule Telelem.Wire.Upstream do
 
     %{target: target, deadline: deadline}
   end
+
+  defp reuse?(nil), do: true
+
+  defp reuse?([{_, _}, {_, _}] = r) do
+    h = r[:holder]
+    is_pid(h) and node(h) == node() and Id.valid?(r[:tenant])
+  end
+
+  defp reuse?(_), do: false
 
   defp gate_error(msg), do: raise(ArgumentError, "Upstream gate: " <> msg)
 
@@ -529,6 +575,13 @@ defmodule Telelem.Wire.Upstream do
       stop_token: if(guard, do: guard.token),
       # nil, or the guarded owner's activation limit A.
       until: if(guard, do: guard.until),
+      # nil, or %{holder:, key:} (see "Kept connections").
+      reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
+      # Of `conn`: whether it came from the holder, when it was opened, and how
+      # many requests it carried before this one.
+      kept: false,
+      opened_ms: nil,
+      uses: 0,
       hmon: nil,
       conn: nil,
       ref: nil,
@@ -574,6 +627,11 @@ defmodule Telelem.Wire.Upstream do
     if s.gate, do: gated_attach(s), else: legacy_attach(s)
   end
 
+  defp reuse(nil, _target, _limits), do: nil
+
+  defp reuse(r, target, limits),
+    do: %{holder: r[:holder], key: Holder.key(r[:tenant], target, limits)}
+
   defp legacy_attach(s) do
     case Handoff.attach(s.h, s.id) do
       {:ok, hmon} ->
@@ -607,7 +665,7 @@ defmodule Telelem.Wire.Upstream do
         s = %{s | hmon: hmon}
 
         case check(s) do
-          :ok -> connect(s)
+          :ok -> take(s)
           {:stop, cause} -> stop(s, {:stopped, :after_attach, cause})
         end
 
@@ -673,6 +731,61 @@ defmodule Telelem.Wire.Upstream do
     if base == :infinity, do: left, else: min(base, left)
   end
 
+  # ── kept connections ────────────────────────────────────────────────────
+
+  defp take(%{reuse: nil} = s), do: connect(s)
+
+  defp take(%{reuse: r, gate: %{deadline: d}} = s) do
+    wait = min(Holder.call_ms(), d - System.monotonic_time(:millisecond))
+
+    case Holder.take(r.holder, r.key, wait) do
+      {:ok, %{conn: conn} = lease} ->
+        sock = Mint.HTTP.get_socket(conn)
+        s = %{s | conn: conn, sock: sock, kept: true}
+        s = %{s | opened_ms: lease.opened_ms, uses: lease.uses}
+
+        # Armed until the request, so that anything it sends is seen before.
+        if :ssl.setopts(sock, active: :once) == :ok, do: connected(s), else: anew(s)
+
+      :none ->
+        anew(s)
+    end
+  end
+
+  # No (usable) kept connection, and no permission asked for yet.
+  defp anew(s) do
+    if s.conn, do: Holder.close(s.conn)
+    s = %{s | conn: nil, sock: nil, kept: false, uses: 0}
+
+    case check(s) do
+      :ok -> connect(s)
+      {:stop, cause} -> stop(s, {:stopped, :after_attach, cause})
+    end
+  end
+
+  # The last look at a kept connection, which makes it passive again. `ssl`
+  # answers `setopts` after all it had already delivered.
+  defp untouched?(%{kept: false}), do: true
+
+  defp untouched?(%{sock: sock}) do
+    not Holder.touched?(sock) and :ssl.setopts(sock, active: false) == :ok and
+      not Holder.touched?(sock)
+  end
+
+  # Only after a clean exchange; true once the holder has the connection.
+  defp given_back?(%{reuse: r} = s, :finished) when r != nil do
+    clean? =
+      not s.armed and s.rest == "" and Mint.HTTP.open?(s.conn) and
+        Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0
+
+    lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
+
+    clean? and not Holder.touched?(s.sock) and check(s) == :ok and
+      Holder.give(r.holder, r.key, lease) == :ok
+  end
+
+  defp given_back?(_, _), do: false
+
   # ── connect / dispatch ──────────────────────────────────────────────────
 
   # Both connects set `nodelay`: without it the kernel can hold the request until
@@ -699,12 +812,8 @@ defmodule Telelem.Wire.Upstream do
 
       case Mint.HTTP.connect(:https, t.host, t.port, opts) do
         {:ok, conn} ->
-          s = %{s | conn: conn, sock: Mint.HTTP.get_socket(conn)}
-
-          case check(s) do
-            :ok -> dispatch(s)
-            {:stop, cause} -> stop(s, {:stopped, :after_connect, cause})
-          end
+          opened = System.monotonic_time(:millisecond)
+          connected(%{s | conn: conn, sock: Mint.HTTP.get_socket(conn), opened_ms: opened})
 
         {:error, %Mint.TransportError{reason: reason}} ->
           connect_failed(s, reason)
@@ -758,6 +867,14 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
+  # Gated: a connection is there, new or kept.
+  defp connected(s) do
+    case check(s) do
+      :ok -> if s.kept and Holder.touched?(s.sock), do: anew(s), else: dispatch(s)
+      {:stop, cause} -> stop(s, {:stopped, :after_connect, cause})
+    end
+  end
+
   defp connect_failed(s, reason) do
     class = if reason == :econnrefused, do: :refused, else: :ambiguous
     note(s, {:connect_failed, s.lane.name, class, reason})
@@ -776,15 +893,19 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp dispatch(%{gate: %{deadline: d}} = s) do
-    # The check right after TLS already consumed any earlier cancel/:DOWN.
+    # The check in connected/1 already consumed any earlier cancel/:DOWN.
     case Handoff.begin_dispatch(s.h, s.id, deadline: d) do
       :ok ->
         # Permission released: exposure is possible from here, sent or not.
         s = %{s | dispatched: true}
 
         case check(s) do
-          :ok -> request(s)
-          {:stop, cause} -> stop(s, {:stopped, :before_request, cause})
+          :ok ->
+            # Not sent, but the permission is used: no other connection.
+            if untouched?(s), do: request(s), else: stop(s, {:dispatch_error, :kept_connection})
+
+          {:stop, cause} ->
+            stop(s, {:stopped, :before_request, cause})
         end
 
       {:cancel, reason} ->
@@ -1342,8 +1463,9 @@ defmodule Telelem.Wire.Upstream do
   # ── end ─────────────────────────────────────────────────────────────────
 
   defp stop(%{gate: g} = s, reason) when g != nil do
-    # Close first: the voluntary acknowledgement follows a closed transport.
-    if s.conn, do: Mint.HTTP.close(s.conn)
+    # First: the voluntary acknowledgement follows a transport that is closed or
+    # that the holder owns.
+    if s.conn && not given_back?(s, reason), do: Mint.HTTP.close(s.conn)
     report_end(s, reason, Handoff.cleaned(s.h, s.id, claim(s)))
   end
 
