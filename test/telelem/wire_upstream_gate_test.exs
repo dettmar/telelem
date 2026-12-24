@@ -537,6 +537,46 @@ defmodule Telelem.WireUpstreamGateTest do
     assert Upstream.wait_clamp(100, 0, 5) == 0
   end
 
+  test "Retry-After: one whole number of seconds up to an hour, else nothing" do
+    for {value, want} <- [{"0", 0}, {"7", 7}, {"0060", 60}, {"3600", 3600}] do
+      headers = [{"x-retry-after", "9"}, {"retry-after", value}, {"retry-after-ms", "9"}]
+      assert Upstream.retry_after(headers) == want
+    end
+
+    for value <- [
+          "",
+          " 5",
+          "5 ",
+          "-1",
+          "+5",
+          "5.0",
+          "1e3",
+          "0x10",
+          "5s",
+          "5, 5",
+          "\u0665",
+          <<0xFF>>,
+          "3601",
+          "00060",
+          String.duplicate("9", 10_000),
+          "Wed, 21 Oct 2026 07:28:00 GMT",
+          # What would add a header or a body if it were copied.
+          "5\n",
+          "5\r\n",
+          "5\r\nx-injected: 1",
+          "5\nx-injected: 1",
+          "\r\n5",
+          "5\r\n\r\n{}",
+          "5\0"
+        ] do
+      assert Upstream.retry_after([{"retry-after", value}]) == nil, inspect(value)
+    end
+
+    assert Upstream.retry_after([]) == nil
+    assert Upstream.retry_after([{"retry-after", "5"}, {"retry-after", "5"}]) == nil
+    assert Upstream.retry_after([{"retry-after", "5"}, {"retry-after", "x"}]) == nil
+  end
+
   test "controller reasons keep only fixed atoms and status codes" do
     secret = "sk-test-SECRET-marker"
 

@@ -574,7 +574,7 @@ defmodule Telelem.Serve.RequesterTest do
        ctx do
     secret = "UPSTREAM-MARKER-77ab"
 
-    for {event, want} <- [
+    for row <- [
           {{:ended, {:upstream_status, 429}, %{}}, {:status, 429}},
           {{:ended, {:upstream_status, 401}, %{}}, {:status, 401}},
           {{:ended, {:upstream_status, :other}, %{}}, :other},
@@ -582,9 +582,19 @@ defmodule Telelem.Serve.RequesterTest do
           {{:ended, :deadline, %{}}, :deadline},
           {{:ended, {:stopped, :after_connect, :deadline}, %{}}, :deadline},
           {{:ended, :upstream_timeout, %{}}, :timeout},
+          {{:ended, {:upstream_status, 429}, %{retry_after: 0}}, {:status, 429}, 0},
+          {{:ended, {:upstream_status, 503}, %{retry_after: 3600}}, {:status, 503}, 3600},
+          {{:ended, {:upstream_status, 429}, %{retry_after: 3601}}, {:status, 429}},
+          {{:ended, {:upstream_status, 429}, %{retry_after: -1}}, {:status, 429}},
+          {{:ended, {:upstream_status, 429}, %{retry_after: secret}}, {:status, 429}},
+          {{:ended, {:upstream_status, :other}, %{retry_after: 5}}, :other},
+          {{:ended, :deadline, %{retry_after: 5}}, :deadline},
           {{:connect_failed, :ambiguous, :timeout}, :other},
           {{:ended, {:error, secret}, %{}}, :other}
         ] do
+      {event, want, seconds} =
+        if tuple_size(row) == 3, do: row, else: Tuple.insert_at(row, 2, nil)
+
       c = start!(ctx, 5_000)
       tr = trace!(c.req, [{Handoff, :submit_cancel, 2}, {Handoff, :terminal_written, 2}])
       seed!(c.req)
@@ -606,7 +616,8 @@ defmodule Telelem.Serve.RequesterTest do
       assert_receive {:result, _, {:no_write, why, ev, pv} = res}, @t
       safe!(res)
       assert why == {:outcome, {:failed, :no_winner}}
-      assert %{upstream: ^want, header: :not_called, cancel: :not_submitted} = ev
+      assert %{upstream: ^want, retry_after: ^seconds} = ev
+      assert %{header: :not_called, cancel: :not_submitted} = ev
       refute contains?({why, ev, pv.outcome}, secret)
       refute_received {:writer, _, _, _}
       assert calls(tr, c.req, :args) == []

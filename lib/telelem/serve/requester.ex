@@ -121,7 +121,7 @@ defmodule Telelem.Serve.Requester do
   returned at or after `D`), `report` (`:not_sent`, or `{:sent, r}` for the
   one `terminal_written/2`, `r` one of `:ok`, `{:error, :ended | :deadline
   | :not_requester | :no_terminal | :handoff_down | :unconfirmed}` or
-  `:other`), `outcome`, `upstream` (below) and `cancel`
+  `:other`), `outcome`, `upstream` and `retry_after` (below) and `cancel`
   (`:submitted | :not_submitted`).
   Writer error reasons are not kept or forwarded.
 
@@ -129,7 +129,9 @@ defmodule Telelem.Serve.Requester do
   outcome `{:failed, :no_winner}` (see "The owner's report"):
   `{:status, 100..599}` (a complete upstream answer that was not a usable
   stream), `:deadline` (the owner saw `D` pass), `:timeout` (no upstream data
-  for the response timeout) or `:other`; else `:not_observed`.
+  for the response timeout) or `:other`; else `:not_observed`. `retry_after`
+  is the whole seconds, `0..3600`, that a `{:status, _}` answer asked to wait,
+  else nil.
 
   `outcome` (and `why = {:outcome, outcome}`) is `:not_observed`, `:done`
   (the upstream terminal is only in `private`), or `{:incomplete |
@@ -347,6 +349,7 @@ defmodule Telelem.Serve.Requester do
           report: :not_sent | {:sent, :ok | {:error, atom()} | :other},
           outcome: :not_observed | :done | {:incomplete | :failed, term()},
           upstream: :not_observed | {:status, 100..599} | :deadline | :timeout | :other,
+          retry_after: 0..3600 | nil,
           cancel: :submitted | :not_submitted
         }
 
@@ -425,6 +428,7 @@ defmodule Telelem.Serve.Requester do
         report: :not_sent,
         outcome: :not_observed,
         upstream: :not_observed,
+        retry_after: nil,
         cancel: :not_submitted
       },
       pv: %{writer: ws, handoff: h, elected: nil, outcome: :not_observed, report: :not_sent}
@@ -474,16 +478,16 @@ defmodule Telelem.Serve.Requester do
     owner = s.backup_owner || s.owner
     mon = Process.monitor(owner)
 
-    upstream =
+    {upstream, retry_after} =
       receive do
-        {:telelem_wire, ^owner, _id, event} -> owner_end(event)
-        {:DOWN, ^mon, :process, _, _} -> :not_observed
+        {:telelem_wire, ^owner, _id, event} -> {owner_end(event), retry_after(event)}
+        {:DOWN, ^mon, :process, _, _} -> {:not_observed, nil}
       after
-        min(s.observe_ms, wait(s.bound)) -> :not_observed
+        min(s.observe_ms, wait(s.bound)) -> {:not_observed, nil}
       end
 
     Process.demonitor(mon, [:flush])
-    put_ev(s, :upstream, upstream)
+    s |> put_ev(:upstream, upstream) |> put_ev(:retry_after, retry_after)
   end
 
   defp owner_report(s, _outcome), do: s
@@ -493,6 +497,12 @@ defmodule Telelem.Serve.Requester do
   defp owner_end({:ended, {:stopped, _stage, :deadline}, _}), do: :deadline
   defp owner_end({:ended, :upstream_timeout, _}), do: :timeout
   defp owner_end(_event), do: :other
+
+  defp retry_after({:ended, {:upstream_status, code}, %{retry_after: n}})
+       when code in 100..599 and n in 0..3600,
+       do: n
+
+  defp retry_after(_event), do: nil
 
   # ── Fallback ────────────────────────────────────────────────────────────
 
