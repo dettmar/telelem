@@ -177,9 +177,8 @@ defmodule RouteStore.UpstreamErrorTest do
     answers = %{
       "once" => early <> stream,
       "twice" => early <> early <> stream,
-      # Lines of many TLS records: under the bound, and over it and never ended.
+      # A line of many TLS records.
       "long" => "HTTP/1.1 103 #{String.duplicate("x", 100_000)}\r\n\r\n" <> stream,
-      "endless" => "HTTP/1.1 103 " <> String.duplicate("x", 140_000),
       "switch" => "HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\n" <> stream
     }
 
@@ -199,14 +198,7 @@ defmodule RouteStore.UpstreamErrorTest do
     assert %{"error" => %{"upstream_status" => 101}} = JSON.decode!(body)
     assert kinds!(c, id, "possible") == @dispatched
     assert arrivals() == [{:arrival, "a", "switch"}]
-    # Refused at the bound, not at the deadline.
-    started = System.monotonic_time(:millisecond)
-    {id, body} = refused!(c, "endless", 502)
-    assert System.monotonic_time(:millisecond) - started < 5_000
-    assert %{"error" => %{"code" => "bad_gateway"}} = JSON.decode!(body)
-    assert kinds!(c, id, "possible") == @dispatched
-    assert arrivals() == [{:arrival, "a", "endless"}]
-    assert %{encumbered_units: 5, spent_units: 0} = snapshot(c)
+    assert %{encumbered_units: 4, spent_units: 0} = snapshot(c)
     assert C.stop(c) == :ok
   end
 

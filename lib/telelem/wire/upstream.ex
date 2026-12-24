@@ -51,9 +51,6 @@ defmodule Telelem.Wire.Upstream do
       (`{:unsupported_framing, framing}`) before anything is forwarded.
       Interim (1xx) responses before it are skipped: only the final response's
       status line and headers count. A 101 is final, and so not a stream.
-      A status line, the headers of one response, or a chunk-size line of
-      `high_water` bytes or more ends the attempt (`:upstream_broken`), however
-      it was split: a partial line that large would stop the reader for good.
     * The exact `data: [DONE]` event is **held**, not forwarded, until Mint
       reports the chunked body complete (`{:done, ref}` with chunked framing:
       the zero-length terminator chunk arrived). It is never `transfer/2`ed.
@@ -690,7 +687,6 @@ defmodule Telelem.Wire.Upstream do
       opts = [
         mode: :passive,
         protocols: [:http1],
-        max_header_list_size: s.limits.high_water - 1,
         transport_opts:
           VerifiedTarget.tls_opts(t) ++
             [
@@ -732,7 +728,6 @@ defmodule Telelem.Wire.Upstream do
     opts = [
       mode: :passive,
       protocols: [:http1],
-      max_header_list_size: s.limits.high_water - 1,
       transport_opts:
         trust ++
           [
@@ -1227,7 +1222,7 @@ defmodule Telelem.Wire.Upstream do
   # does not report it). It depends on the bytes only, never on how they were split:
   # like Mint, it is decided by the fixed 12-byte start of a status line, and the head
   # of an interim response ends at the first empty line, CRLF or bare LF. At most 11
-  # bytes are kept between deliveries. Mint validates the lines and bounds their size.
+  # bytes are kept between deliveries. Mint validates the lines themselves.
   defp sniff_version(%{wire: {:pending, buf}} = s, data),
     do: %{s | wire: status_line(buf <> data)}
 

@@ -942,29 +942,6 @@ defmodule Telelem.WireUpstreamTest do
     end
   end
 
-  test "a status line or header section has one bound, however it is split", ctx do
-    max = @small[:high_water] - 1
-    status = &("HTTP/1.1 103 " <> String.duplicate("x", &1 - 15) <> "\r\n")
-    section = &("link: " <> String.duplicate("x", &1 - 10) <> "\r\n\r\n")
-    ok = "HTTP/1.1 103 Early Hints\r\n"
-
-    for {make, before, rest} <- [{status, "", "\r\n"}, {section, ok, ""}],
-        {size, fits} <- [{max, true}, {max + 1, false}, {2 * max, false}],
-        early = before <> make.(size) <> rest,
-        n = byte_size(early),
-        parts <- splits(early <> raw_response(:chunked), [500, n - 5, n - 4, n - 1, n]) do
-      r = run_raw(ctx, parts)
-      what = inspect({size, Enum.map(parts, &byte_size/1), r.reason})
-
-      if fits do
-        assert r.reason == :finished, what
-      else
-        assert {:upstream_broken, {_, _, ^max}, %{done_held: false}} = r.reason, what
-        assert r.msgs == [{:failed, :no_winner}]
-      end
-    end
-  end
-
   test "an interim response vouches for nothing in the final one", ctx do
     # The interim head claims what a stream needs; the final response lacks it.
     early =
