@@ -3,8 +3,8 @@
 # boot_check.ex and store_lock.ex, into the artifact's telelem app. It runs only in the
 # artifact VM that artifact_entry.sh starts:
 #
-#   with-route-store-lock /sbx/store -- erl -mode embedded \
-#     -boot_var TELELEM /opt/artifact/rt -boot .../telelem -config .../sys.config \
+#   with-route-store-lock /sbx/store -- erl +sbwt none +sbwtdcpu none +sbwtdio none \
+#     -mode embedded -boot_var TELELEM /opt/artifact/rt -boot .../telelem -config .../sys.config \
 #     -noinput -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA ARTIFACT_SHA COMMIT
 #
 # init calls main/1 after the boot script; main/1 spawns the runner and returns, so init
@@ -1322,12 +1322,19 @@ defmodule RouteStore.Foreground do
   # The exact beam.smp argv (/proc/self/cmdline split on NUL) that artifact_entry.sh's
   # erl command produces on the approved image: erl's prefix as telelem_rt_probe
   # observed it for the same image, erl inserting -noshell before -noinput, and the
-  # -s arguments in order.
+  # -s arguments in order. erl moves the emulator flags (+sbwt ...) in front of the
+  # first "--" and writes their "+" as "-".
   def expected_argv(%{} = o) do
     bindir = "#{@otp_root}/erts-#{@erts}/bin"
 
     [
       "#{bindir}/beam.smp",
+      "-sbwt",
+      "none",
+      "-sbwtdcpu",
+      "none",
+      "-sbwtdio",
+      "none",
       "--",
       "-root",
       @otp_root,

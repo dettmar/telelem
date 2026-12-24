@@ -1753,10 +1753,13 @@ defmodule RouteStore.ForegroundTest do
   test "expected_argv: erl's observed prefix, the artifact boot and the -s arguments" do
     argv = F.expected_argv(@opts)
     bin = "/usr/local/lib/erlang/erts-16.4.0.7/bin"
-    assert Enum.take(argv, 2) == ["#{bin}/beam.smp", "--"]
+
+    assert Enum.take(argv, 8) ==
+             ["#{bin}/beam.smp"] ++ ~w(-sbwt none -sbwtdcpu none -sbwtdio none) ++ ["--"]
+
     assert Enum.take(argv, -2) == ["--", ""]
 
-    tail = Enum.drop(argv, 12) |> Enum.drop(-2)
+    tail = Enum.drop(argv, 18) |> Enum.drop(-2)
 
     assert tail == [
              "-mode",
@@ -1780,7 +1783,7 @@ defmodule RouteStore.ForegroundTest do
              @c
            ]
 
-    assert Enum.slice(argv, 2..11) ==
+    assert Enum.slice(argv, 8..17) ==
              [
                "-root",
                "/usr/local/lib/erlang",
