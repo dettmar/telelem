@@ -12,7 +12,8 @@ defmodule Telelem.Handoff do
       process calls `attach/2`, then `begin_dispatch/2` *before* any upstream
       bytes can leave, `ready/2` once it holds semantic content, then
       `transfer/2` / `finish/3` if released, and always `cleaned/3` after its
-      transport is closed.
+      transport is closed, or was given away after a complete exchange
+      (`Telelem.Wire.Upstream`, "Kept connections").
     * **authority**: the instance's foundational admission authority, pinned
       as a PID at start and never re-resolved (no replacement). It is
       monitored. Its death fences the instance (`:rest_for_one` takes the
@@ -936,7 +937,8 @@ defmodule Telelem.Handoff do
   end
 
   @doc """
-  Explicit cleanup acknowledgement: the transport of `id` is closed. `charge`
+  Explicit cleanup acknowledgement: `id` has closed its transport, or no longer
+  owns it (`Telelem.Wire.Upstream`, "Kept connections"). `charge`
   is the attempt's own claim. It can raise the recorded charge to `:possible`
   but never lower it: `:none` is recorded only if the attempt never crossed
   the dispatch boundary. Another process may acknowledge an attempt that

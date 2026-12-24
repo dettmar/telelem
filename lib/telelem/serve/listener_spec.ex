@@ -33,8 +33,9 @@ defmodule Telelem.Serve.ListenerSpec do
       acceptor that has 128 holds the next client that it accepts, before the
       TLS handshake, until it has room, also while another acceptor has room.
       It looks again every second. Other clients wait in the listen backlog.
-      The limit keeps the process within 1,024 open files; it is not a defense
-      against hostile clients.
+      With 128 upstream connections in use and 128 kept, the limit leaves about
+      250 of 1,024 open files (`docs/m2a-contracts.md` §2, "Upstream
+      connections"). It is not a defense against hostile clients.
     * An acceptor never refuses the client that it holds:
       `max_connections_retry_count: 1_000_000_000`, in effect no end. With the
       default, 5, it would close that socket with `:ssl.close/1`, and with the

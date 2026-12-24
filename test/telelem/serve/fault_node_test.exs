@@ -17,11 +17,12 @@ defmodule Telelem.Serve.FaultNodeTest do
   receipt is then read with the client's token over HTTP: failed, exposure possible.
 
   The third uses every other command once: an observer that is killed during a stream, a
-  coordinator that is killed during one, a paused receipts store, and the process list.
+  coordinator that is killed during one, a paused receipts store, the process list, and the
+  holder of upstream connections, killed between two requests.
 
   The last ones are about kept client connections on the complete composition: receipts and
   credentials per request, authority loss, a client that leaves, slots, the connection limit
-  with a stop, and the output of a crash. `keepalive_test.exs` has the rules one by one.
+  with a stop, open files, and the output of a crash. `keepalive_test.exs` has the rules one by one.
 
   The client is a raw TLS socket, so a cut response is one without the last chunk. State
   that settles later is read again until it is as expected. No elapsed time is evidence:
@@ -288,9 +289,18 @@ defmodule Telelem.Serve.FaultNodeTest do
              json(receipt(node, node.client, rid(served)))
 
     settled(node)
+
+    # Its upstream connection is kept. The holder's death closes it, and the next request
+    # brings its own, which the next holder keeps.
+    one_kept = &match?(%{"idle" => 1, "offered" => 0, "lent" => 0}, &1["holder"])
+    await(node, "holder", one_kept)
+    assert %{"down" => ":killed"} = ask(node, "kill-holder")
+    assert complete?(rest(chat(node, "serve")))
+    await(node, "holder", one_kept)
+    settled(node)
     stop_node(node)
     # The two held requests were taken by hold/1.
-    assert arrivals() == [{"a", "serve"}, {"a", "serve"}]
+    assert arrivals() == List.duplicate({"a", "serve"}, 3)
   end
 
   test "a kept connection: each request has its own receipt, credential and authority",
@@ -310,10 +320,12 @@ defmodule Telelem.Serve.FaultNodeTest do
 
     assert length(Enum.uniq(ids)) == 3
 
-    # The connection is still open, and nothing of the three requests is left.
+    # The connection is still open, and nothing of the three requests is left but the
+    # holder, with the upstream connection that all three used.
     assert %{"spent_units" => 0, "encumbered_units" => 3} = settled(node)
     idle = &(&1["processes"] |> Map.keys() |> Enum.filter(fn mfa -> mfa =~ ~r/Handoff|Wire/ end))
-    await(node, "processes", &(idle.(&1) == []))
+    await(node, "processes", &(idle.(&1) == ["Telelem.Wire.Holder.init/1"]))
+    await(node, "holder", &match?(%{"idle" => 1}, &1["holder"]))
     assert %{"connections" => 1} = ask(node, "connections")
 
     # Its authority dies while it is idle: the next request on it has the successor.
@@ -391,14 +403,20 @@ defmodule Telelem.Serve.FaultNodeTest do
 
     assert %{"active" => 0} = settled(node)
     kept!(node, connect(node), "after")
+    counts = ask(node, "holder")["holder"]
+    assert counts |> Map.values() |> Enum.sum() <= 128
     stop_node(node)
-    # A request without a slot reached no upstream.
-    assert length(arrivals()) == served + 1
+    # A request without a slot reached no upstream. The others shared connections there:
+    # each has one process, and one that nobody wants for 3 s or that breaks is replaced.
+    arrivals = arrivals_with_handler()
+    assert length(arrivals) == served + 1
+    assert arrivals |> Enum.uniq_by(&elem(&1, 2)) |> length() <= div(served, 4)
   end
 
-  test "the limit is 512 kept connections; an orderly stop with all of them idle",
+  test "the limit is 512 kept connections, one open file each; an orderly stop with all of them idle",
        %{tmp_dir: tmp} do
     node = start_node(tmp)
+    own = ask(node, "holder")["open_files"]
     test = self()
 
     # Each of the four acceptors serves 128 and holds one more before its handshake.
@@ -422,6 +440,13 @@ defmodule Telelem.Serve.FaultNodeTest do
 
     assert %{"connections" => 512} = ask(node, "connections")
     refute_received {:connected, _}
+
+    # The budget: 512 clients and 4 that wait, 128 upstream connections in use and 128 with
+    # the holder. No attempt runs here, so only the holder's are there.
+    assert %{"holder" => held, "open_files" => files} = ask(node, "holder")
+    upstream = held |> Map.values() |> Enum.sum()
+    assert_in_delta files, own + 516 + upstream, 4
+    assert own + 516 + 128 + 128 <= 1_024 - 200
 
     # Room for one: exactly one of those that wait gets it.
     :ok = :ssl.close(hd(socks))
@@ -671,9 +696,12 @@ defmodule Telelem.Serve.FaultNodeTest do
   end
 
   # Handlers end with their listener, so after stop_node/1 every arrival is here.
-  defp arrivals do
+  defp arrivals, do: for({id, text, _handler} <- arrivals_with_handler(), do: {id, text})
+
+  # An upstream's handler process serves one connection.
+  defp arrivals_with_handler do
     receive do
-      {:upstream, id, text, _handler} -> [{id, text} | arrivals()]
+      {:upstream, id, text, handler} -> [{id, text, handler} | arrivals_with_handler()]
     after
       0 -> []
     end

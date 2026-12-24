@@ -45,7 +45,7 @@ defmodule Telelem.Serve.PrimaryTest do
   alias Telelem.Serve.{CoordinatorStart, Ingress, Primary, Tree}
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Serve.Tree.Pins
-  alias Telelem.Wire.{Limits, OwnerGuard}
+  alias Telelem.Wire.{Holder, Limits, OwnerGuard}
 
   @moduletag :tmp_dir
   @t 2_000
@@ -140,7 +140,20 @@ defmodule Telelem.Serve.PrimaryTest do
     ref = Process.monitor(dead)
     assert_receive {:DOWN, ^ref, :process, ^dead, _}
 
+    # Optional: the supervisor of a holder, not the holder itself.
+    assert cfg.holder == nil
+
+    holder =
+      start_supervised!(%{id: :holder, start: {Holder, :start_supervisor, []}, type: :supervisor})
+
+    assert {:ok, %{holder: ^holder}} = Primary.config(Keyword.put(good, :holder, holder))
+
     bad = [
+      {Keyword.put(good, :holder, Holder.current(holder)), :holder},
+      {Keyword.put(good, :holder, ctx.root), :holder},
+      {Keyword.put(good, :holder, idle()), :holder},
+      {Keyword.put(good, :holder, dead), :holder},
+      {Keyword.put(good, :holder, Holder), :holder},
       {Keyword.put(good, :ingress, manual_ingress), :ingress_clock},
       {Keyword.put(good, :ingress, :nope), :ingress},
       {Keyword.put(good, :authority, idle()), :authority},
@@ -189,6 +202,7 @@ defmodule Telelem.Serve.PrimaryTest do
 
     assert Primary.config(Map.put(Map.new(good), :extra, 1)) == {:error, {:invalid, :extra}}
     assert Primary.start(:not_a_config, @auth, reader(@body)) == {:error, :invalid_config}
+    assert Primary.start(%{cfg | holder: :x}, @auth, reader(@body)) == {:error, :invalid_config}
     assert Primary.start(%{cfg | units: 0}, @auth, reader(@body)) == {:error, :invalid_config}
 
     assert Primary.start(%{cfg | coordinator_ms: 0}, @auth, reader(@body)) ==

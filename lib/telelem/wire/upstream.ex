@@ -2,8 +2,8 @@ defmodule Telelem.Wire.Upstream do
   @moduledoc """
   One upstream attempt for `Telelem.Handoff` over a real Mint TLS connection
   (TEL-005). One process owns the Mint connection and its TLS socket while its
-  request runs; nothing else reads, writes or closes it. Without `:reuse`, the
-  default, that is the socket's whole life ("Kept connections").
+  request runs; nothing else reads, writes or closes it. Without `:reuse` that is
+  the socket's whole life ("Kept connections").
 
   ## Reader: credit-driven, one delivery at a time
 
@@ -216,7 +216,7 @@ defmodule Telelem.Wire.Upstream do
 
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
-  Off by default, and the shipped profile does not set it; without it (or with
+  `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
   `reuse: nil`) nothing below applies. Gated attempts only. `:holder` is the
   local pid of a `Telelem.Wire.Holder`, `:tenant` the tenant ID of the
   authenticated request, which is part of the key a connection is kept under.

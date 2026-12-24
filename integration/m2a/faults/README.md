@@ -23,6 +23,8 @@ One command per line. The node answers each with one JSON object on one line, in
 | `store` | Pending events, the limit and the loss counters. It answers while the store is paused | Pending overflow |
 | `receipt-ids` | Tenant and request ID of every receipt that the store has evidence for, oldest first, and nothing else of it. It answers while the store is paused | A1 |
 | `connections` | How many client connections are open, idle ones included | Connection reuse |
+| `holder` | How many upstream connections the holder has, by state (`idle`, `offered`, `lent`, `closing`), or `null` without a holder, and how many files the whole process has open | Upstream connection reuse |
+| `kill-holder` | The killed pid and the reason in its `:DOWN`. Its supervisor starts another, at most three times in 60 seconds. Losing it costs no request | Upstream connection reuse |
 | `break-connection` | Makes the next bytes on the one open client connection crash the process that holds it. If there is not exactly one, it breaks nothing and says how many there are | Crash output |
 | `processes` | How many live processes each function started, and whether the M1 recorder's code is loaded | No recorder |
 | `second-receipt` | Writes one complete receipt for tenant `second` and returns its request ID | Tenant isolation |

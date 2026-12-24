@@ -63,6 +63,10 @@ defmodule Telelem.Serve.FallbackTest do
   loopback in this VM, streaming more bytes than one credit window, so it
   completes only if the backup's owner gets the credit.
 
+  Every test runs twice: without a holder of upstream connections, and with one, as in
+  the ordinary composition. The rules here are the same with both.
+  `route_store/upstream_reuse_test.exs` is about requests on a kept connection.
+
   Requests run in their own process, the requester. Barriers are messages,
   mailbox reads, `:sys.suspend/1` on the guards branch (in A3 on the authority,
   with `:erlang.suspend_process/1` on the attempt's owner) and monitors; no
@@ -75,7 +79,7 @@ defmodule Telelem.Serve.FallbackTest do
 
       scripts/mix test test/telelem/serve/fallback_test.exs --seed 0
   """
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: true, parameterize: [%{reuse: false}, %{reuse: true}]
 
   alias Telelem.Admission.Authority
   alias Telelem.{Handoff, Instance}
@@ -85,7 +89,7 @@ defmodule Telelem.Serve.FallbackTest do
   alias Telelem.Sandbox.{Bootstrap, Principal}
   alias Telelem.Serve.FallbackTest.{Upstream, Writer}
   alias Telelem.Serve.{Ingress, Primary, Requester, Tree}
-  alias Telelem.Wire.{Limits, OwnerGuard}
+  alias Telelem.Wire.{Holder, Limits, OwnerGuard}
 
   @moduletag :tmp_dir
   @t 2_000
@@ -104,7 +108,7 @@ defmodule Telelem.Serve.FallbackTest do
     permissions: [:receipt_read]
   }
 
-  setup %{tmp_dir: dir} do
+  setup %{tmp_dir: dir, reuse: reuse} do
     # One slot, one attempt's units: a backup needs the primary's grant gone.
     isup =
       start_supervised!({
@@ -128,10 +132,22 @@ defmodule Telelem.Serve.FallbackTest do
       auth: auth,
       root: root,
       pins: pins,
+      holder: if(reuse, do: start_supervised!(holder_spec())),
       store: start_supervised!({Store, mode: :sandbox}, id: :receipts),
       routes: start_supervised!(MemoryStore, id: :routes),
       pki: pki()
     }
+  end
+
+  test "both attempts get the same holder and the request's tenant, or none", ctx do
+    c = opened!(ctx, [])
+    payload = c.handle.backup.guard_opts[:upstream]
+    want = if ctx.reuse, do: [holder: Holder.current(ctx.holder), tenant: @tenant]
+    assert payload[:reuse] == want
+    # The primary's payload was sent to its owner, which is gone; its launch succeeded, so
+    # it was valid. `upstream_reuse_test.exs` shows its effect.
+    send(c.r, :serve)
+    assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, _, _}}, @io
   end
 
   # ── the backup serves ───────────────────────────────────────────────────
@@ -677,6 +693,7 @@ defmodule Telelem.Serve.FallbackTest do
         ingress: ingress,
         authority: Keyword.get(opts, :authority, ctx.auth),
         store: ctx.store,
+        holder: ctx.holder,
         tree: ctx.root,
         units: @units,
         limits: limits,
@@ -687,6 +704,9 @@ defmodule Telelem.Serve.FallbackTest do
 
     cfg
   end
+
+  defp holder_spec,
+    do: %{id: :holder, start: {Holder, :start_supervisor, []}, type: :supervisor}
 
   defp bindings!(ctx, ports) do
     fx = Path.join(ctx.dir, "fx")

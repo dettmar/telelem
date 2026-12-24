@@ -18,7 +18,7 @@ defmodule Telelem.Serve.Primary.Config do
     :activation_ms
   ]
   @derive {Inspect, only: [:units, :coordinator_ms, :grace_ms, :activation_ms]}
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [holder: nil]
 
   @type t :: %__MODULE__{
           ingress: Telelem.Serve.Ingress.Config.t(),
@@ -30,7 +30,8 @@ defmodule Telelem.Serve.Primary.Config do
           limits: Telelem.Wire.Limits.t(),
           coordinator_ms: pos_integer(),
           grace_ms: pos_integer(),
-          activation_ms: pos_integer()
+          activation_ms: pos_integer(),
+          holder: pid() | nil
         }
 end
 
@@ -167,6 +168,10 @@ defmodule Telelem.Serve.Primary do
       kept as is. Nothing re-resolves it: if that tree stops or is replaced,
       the config keeps naming the old pids (see "Stale pins"); a new setup
       must call `config/1` again.
+    * `:holder` (optional): the pid of a live local supervisor from
+      `Telelem.Wire.Holder.start_supervisor/1`. See "Kept upstream
+      connections". Without it, or with nil, every attempt opens and closes its
+      own connection.
     * `:units` (`1..2^31-1`), `:limits` (a `Telelem.Wire.Limits`, validated
       in full per request by the payload preflight), `:coordinator_ms`,
       `:grace_ms` and `:activation_ms` (each `1..60_000`).
@@ -199,6 +204,18 @@ defmodule Telelem.Serve.Primary do
   `:authority_unavailable`, also if a successor comes up while it is prepared;
   its Ingress and preflight errors still come first. The handle names one
   instance life; it never leads to another instance.
+
+  ## Kept upstream connections (`:holder`, D-034)
+
+  With it, step 3 asks that supervisor once for its current holder and gives both
+  payloads, the primary's and the backup's, the same `reuse: [holder:, tenant:]`:
+  that holder and the authenticated request's tenant. No holder, or no answer
+  within `Holder.call_ms/0`: the payloads have no `:reuse`. If the holder dies
+  later, `Telelem.Wire.Upstream` connects by itself. None of this is an error of
+  `start/4`.
+
+  It changes no rule about a second attempt. A backup still needs the primary's
+  refused connect, and only a new connection can be refused.
 
   ## Order of `start/4` (each step only if every earlier one succeeded)
 
@@ -341,7 +358,7 @@ defmodule Telelem.Serve.Primary do
   alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.Primary.{Backup, Config, Handle}
   alias Telelem.Serve.Tree.Pins
-  alias Telelem.Wire.{Limits, OwnerGuard, Upstream}
+  alias Telelem.Wire.{Holder, Limits, OwnerGuard, Upstream}
 
   @config_keys [
     :ingress,
@@ -352,7 +369,8 @@ defmodule Telelem.Serve.Primary do
     :limits,
     :coordinator_ms,
     :grace_ms,
-    :activation_ms
+    :activation_ms,
+    :holder
   ]
   @start_opt_keys [:controller, :observer]
   @max_units 2_147_483_647
@@ -413,7 +431,9 @@ defmodule Telelem.Serve.Primary do
          {:ok, cms} <- req(opts, :coordinator_ms, &in_range?(&1, @max_coordinator_ms)),
          {:ok, grace} <- req(opts, :grace_ms, &in_range?(&1, OwnerGuard.bounds().grace_ms)),
          {:ok, act} <-
-           req(opts, :activation_ms, &in_range?(&1, OwnerGuard.bounds().activation_ms)) do
+           req(opts, :activation_ms, &in_range?(&1, OwnerGuard.bounds().activation_ms)),
+         holder = opts[:holder],
+         :ok <- check(holder == nil or holder_supervisor?(holder), :holder) do
       {:ok,
        %Config{
          ingress: ingress,
@@ -425,7 +445,8 @@ defmodule Telelem.Serve.Primary do
          limits: limits,
          coordinator_ms: cms,
          grace_ms: grace,
-         activation_ms: act
+         activation_ms: act,
+         holder: holder
        }}
     end
   end
@@ -483,9 +504,10 @@ defmodule Telelem.Serve.Primary do
     with {:ok, %Prepared{} = p} <- prepare(cfg, auth_input, body_reader),
          {:ok, meta} <- receipt_meta(p),
          d = p.deadline_ms,
+         common = common_payload(cfg, p, d, roles),
          {:ok, payload} <-
-           preflight_payload(cfg, p, d, roles, {:primary, meta.deployment_id, p.target}),
-         {:ok, backup} <- preflight_backup(cfg, p, d, roles, meta),
+           preflight_payload(common, d, {:primary, meta.deployment_id, p.target}),
+         {:ok, backup} <- preflight_backup(common, p, d, meta),
          {:ok, guard_opts} <- preflight_guard(cfg, roles),
          {:ok, cfg} <- pinned,
          {:ok, t1} <- before_coordinator(d) do
@@ -519,16 +541,8 @@ defmodule Telelem.Serve.Primary do
   # in afterwards; nothing else changes. The target must be the one of the
   # deployment the receipts name for this attempt, so evidence and dial
   # cannot name different deployments.
-  defp preflight_payload(cfg, p, d, roles, {id, dep, %VerifiedTarget{deployment_id: dep} = t}) do
-    payload = [
-      handoff: self(),
-      id: id,
-      controller: roles.controller,
-      body: p.body,
-      limits: cfg.limits,
-      gate: [target: t, deadline: d],
-      terminal_deadline: d
-    ]
+  defp preflight_payload(common, d, {id, dep, %VerifiedTarget{deployment_id: dep} = t}) do
+    payload = [id: id, gate: [target: t, deadline: d]] ++ common
 
     case contained(fn -> Upstream.validate_guarded!(payload) end) do
       {:returned, %{deadline: ^d}} -> {:ok, payload}
@@ -536,17 +550,37 @@ defmodule Telelem.Serve.Primary do
     end
   end
 
-  defp preflight_payload(_cfg, _p, _d, _roles, _lane), do: {:error, {:preflight, :upstream}}
+  defp preflight_payload(_common, _d, _lane), do: {:error, {:preflight, :upstream}}
+
+  # What the primary's and the backup's payload share.
+  defp common_payload(cfg, p, d, roles) do
+    [
+      handoff: self(),
+      controller: roles.controller,
+      body: p.body,
+      limits: cfg.limits,
+      terminal_deadline: d
+    ] ++ reuse(cfg.holder, p.tenant_id)
+  end
+
+  defp reuse(nil, _tenant), do: []
+
+  defp reuse(sup, tenant) do
+    case Holder.current(sup) do
+      nil -> []
+      holder -> [reuse: [holder: holder, tenant: tenant]]
+    end
+  end
 
   # `nil`, or `{deployment_id, payload}` exactly when the receipt metadata
   # (and so the plan) names a backup.
-  defp preflight_backup(cfg, p, d, roles, %{backup_deployment_id: dep}) do
-    with {:ok, payload} <- preflight_payload(cfg, p, d, roles, {:backup, dep, p.backup_target}),
+  defp preflight_backup(common, p, d, %{backup_deployment_id: dep}) do
+    with {:ok, payload} <- preflight_payload(common, d, {:backup, dep, p.backup_target}),
          do: {:ok, {dep, payload}}
   end
 
-  defp preflight_backup(_cfg, %Prepared{backup_target: nil}, _d, _roles, _meta), do: {:ok, nil}
-  defp preflight_backup(_cfg, _p, _d, _roles, _meta), do: {:error, {:preflight, :upstream}}
+  defp preflight_backup(_common, %Prepared{backup_target: nil}, _d, _meta), do: {:ok, nil}
+  defp preflight_backup(_common, _p, _d, _meta), do: {:error, {:preflight, :upstream}}
 
   # OwnerGuard's own option rules for everything except `:upstream`.
   defp preflight_guard(cfg, roles) do
@@ -757,7 +791,8 @@ defmodule Telelem.Serve.Primary do
       authority_shape?(c.authority) and local_pid?(c.store) and pins_shape?(c.tree) and
       match?(%Producer{}, c.producer) and in_range?(c.units, @max_units) and
       match?(%Limits{}, c.limits) and in_range?(c.coordinator_ms, @max_coordinator_ms) and
-      in_range?(c.grace_ms, b.grace_ms) and in_range?(c.activation_ms, b.activation_ms)
+      in_range?(c.grace_ms, b.grace_ms) and in_range?(c.activation_ms, b.activation_ms) and
+      (c.holder == nil or local_pid?(c.holder))
   end
 
   defp authority_shape?(%Instance{sup: sup, table: table}),
@@ -794,6 +829,12 @@ defmodule Telelem.Serve.Primary do
   # refused without a call. The binding check is what accepts the store.
   defp receipts_store?(pid),
     do: live_local?(pid) and initial_call(pid) == {Store, :init, 1}
+
+  # `Holder.start_supervisor/1` gives a plain supervisor; its child says what it is.
+  defp holder_supervisor?(sup) do
+    live_local?(sup) and match?({:supervisor, _, _}, initial_call(sup)) and
+      initial_call(Holder.current(sup)) == {Holder, :init, 1}
+  end
 
   defp initial_call(pid) do
     case contained(fn -> :proc_lib.translate_initial_call(pid) end) do
