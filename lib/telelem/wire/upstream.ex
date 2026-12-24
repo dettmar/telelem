@@ -49,6 +49,8 @@ defmodule Telelem.Wire.Upstream do
       length-delimited) body too; such a response, an HTTP/1.0 status line or
       any other coding is a protocol violation
       (`{:unsupported_framing, framing}`) before anything is forwarded.
+      Interim (1xx) responses before it are skipped: only the final response's
+      status line and headers count. A 101 is final, and so not a stream.
     * The exact `data: [DONE]` event is **held**, not forwarded, until Mint
       reports the chunked body complete (`{:done, ref}` with chunked framing:
       the zero-length terminator chunk arrived). It is never `transfer/2`ed.
@@ -535,8 +537,9 @@ defmodule Telelem.Wire.Upstream do
       dispatched: false,
       status: nil,
       phase: :awaiting_status,
-      # {:pending, first_bytes} until the status line is seen on the wire,
-      # then {:http, {major, minor}} or :unparsed.
+      # {:pending, first_bytes} until a status line is seen on the wire,
+      # {:interim, last_bytes} inside the head of a 1xx, then, for the final
+      # response, {:http, {major, minor}} or :unparsed.
       wire: {:pending, ""},
       framing: nil,
       role: :candidate,
@@ -916,10 +919,15 @@ defmodule Telelem.Wire.Upstream do
 
   defp handle(s, responses), do: Enum.reduce(responses, s, &response/2)
 
-  # A later status (the one after a 1xx) drops what the earlier head said; its own
-  # head is still to be read.
-  defp response({:status, ref, code}, %{ref: ref} = s),
-    do: %{s | status: code, retry_after: :unread}
+  # An interim (1xx) response decides nothing: Mint reads on for the final one, whose
+  # status replaces this one. A 101 is final: no HTTP response follows it.
+  defguardp is_interim(code) when code in 100..199 and code != 101
+
+  defp response({:status, ref, code}, %{ref: ref} = s), do: %{s | status: code}
+
+  defp response({:headers, ref, _}, %{ref: ref, phase: :awaiting_status, status: code} = s)
+       when is_interim(code),
+       do: s
 
   defp response({:headers, ref, hs}, %{ref: ref, phase: :awaiting_status} = s) do
     ct = for({"content-type", v} <- hs, do: v) |> List.first()
@@ -943,10 +951,6 @@ defmodule Telelem.Wire.Upstream do
         )
     end
   end
-
-  # The head after an interim one: read for its Retry-After only.
-  defp response({:headers, ref, hs}, %{ref: ref, phase: :error_body, retry_after: :unread} = s),
-    do: %{s | retry_after: retry_after(hs)}
 
   defp response({:headers, ref, _trailers}, %{ref: ref} = s), do: s
 
@@ -1214,26 +1218,47 @@ defmodule Telelem.Wire.Upstream do
       s.ended == :done and s.framing == :chunked and is_binary(s.held_done) and
         match?({:ok, _}, s.terminal)
 
-  # The response's own status line, read from the plaintext we hand to Mint
-  # (Mint does not report the HTTP version). Only the first line matters: a
-  # 1xx or anything else before the final response already fails closed.
+  # The final response's own status line, read from the plaintext we hand to Mint
+  # (Mint does not report the HTTP version). The heads of interim responses are
+  # skipped, ending where Mint ends them: at the first empty line, CRLF or bare LF.
   @max_status_line 256
-  defp sniff_status_line(%{wire: {:pending, buf}} = s, data) do
-    buf = buf <> data
+  defp sniff_status_line(%{wire: {:pending, buf}} = s, data),
+    do: %{s | wire: status_line(buf <> data)}
 
+  defp sniff_status_line(%{wire: {:interim, tail}} = s, data),
+    do: %{s | wire: skip_head(tail <> data)}
+
+  defp sniff_status_line(s, _data), do: s
+
+  defp status_line(buf) do
     case :binary.match(buf, "\r\n") do
       {pos, _} ->
-        %{s | wire: parse_status_line(binary_part(buf, 0, pos))}
+        case parse_status_line(binary_part(buf, 0, pos)) do
+          :interim -> skip_head(buf)
+          wire -> wire
+        end
 
       :nomatch when byte_size(buf) > @max_status_line ->
-        %{s | wire: :unparsed}
+        :unparsed
 
       :nomatch ->
-        %{s | wire: {:pending, buf}}
+        {:pending, buf}
     end
   end
 
-  defp sniff_status_line(s, _data), do: s
+  # Between deliveries only the last two bytes matter: the empty line may straddle.
+  defp skip_head(buf) do
+    size = byte_size(buf)
+
+    case :binary.match(buf, ["\n\r\n", "\n\n"]) do
+      {pos, len} -> status_line(binary_part(buf, pos + len, size - pos - len))
+      :nomatch -> {:interim, binary_part(buf, size, -min(size, 2))}
+    end
+  end
+
+  defp parse_status_line(<<"HTTP/1.", mi, " 1", b, c, _::binary>>)
+       when mi in ?0..?9 and b in ?0..?9 and c in ?0..?9 and {b, c} != {?0, ?1},
+       do: :interim
 
   defp parse_status_line(<<"HTTP/", ma, ".", mi, " ", _::binary>>)
        when ma in ?0..?9 and mi in ?0..?9,

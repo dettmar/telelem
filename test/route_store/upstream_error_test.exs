@@ -157,6 +157,49 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "interim responses before a stream are skipped; a 101 is an error; one arrival, one unit each",
+       %{tmp_dir: dir} do
+    pki = pki()
+    early = "HTTP/1.1 103 Early Hints\r\nlink: </x>\r\n\r\n"
+    event = &("data: " <> JSON.encode!(%{"choices" => [&1]}) <> "\n\n")
+
+    events = [
+      event.(%{"index" => 0, "delta" => %{"content" => "hi"}, "finish_reason" => nil}),
+      event.(%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}),
+      "data: [DONE]\n\n"
+    ]
+
+    stream =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" <>
+        Enum.map_join(events, &"#{Integer.to_string(byte_size(&1), 16)}\r\n#{&1}\r\n") <>
+        "0\r\n\r\n"
+
+    answers = %{
+      "once" => early <> stream,
+      "twice" => early <> early <> stream,
+      "switch" => "HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\n" <> stream
+    }
+
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    for {name, spent} <- [{"once", 1}, {"twice", 2}] do
+      conn = chat!(c, name)
+      assert {conn.status, conn.resp_body} == {200, Enum.join(events)}
+      assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
+      assert "dispatch" in kinds!(c, id, "possible", "done")
+      assert arrivals() == [{:arrival, "a", name}]
+      assert %{encumbered_units: ^spent, spent_units: 0} = snapshot(c)
+    end
+
+    {id, body} = refused!(c, "switch", 502)
+    assert %{"error" => %{"upstream_status" => 101}} = JSON.decode!(body)
+    assert kinds!(c, id, "possible") == @dispatched
+    assert arrivals() == [{:arrival, "a", "switch"}]
+    assert %{encumbered_units: 3, spent_units: 0} = snapshot(c)
+    assert C.stop(c) == :ok
+  end
+
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
@@ -221,10 +264,9 @@ defmodule RouteStore.UpstreamErrorTest do
     assert kinds!(c, id, "possible") == @dispatched
   end
 
-  # One request in its own process, as a server runs it, and its answer checked but for
-  # the body: `{request id, body}`. Returns once the attempt's owner is gone, so that the
-  # one slot is free.
-  defp refused!(c, body, status, retry_after \\ []) do
+  # One request in its own process, as a server runs it. Returns once the attempt's owner
+  # is gone, so that the one slot is free.
+  defp chat!(c, body) do
     conn =
       Task.async(fn ->
         Plug.Test.conn(:post, "/v1/chat/completions", body)
@@ -234,12 +276,18 @@ defmodule RouteStore.UpstreamErrorTest do
       end)
       |> Task.await(@io)
 
+    await_idle!(c, System.monotonic_time(:millisecond) + @io)
+    conn
+  end
+
+  # A refused request, its answer checked but for the body: `{request id, body}`.
+  defp refused!(c, body, status, retry_after \\ []) do
+    conn = chat!(c, body)
     assert conn.status in List.wrap(status), "#{body}: #{conn.status}"
     assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
     retry_after = for v <- retry_after, do: {"retry-after", v}
     assert Enum.sort(conn.resp_headers) == @headers ++ retry_after ++ [{"x-telelem-rid", id}]
     refute conn.resp_body =~ "MARKER"
-    await_idle!(c, System.monotonic_time(:millisecond) + @io)
     {id, conn.resp_body}
   end
 
@@ -262,8 +310,8 @@ defmodule RouteStore.UpstreamErrorTest do
     end
   end
 
-  # The event kinds of the request's complete, failed receipt.
-  defp kinds!(c, id, exposure) do
+  # The event kinds of the request's complete receipt with this outcome.
+  defp kinds!(c, id, exposure, outcome \\ "failed") do
     conn =
       Plug.Test.conn(:get, "/v1/receipts/" <> id)
       |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
@@ -274,7 +322,7 @@ defmodule RouteStore.UpstreamErrorTest do
     assert %{
              "request_id" => ^id,
              "completeness" => "complete",
-             "observed_outcome" => "failed",
+             "observed_outcome" => ^outcome,
              "exposure" => ^exposure,
              "events" => events
            } = JSON.decode!(conn.resp_body)
