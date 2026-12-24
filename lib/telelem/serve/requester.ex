@@ -121,8 +121,15 @@ defmodule Telelem.Serve.Requester do
   returned at or after `D`), `report` (`:not_sent`, or `{:sent, r}` for the
   one `terminal_written/2`, `r` one of `:ok`, `{:error, :ended | :deadline
   | :not_requester | :no_terminal | :handoff_down | :unconfirmed}` or
-  `:other`), `outcome` and `cancel` (`:submitted | :not_submitted`).
+  `:other`), `outcome`, `upstream` (below) and `cancel`
+  (`:submitted | :not_submitted`).
   Writer error reasons are not kept or forwarded.
+
+  `upstream` says how the last launched attempt's owner ended, only for the
+  outcome `{:failed, :no_winner}` (see "The owner's report"):
+  `{:status, 100..599}` (a complete upstream answer that was not a usable
+  stream), `:deadline` (the owner saw `D` pass), `:timeout` (no upstream data
+  for the response timeout) or `:other`; else `:not_observed`.
 
   `outcome` (and `why = {:outcome, outcome}`) is `:not_observed`, `:done`
   (the upstream terminal is only in `private`), or `{:incomplete |
@@ -140,9 +147,18 @@ defmodule Telelem.Serve.Requester do
   `{:telelem_handoff, ^h, msg}` for the shapes below and that exact
   monitor's `:DOWN`. Everything else stays queued and untouched: Plug's
   sent sentinel, OwnerGuard witness and guard reports, owner
-  `{:telelem_wire, ...}` messages, other coordinators' messages, and `h`'s
-  own `{:closed, _}` (never awaited). On return its monitor is removed
-  (flushing only its own `:DOWN`).
+  `{:telelem_wire, ...}` messages (but one, next), other coordinators'
+  messages, and `h`'s own `{:closed, _}` (never awaited). On return its
+  monitors are removed (flushing only their own `:DOWN`).
+
+  **The owner's report.** The coordinator's `{:failed, :no_winner}` does not say
+  why the attempt closed. Its owner does, in the one sanitized
+  `{:telelem_wire, owner, id, event}` it sends its controller, but only after
+  the coordinator has answered it, so usually just after the outcome. If this
+  process is the controller, it takes exactly that one message, from exactly
+  the last launched owner. It waits at most `observe_ms`, not beyond the stream
+  bound below, and no longer than the owner lives. Nothing is sent, launched or
+  retried for it, and the outcome stands whatever it says.
 
   ## Protocol (one request, `D = handle.deadline_ms`)
 
@@ -330,6 +346,7 @@ defmodule Telelem.Serve.Requester do
           written_late: boolean(),
           report: :not_sent | {:sent, :ok | {:error, atom()} | :other},
           outcome: :not_observed | :done | {:incomplete | :failed, term()},
+          upstream: :not_observed | {:status, 100..599} | :deadline | :timeout | :other,
           cancel: :submitted | :not_submitted
         }
 
@@ -395,6 +412,7 @@ defmodule Telelem.Serve.Requester do
       request_id: handle.request_id,
       bound: d + o.stream_grace_ms,
       observe_ms: o.observe_ms,
+      controller: o.controller,
       ev: %{
         request_id: if(is_binary(handle.request_id), do: handle.request_id),
         deadline_ms: d,
@@ -406,6 +424,7 @@ defmodule Telelem.Serve.Requester do
         written_late: false,
         report: :not_sent,
         outcome: :not_observed,
+        upstream: :not_observed,
         cancel: :not_submitted
       },
       pv: %{writer: ws, handoff: h, elected: nil, outcome: :not_observed, report: :not_sent}
@@ -433,7 +452,7 @@ defmodule Telelem.Serve.Requester do
         terminal(s, marker, deadline)
 
       {@tag, ^h, {kind, _} = outcome} when kind in [:done, :incomplete, :failed] ->
-        s = observed(s, outcome)
+        s = s |> observed(outcome) |> owner_report(outcome)
         ended(s, {:outcome, s.ev.outcome})
 
       {:DOWN, ^mon, :process, _, _} ->
@@ -446,6 +465,34 @@ defmodule Telelem.Serve.Requester do
           else: stream(s)
     end
   end
+
+  # ── The owner's report ──────────────────────────────────────────────────
+
+  # See "The owner's report" in the moduledoc. The owner sends it before it
+  # exits, so its :DOWN means that there is none.
+  defp owner_report(%{controller: c} = s, {:failed, :no_winner}) when c == self() do
+    owner = s.backup_owner || s.owner
+    mon = Process.monitor(owner)
+
+    upstream =
+      receive do
+        {:telelem_wire, ^owner, _id, event} -> owner_end(event)
+        {:DOWN, ^mon, :process, _, _} -> :not_observed
+      after
+        min(s.observe_ms, wait(s.bound)) -> :not_observed
+      end
+
+    Process.demonitor(mon, [:flush])
+    put_ev(s, :upstream, upstream)
+  end
+
+  defp owner_report(s, _outcome), do: s
+
+  defp owner_end({:ended, {:upstream_status, code}, _}) when code in 100..599, do: {:status, code}
+  defp owner_end({:ended, :deadline, _}), do: :deadline
+  defp owner_end({:ended, {:stopped, _stage, :deadline}, _}), do: :deadline
+  defp owner_end({:ended, :upstream_timeout, _}), do: :timeout
+  defp owner_end(_event), do: :other
 
   # ── Fallback ────────────────────────────────────────────────────────────
 

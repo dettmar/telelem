@@ -570,6 +570,109 @@ defmodule Telelem.Serve.RequesterTest do
     refute_received {:writer, _, _, _}
   end
 
+  test "an attempt that closed before commit: its owner's report, sent after the outcome, is taken once and projected; nothing else is",
+       ctx do
+    secret = "UPSTREAM-MARKER-77ab"
+
+    for {event, want} <- [
+          {{:ended, {:upstream_status, 429}, %{}}, {:status, 429}},
+          {{:ended, {:upstream_status, 401}, %{}}, {:status, 401}},
+          {{:ended, {:upstream_status, :other}, %{}}, :other},
+          {{:ended, {:upstream_status, secret}, %{}}, :other},
+          {{:ended, :deadline, %{}}, :deadline},
+          {{:ended, {:stopped, :after_connect, :deadline}, %{}}, :deadline},
+          {{:ended, :upstream_timeout, %{}}, :timeout},
+          {{:connect_failed, :ambiguous, :timeout}, :other},
+          {{:ended, {:error, secret}, %{}}, :other}
+        ] do
+      c = start!(ctx, 5_000)
+      tr = trace!(c.req, [{Handoff, :submit_cancel, 2}, {Handoff, :terminal_written, 2}])
+      seed!(c.req)
+      serve!(c, writer(self()), observe_ms: 60_000)
+      lose!(c)
+      h = c.h
+      hm = Process.monitor(h)
+      assert_receive {:DOWN, ^hm, :process, ^h, _}, @t
+
+      # The outcome is taken, and the same report from another process is not.
+      await_consumed!(c.req, &match?({:telelem_handoff, ^h, {:failed, _}}, &1))
+      foreign = {:telelem_wire, self(), :primary, {:ended, {:upstream_status, 500}, %{}}}
+      send(c.req, foreign)
+      refute_received {:result, _, _}
+      report = {:telelem_wire, c.att, :primary, event}
+      req = c.req
+      att!(c, fn -> for(_ <- 1..2, do: send(req, report)) end)
+
+      assert_receive {:result, _, {:no_write, why, ev, pv} = res}, @t
+      safe!(res)
+      assert why == {:outcome, {:failed, :no_winner}}
+      assert %{upstream: ^want, header: :not_called, cancel: :not_submitted} = ev
+      refute contains?({why, ev, pv.outcome}, secret)
+      refute_received {:writer, _, _, _}
+      assert calls(tr, c.req, :args) == []
+
+      mb = mailbox(c.req)
+      assert Enum.take(mb, 3) == seeded()
+      assert foreign in mb
+      assert Enum.count(mb, &(&1 == report)) == 1
+      :trace.session_destroy(tr)
+    end
+  end
+
+  test "after the deadline only the owner's own report makes it one: not a guard's stop, not a killed owner",
+       ctx do
+    for {event, want} <- [
+          {{:ended, :deadline, %{}}, :deadline},
+          {{:ended, :guard_stop, %{}}, :other},
+          {:killed, :not_observed}
+        ] do
+      c = start!(ctx, 200)
+      serve!(c, writer(self()), stream_grace_ms: 60_000, observe_ms: 60_000)
+      lose!(c)
+      wait_until!(c.d)
+      {req, report} = {c.req, {:telelem_wire, c.att, :primary, event}}
+
+      if event == :killed,
+        do: Process.exit(c.att, :kill),
+        else: att!(c, fn -> send(req, report) end)
+
+      assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
+      assert ev.upstream == want
+    end
+  end
+
+  # The killed authority is reported by its supervisor; keep it out of the output.
+  @tag :capture_log
+  test "no report from the owner: its death ends the wait, else observe_ms or D + grace does; other outcomes do not wait",
+       ctx do
+    c = start!(ctx, 5_000)
+    serve!(c, writer(self()), observe_ms: 60_000)
+    lose!(c)
+    refute_receive {:result, _, _}, 50
+    Process.exit(c.att, :kill)
+    assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
+    assert ev.upstream == :not_observed
+
+    for {d_ms, opts} <- [
+          {5_000, [observe_ms: 50]},
+          {300, [observe_ms: 60_000, stream_grace_ms: 0]}
+        ] do
+      c = start!(ctx, d_ms)
+      serve!(c, writer(self()), opts)
+      lose!(c)
+      assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
+      assert ev.upstream == :not_observed
+      assert Process.alive?(c.att)
+    end
+
+    # Another outcome is final as it is, however long a report could be awaited.
+    c = start!(ctx, 60_000)
+    serve!(c, writer(self()), observe_ms: 60_000)
+    Process.exit(ctx.auth, :kill)
+    assert_receive {:result, _, {:no_write, {:outcome, {:failed, :authority_down}}, ev, _}}, @t
+    assert ev.upstream == :not_observed
+  end
+
   test "stream wait expires at D + grace: one cancel, no write; coordinator death before an outcome: no cancel",
        ctx do
     c = start!(ctx, 200)
@@ -834,6 +937,14 @@ defmodule Telelem.Serve.RequesterTest do
     assert {:ok, _} = att!(c, fn -> Handoff.attach(h, :primary) end)
     assert att!(c, fn -> Handoff.begin_dispatch(h, :primary) end) == :ok
     assert att!(c, fn -> Handoff.ready(h, :primary) end) == :release
+  end
+
+  # The attempt dispatches and closes with no winner.
+  defp lose!(c) do
+    h = c.h
+    assert {:ok, _} = att!(c, fn -> Handoff.attach(h, :primary) end)
+    assert att!(c, fn -> Handoff.begin_dispatch(h, :primary) end) == :ok
+    assert att!(c, fn -> Handoff.cleaned(h, :primary, :possible) end) == :ok
   end
 
   defp finish(c, term) do

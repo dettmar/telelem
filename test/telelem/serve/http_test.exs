@@ -327,7 +327,9 @@ defmodule Telelem.Serve.HTTPTest do
     log = Transport.log(sock)
     assert [{n, t}] = log.recvs
     assert n == byte_size(@body) and t > 0 and t <= 60_000
-    assert_fixed!(log.out, :unavailable)
+    # The coordinator was active, so the answer names its request; the receipt is there.
+    rid = assert_failed!(log.out, :unavailable)
+    assert {:ok, %Receipt{observed_outcome: :failed}} = Store.lookup(ctx.store, @reader, rid)
     for x <- [@auth, @body, ctx.target.host], do: refute(log.out =~ x)
   end
 
@@ -337,7 +339,7 @@ defmodule Telelem.Serve.HTTPTest do
     assert_received {:authenticate, @auth}
     log = Transport.log(sock)
     assert log.recvs == []
-    assert_fixed!(log.out, :unavailable)
+    assert_failed!(log.out, :unavailable)
   end
 
   test "authentication runs before the body callback: an unauthenticated request reads no body byte",
@@ -812,6 +814,52 @@ defmodule Telelem.Serve.HTTPTest do
       assert {:ok, _} = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
       assert_fixed!(Transport.log(sock).out, code)
       assert slot_keys() == []
+    end
+  end
+
+  test "a failed request: status, id and error object from the closed evidence only", ctx do
+    lost = {:outcome, {:failed, :no_winner}}
+    refused = {:outcome, {:failed, :admission_refused}}
+
+    for {why, upstream, code} <- [
+          {lost, {:status, 401}, :upstream_error},
+          {lost, {:status, 500}, :upstream_error},
+          {lost, {:status, 200}, :upstream_error},
+          {lost, {:status, 429}, :upstream_rate_limited},
+          {lost, :deadline, :gateway_timeout},
+          {lost, :timeout, :gateway_timeout},
+          {lost, :other, :bad_gateway},
+          {lost, :not_observed, :bad_gateway},
+          {refused, :not_observed, :unavailable},
+          {{:outcome, {:failed, :dispatch_deadline}}, :not_observed, :gateway_timeout},
+          {{:outcome, {:failed, :authority_down}}, :not_observed, :bad_gateway},
+          {:receive_timeout, :not_observed, :gateway_timeout},
+          {{:fallback, :expired}, :not_observed, :gateway_timeout}
+        ] do
+      out = no_write!(ctx, why, %{request_id: @rid, upstream: upstream})
+      assert assert_failed!(out, code, upstream) == @rid, inspect({why, upstream})
+    end
+
+    # A start names its request only if its coordinator may have been active.
+    for {why, activation, code} <- [
+          {{:launch, :deadline_exceeded}, :confirmed, :unavailable},
+          {{:launch, :expired}, :confirmed, :unavailable},
+          {{:coordinator, :unconfirmed}, :unconfirmed, :unavailable}
+        ] do
+      out = no_write!(ctx, {:start, why}, %{request_id: @rid, activation: activation})
+      assert assert_failed!(out, code) == @rid, inspect(why)
+    end
+
+    for activation <- [:not_sent, :refused] do
+      why = {:start, {:coordinator, {:not_sent, :expired}}}
+      out = no_write!(ctx, why, %{request_id: @rid, activation: activation})
+      assert_fixed!(out, :unavailable)
+    end
+
+    # An id that is not one is never sent.
+    for bad <- [nil, "", "rq\r\nx-injected: 1", String.duplicate("a", 65)] do
+      out = no_write!(ctx, lost, %{request_id: bad, upstream: {:status, 401}})
+      assert_fixed!(out, :upstream_error)
     end
   end
 
@@ -2683,6 +2731,52 @@ defmodule Telelem.Serve.HTTPTest do
     want = HTTP.fixed_headers(code, route) ++ [{"content-length", "#{byte_size(body)}"}]
     assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
     refute Enum.any?(headers, fn {k, _} -> k =~ "request-id" or k == "x-telelem-rid" end)
+  end
+
+  # A failed request: the table's status and headers, one request id (returned) and
+  # exactly the error object, its values written out here for the upstream's codes.
+  defp assert_failed!(out, code, upstream \\ nil) do
+    {status, _} = Map.fetch!(HTTP.responses(), code)
+    {line, headers, body} = split(out)
+    assert line =~ ~r/\AHTTP\/1\.1 #{status} /
+    assert [rid] = for({"x-telelem-rid", v} <- headers, do: v)
+    assert rid =~ ~r/\A[A-Za-z0-9_-]{1,64}\z/
+
+    own = [{"x-telelem-rid", rid}, {"content-length", "#{byte_size(body)}"}]
+    want = HTTP.fixed_headers(code) ++ own
+    assert headers -- [{"vary", "accept-encoding"}] == Enum.sort(want)
+
+    assert %{"error" => error} = decoded = JSON.decode!(body)
+    assert map_size(decoded) == 1
+    {message, error} = Map.pop!(error, "message")
+    assert is_binary(message)
+    common = %{"param" => nil, "code" => Atom.to_string(code)}
+
+    case upstream do
+      {:status, n} ->
+        assert message =~ " #{n}."
+        assert error == Map.merge(common, %{"type" => "upstream_error", "upstream_status" => n})
+
+      _ ->
+        assert error == Map.put(common, "type", "gateway_error")
+    end
+
+    rid
+  end
+
+  # The bytes sent for one scripted `:no_write` disposition.
+  defp no_write!(ctx, why, ev) do
+    runner = fn _cfg, _auth, rd, _w, _o ->
+      {:ok, _} = rd.(4096, 1_000)
+      {:no_write, why, ev, %{secret: "PRIVATE-MARKER"}}
+    end
+
+    sock = Transport.new([@body])
+    assert {:ok, _} = pipeline(sock, head(cl: byte_size(@body)), plug(ctx, runner))
+    assert slot_keys() == []
+    out = Transport.log(sock).out
+    refute out =~ "MARKER"
+    out
   end
 
   defp undate(out) do
