@@ -86,7 +86,8 @@ defmodule Telelem.Integration.FaultNode do
     line(%{event: "ready", port: listener.port})
 
     %{authority: %Instance{} = instance, producer: producer} = http.primary
-    loop(%{comp: comp, instance: instance, producer: producer, observer: nil})
+    node = %{comp: comp, instance: instance, producer: producer, listener: listener}
+    loop(Map.put(node, :observer, nil))
 
     false = Composition.lost?(comp)
     :ok = Listener.stop(listener)
@@ -277,6 +278,23 @@ defmodule Telelem.Integration.FaultNode do
     {%{request_id: id}, node}
   end
 
+  # ── Client connections ──────────────────────────────────────────────────
+
+  defp command("connections", node), do: {%{connections: length(connections(node))}, node}
+
+  # The next bytes on the one open client connection crash the process that holds it, with
+  # those bytes as its last message: what a crash report would show.
+  defp command("break-connection", node) do
+    case connections(node) do
+      [pid] ->
+        :sys.replace_state(pid, fn {socket, _state} -> {socket, :broken} end)
+        {%{broken: inspect(pid)}, node}
+
+      pids ->
+        {%{error: "not_one_connection", connections: length(pids)}, node}
+    end
+  end
+
   # ── Processes ───────────────────────────────────────────────────────────
 
   # How many live processes were started by each function (a behaviour's own init/1), and
@@ -291,6 +309,11 @@ defmodule Telelem.Integration.FaultNode do
   defp command(_text, node), do: {%{error: "refused"}, node}
 
   # ── Helpers ─────────────────────────────────────────────────────────────
+
+  defp connections(node) do
+    {:ok, pids} = ThousandIsland.connection_pids(node.listener.server)
+    pids
+  end
 
   # The reason in the exact DOWN: `:noproc` if it was already gone.
   defp kill(pid) do

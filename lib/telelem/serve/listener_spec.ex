@@ -24,17 +24,35 @@ defmodule Telelem.Serve.ListenerSpec do
       request reaches the plug, and it is `Telelem.Serve.HTTP` that
       answers any protocol other than `:"HTTP/1.1"` with 505
       `version_not_supported`.
-    * One request per connection: `http_1_options: [max_requests: 1]`. Bandit
-      closes the connection after the first request's response. It is a
-      per-connection cap; it does not bound the number of connections,
-      acceptors or concurrent requests.
+    * At most 1,000 requests per connection, one after the other:
+      `http_1_options: [max_requests: 1_000]`. Bandit announces the close in
+      the last response. Whether a connection is kept at all after a response
+      is `Telelem.Serve.HTTP`'s decision ("Connection reuse" there).
+    * At most 512 connections: `thousand_island_options: [num_acceptors: 4,
+      num_connections: 128]`. The second is a limit **per acceptor**. An
+      acceptor that has 128 holds the next client that it accepts, before the
+      TLS handshake, until it has room, also while another acceptor has room.
+      It looks again every second. Other clients wait in the listen backlog.
+      The limit keeps the process within 1,024 open files; it is not a defense
+      against hostile clients.
+    * An acceptor never refuses the client that it holds:
+      `max_connections_retry_count: 1_000_000_000`, in effect no end. With the
+      default, 5, it would close that socket with `:ssl.close/1`, and with the
+      pinned OTP `ssl` a close before the handshake leaves the socket and its
+      processes open for as long as the acceptor lives, also after the client
+      has gone. Each refused client would then cost one open file for good.
+    * 15 s for an idle connection: `thousand_island_options: [read_timeout:
+      15_000]`. A connection without a next request is then closed, with no
+      response. The time that a request takes does not count. The same value
+      bounds each receive of a request's head: one that stalls gets Bandit's
+      own empty 408 and a close. The body read has its own bound.
     * WebSocket upgrades disabled (`websocket_options: [enabled: false]`),
       with WebSocket compression and protocol-error logging also off.
     * No response compression: `compress: false`, `compress_chunked: false`.
     * Log options off: `startup_log: false`; `log_exceptions_with_status_codes:
       []` (no plug exception is logged by status); `log_protocol_errors:
       false` and `log_client_closures: false`; `log_unknown_messages: false`.
-    * `thousand_island_options: [silent_terminate_on_error: true]`. In
+    * Also `silent_terminate_on_error: true` in `thousand_island_options`. In
       Thousand Island 1.6.0 this is read in one place: when a handler
       callback returns `{:error, reason, state}` with a `reason` other than
       `:timeout`, the connection stops with `{:shutdown,
@@ -70,7 +88,7 @@ defmodule Telelem.Serve.ListenerSpec do
     ],
     http_1_options: [
       enabled: true,
-      max_requests: 1,
+      max_requests: 1_000,
       log_unknown_messages: false
     ],
     http_2_options: [enabled: false],
@@ -79,7 +97,13 @@ defmodule Telelem.Serve.ListenerSpec do
       compress: false,
       log_protocol_errors: false
     ],
-    thousand_island_options: [silent_terminate_on_error: true]
+    thousand_island_options: [
+      num_acceptors: 4,
+      num_connections: 128,
+      max_connections_retry_count: 1_000_000_000,
+      read_timeout: 15_000,
+      silent_terminate_on_error: true
+    ]
   ]
 
   @typedoc "The fixed policy keyword list; see the module documentation."

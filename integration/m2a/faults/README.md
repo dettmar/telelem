@@ -22,6 +22,8 @@ One command per line. The node answers each with one JSON object on one line, in
 | `pause-store`, `resume-store` | Stops and restarts the receipts store's work. Receipt reads fail while it is paused | Pending overflow |
 | `store` | Pending events, the limit and the loss counters. It answers while the store is paused | Pending overflow |
 | `receipt-ids` | Tenant and request ID of every receipt that the store has evidence for, oldest first, and nothing else of it. It answers while the store is paused | A1 |
+| `connections` | How many client connections are open, idle ones included | Connection reuse |
+| `break-connection` | Makes the next bytes on the one open client connection crash the process that holds it. If there is not exactly one, it breaks nothing and says how many there are | Crash output |
 | `processes` | How many live processes each function started, and whether the M1 recorder's code is loaded | No recorder |
 | `second-receipt` | Writes one complete receipt for tenant `second` and returns its request ID | Tenant isolation |
 | `stop` | An orderly stop, then exit 0. Finish every client and resume the store first | |
