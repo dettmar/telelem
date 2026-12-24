@@ -148,15 +148,41 @@ defmodule Telelem.WireHolderTest.Stub do
   def init(lease), do: {:ok, lease}
 
   @impl true
-  def handle_call({:take, _, _, _}, {pid, _}, lease) do
-    _ = :ssl.controlling_process(Mint.HTTP.get_socket(lease.conn), pid)
-    {:reply, {:ok, lease}, lease}
-  end
+  def handle_call({:take, _, _, _}, _, lease), do: {:reply, {:ok, lease}, lease}
 
   def handle_call(_, _, lease), do: {:reply, :refused, lease}
 
   @impl true
   def handle_cast(_, lease), do: {:noreply, lease}
+end
+
+defmodule Telelem.WireHolderTest.Relay do
+  @moduledoc false
+  # Stands between an attempt and a real holder, and passes everything on. Before
+  # an attempt's `call` of the kind `at` it runs `f.(attempt, message)`: the
+  # attempt is waiting for the answer then.
+
+  def start(holder) do
+    pid = spawn(fn -> loop(holder, {nil, nil}) end)
+    ExUnit.Callbacks.on_exit(fn -> Process.exit(pid, :kill) end)
+    pid
+  end
+
+  def at(relay, kind, f), do: send(relay, {:at, kind, f})
+
+  defp loop(holder, {kind, f} = hook) do
+    receive do
+      {:at, kind, f} ->
+        loop(holder, {kind, f})
+
+      msg ->
+        with {:"$gen_call", {attempt, _}, call} when elem(call, 0) == kind <- msg,
+             do: f.(attempt, call)
+
+        send(holder, msg)
+        loop(holder, hook)
+    end
+  end
 end
 
 defmodule Telelem.WireHolderTest do
@@ -181,7 +207,7 @@ defmodule Telelem.WireHolderTest do
   alias Telelem.{Handoff, Instance}
   alias Telelem.Sandbox.VerifiedTarget
   alias Telelem.Wire.{Holder, Limits, OwnerGuard, Upstream}
-  alias Telelem.WireHolderTest.{Peer, Stub}
+  alias Telelem.WireHolderTest.{Peer, Relay, Stub}
 
   @moduletag :tmp_dir
   @t 5_000
@@ -224,7 +250,7 @@ defmodule Telelem.WireHolderTest do
       body = "body #{k}"
       assert finished(run!(c, body: body)) == ok_events("answer #{k}")
       assert_received {:request, 1, ^k, ^body}
-      assert Holder.counts(c.holder) == %{idle: 1, offered: 0, lent: 0}
+      assert held(c) == %{idle: 1, offered: 0, lent: 0}
     end
 
     assert conns() == 1
@@ -239,7 +265,7 @@ defmodule Telelem.WireHolderTest do
       assert_receive {:closed, ^n}, @soon
     end
 
-    assert Holder.counts(c.holder) == @none
+    assert held(c) == @none
     assert conns() == 2
   end
 
@@ -295,7 +321,7 @@ defmodule Telelem.WireHolderTest do
       c = kept!(ctx, fn {n, _} -> if n == 1, do: steps, else: ok("clean") end)
       assert {:ended, reason, %{cleaned_ack: :ok}} = run!(c).result
       assert reason == @reason
-      assert Holder.counts(c.holder) == @none
+      assert held(c) == @none
       assert_receive {:closed, 1}, @soon
       assert finished(run!(c)) == ok_events("clean")
       assert_received {:request, 2, 1, _}
@@ -322,7 +348,7 @@ defmodule Telelem.WireHolderTest do
     r = start!(c, deadline_ms: 1_000)
     gone!(r)
     assert_receive {:closed, 4}, @soon
-    assert Holder.counts(c.holder) == @none
+    assert held(c) == @none
   end
 
   test "a cancel that arrives with the end of a clean stream still closes the connection", ctx do
@@ -338,7 +364,7 @@ defmodule Telelem.WireHolderTest do
     send(r.owner, {:telelem_handoff, h, {:cancel, :client_gone}})
     :ok = :sys.resume(h)
     assert {:ended, :finished, _} = await!(r).result
-    assert Holder.counts(c.holder) == @none
+    assert held(c) == @none
     assert_receive {:closed, 1}, @soon
   end
 
@@ -370,7 +396,7 @@ defmodule Telelem.WireHolderTest do
     assert conns() == 30
   end
 
-  test "a take ahead of the holder's own notice: the touched connection is closed, an older one used",
+  test "a take ahead of the holder's own notice: the touched connection is not used",
        ctx do
     c = kept!(ctx, fn _ -> [] end)
     for _ <- 1..2, do: give!(c, open!(c))
@@ -380,11 +406,10 @@ defmodule Telelem.WireHolderTest do
     Peer.tell(peers(2), 2, [@timeout])
     await_mail!(c.holder, &match?({:ssl, _, _}, &1))
     :ok = :sys.resume(c.holder)
-    assert_receive {:took, taker, {:ok, _}}, @t
+    assert_receive {:took, _, :none}, @t
     assert_receive {:closed, 2}, @soon
+    idle!(c, 1)
     refute_received {:closed, 1}
-    Process.exit(taker, :kill)
-    assert_receive {:closed, 1}, @soon
   end
 
   # ── failure with a kept connection ──────────────────────────────────────
@@ -394,6 +419,18 @@ defmodule Telelem.WireHolderTest do
     lease = open!(c)
     Peer.tell(peers(), 1, [:close])
     dead_socket!(lease)
+    assert finished(run!(c, holder: stub!(lease))) == ok_events("from 2")
+    refute_received {:request, 1, _, _}
+  end
+
+  test "touched before the permission, still open, unnoticed by the holder: a new connection serves the request",
+       ctx do
+    c = kept!(ctx, fn {n, _} -> ok("from #{n}") end)
+    lease = open!(c)
+    s = sock(lease)
+    :ok = :ssl.setopts(s, active: :once)
+    Peer.tell(peers(), 1, [bytes(:answer)])
+    assert_receive {:ssl, ^s, _}, @t
     assert finished(run!(c, holder: stub!(lease))) == ok_events("from 2")
     refute_received {:request, 1, _, _}
   end
@@ -469,7 +506,7 @@ defmodule Telelem.WireHolderTest do
       assert_received {:request, 1, 2, _}
       refute_received {:request, _, _, _}
       assert conns() == 1
-      assert Holder.counts(c.holder) == @none
+      assert held(c) == @none
     end
   end
 
@@ -542,7 +579,7 @@ defmodule Telelem.WireHolderTest do
     c = kept!(ctx, fn _ -> [] end, idle_ms: 100)
     give!(c, open!(c))
     assert_receive {:closed, 1}, @soon
-    assert Holder.counts(c.holder) == @none
+    assert held(c) == @none
   end
 
   test "age closes an idle connection, and one that is too old is not accepted", ctx do
@@ -620,7 +657,12 @@ defmodule Telelem.WireHolderTest do
       :ok = :ssl.controlling_process(sock(lease), c.holder)
     end
 
-    for {step, n} <- Enum.with_index([fn _ -> :ok end, offer, transfer], 1) do
+    arm = fn lease ->
+      transfer.(lease)
+      :ok = :ssl.setopts(sock(lease), active: :once)
+    end
+
+    for {step, n} <- Enum.with_index([fn _ -> :ok end, offer, transfer, arm], 1) do
       killed_after!(fn -> step.(open!(c)) end)
       assert_receive {:closed, ^n}, @soon
       idle!(c, 0)
@@ -664,14 +706,143 @@ defmodule Telelem.WireHolderTest do
     :ok = :sys.suspend(c.holder)
     t0 = now()
     assert finished(run!(c)) == ok_events("x")
-    # One take and one offer; the rest is margin for the request itself.
+    # One take and one offer without an answer; the rest is margin.
     assert now() - t0 < 2 * Holder.call_ms() + 2_000
     assert_received {:request, 2, 1, _}
     assert_receive {:closed, 2}, @soon
     # What it finds in its mailbox later changes nothing.
     :ok = :sys.resume(c.holder)
-    assert %{offered: 0, lent: 0} = Holder.counts(c.holder)
+    until!(fn -> match?(%{offered: 0, lent: 0, closing: 0}, Holder.counts(c.holder)) end)
     assert finished(run!(c)) == ok_events("x")
+  end
+
+  # ── a cancel during a step that blocks ──────────────────────────────────
+
+  test "a cancel during the last look at a kept connection: the request is not sent", ctx do
+    c = kept!(ctx, fn _ -> ok("x") end)
+    finished(run!(c))
+    assert_received {:request, 1, 1, _}
+    tls = idle_tls!(c)
+    r = at_permission!(c)
+    # The permission is given, and the attempt waits for `ssl` when it arrives.
+    true = :erlang.suspend_process(tls)
+    :ok = :sys.resume(r.h)
+    asked!(tls, [:get_opts, :set_opts])
+    :ok = Handoff.cancel(r.h, :client_gone)
+    true = :erlang.resume_process(tls)
+    result = await!(r).result
+    # The peer reports a request before the close that follows it.
+    assert_receive {:closed, 1}, @soon
+    refute_received {:request, _, _, _}
+    assert conns() == 1
+    assert {:ended, reason, %{claim: :possible}} = result
+    # The second if this test took longer than the attempt waits.
+    assert reason in [{:stopped, :before_request, {:cancelled, :other}}, :dispatch_error]
+  end
+
+  test "a cancel while the attempt offers the connection: closed, not given", ctx do
+    {c, r, finish} = finishing!(ctx)
+    Relay.at(c.relay, :offer, fn attempt, _ -> cancel!(attempt, r) end)
+    finish.()
+    assert {:ended, :finished, _} = await!(r).result
+    assert_receive {:closed, 1}, @soon
+    idle!(c, 0)
+  end
+
+  test "a cancel while the socket changes owner: closed, not given", ctx do
+    {c, r, finish} = finishing!(ctx)
+    test = self()
+
+    Relay.at(c.relay, :offer, fn _, {:offer, _, _, lease} ->
+      send(test, {:offering, self(), lease})
+      receive do: (:go -> :ok)
+    end)
+
+    finish.()
+    assert_receive {:offering, relay, lease}, @t
+    tls = tls(lease)
+    true = :erlang.suspend_process(tls)
+    send(relay, :go)
+    asked!(tls, [:new_user])
+    cancel!(r.owner, r)
+    true = :erlang.resume_process(tls)
+    assert {:ended, :finished, _} = await!(r).result
+    assert_receive {:closed, 1}, @soon
+    idle!(c, 0)
+  end
+
+  test "a cancel while the attempt asks for a connection, or takes it over: nothing is sent",
+       ctx do
+    for step <- [:ask, :take_over] do
+      c = kept!(ctx, fn _ -> ok("x") end)
+      relay = Relay.start(c.holder)
+      finished(run!(c))
+      assert_received {:request, 1, 1, _}
+      tls = idle_tls!(c)
+      test = self()
+
+      Relay.at(relay, :take, fn attempt, _ ->
+        send(test, {:taking, self(), attempt})
+        receive do: (:go -> :ok)
+      end)
+
+      r = start!(c, holder: relay)
+      assert_receive {:taking, ^relay, _}, @t
+
+      if step == :ask do
+        cancel!(r.owner, r)
+        send(relay, :go)
+      else
+        true = :erlang.suspend_process(tls)
+        send(relay, :go)
+        asked!(tls, [:new_user])
+        cancel!(r.owner, r)
+        true = :erlang.resume_process(tls)
+      end
+
+      assert {:ended, {:stopped, _, {:cancelled, :other}}, %{claim: :none}} = await!(r).result
+      assert_receive {:closed, 1}, @soon
+      refute_received {:request, _, _, _}
+      assert conns() == 1
+      idle!(c, 0)
+    end
+  end
+
+  # ── a stalled connection ────────────────────────────────────────────────
+
+  test "a connection whose ssl process hangs holds up neither the holder nor other requests",
+       ctx do
+    c = kept!(ctx, fn {n, _} -> ok("from #{n}") end)
+    finished(run!(c))
+    tls = idle_tls!(c)
+    true = :erlang.suspend_process(tls)
+    t0 = now()
+    assert finished(run!(c)) == ok_events("from 2")
+    assert finished(run!(c)) == ok_events("from 2")
+    assert finished(run!(c, tenant: "other")) == ok_events("from 3")
+    assert now() - t0 < 3_000
+    # It is still open, and counted.
+    assert Holder.counts(c.holder) == %{idle: 2, offered: 0, lent: 0, closing: 1}
+    refute_received {:closed, 1}
+    true = :erlang.resume_process(tls)
+    assert_receive {:closed, 1}, @soon
+    until!(fn -> Holder.counts(c.holder).closing == 0 end)
+  end
+
+  test "connections waiting to be closed count toward the limit until they are closed", ctx do
+    c = kept!(ctx, fn _ -> [] end, max_idle: 2)
+    [a, b, d] = for _ <- 1..3, do: open!(c)
+    for l <- [a, b], do: give!(c, l)
+    peers = peers(3)
+    # Discarded, but this upstream never closes its side.
+    for n <- 1..2, do: Peer.tell(peers, n, [:freeze, "X"])
+    until!(fn -> Holder.counts(c.holder) == %{idle: 0, offered: 0, lent: 0, closing: 2} end)
+    assert Holder.give(c.holder, c.key, d) == :refused
+    Process.exit(peers[1], :kill)
+    until!(fn -> Holder.counts(c.holder).closing == 1 end)
+    give!(c, d)
+    assert Holder.counts(c.holder) == %{idle: 1, offered: 0, lent: 0, closing: 1}
+    Process.exit(peers[2], :kill)
   end
 
   test "a holder that dies closes its connections; requests go on without it", ctx do
@@ -865,8 +1036,7 @@ defmodule Telelem.WireHolderTest do
 
     pid =
       spawn(fn ->
-        answer = GenServer.call(c.holder, {:take, make_ref(), c.key, now() + 2 * @t}, 2 * @t)
-        send(test, {:took, self(), answer})
+        send(test, {:took, self(), Holder.take(c.holder, c.key, 2 * @t)})
         receive do: (:never -> :ok)
       end)
 
@@ -878,6 +1048,34 @@ defmodule Telelem.WireHolderTest do
   defp dead_socket!(lease) do
     s = sock(lease)
     if :ssl.setopts(s, active: :once) == :ok, do: assert_receive({:ssl_closed, ^s}, @t)
+  end
+
+  # A request through a relay, whose answer ends when the returned function runs.
+  defp finishing!(ctx) do
+    c = kept!(ctx, fn _ -> [@head, chunk(event("x")), :hold] end)
+    c = Map.put(c, :relay, Relay.start(c.holder))
+    r = start!(c, holder: c.relay)
+    peers = %{1 => holding!(1)}
+    {c, r, fn -> Peer.tell(peers, 1, [chunk(stop() <> @done) <> @last]) end}
+  end
+
+  # As the coordinator sends it.
+  defp cancel!(owner, r), do: send(owner, {:telelem_handoff, r.h, {:cancel, :client_gone}})
+
+  # The `ssl` process of a connection: the socket's second field.
+  defp tls(lease), do: lease |> sock() |> elem(2)
+
+  defp idle_tls!(c) do
+    assert %{idle: [%{lease: lease}]} = :sys.get_state(c.holder)
+    tls(lease)
+  end
+
+  # Returns once the suspended `ssl` process has been asked for one of `calls`.
+  defp asked!(tls, calls) do
+    await_mail!(tls, fn
+      {:"$gen_call", _, call} when is_tuple(call) -> elem(call, 0) in calls
+      _ -> false
+    end)
   end
 
   defp stub!(lease) do
@@ -949,15 +1147,15 @@ defmodule Telelem.WireHolderTest do
     %{server: server, ca: ca}
   end
 
-  defp idle!(c, n), do: poll_idle!(c, n, now() + @t)
+  # Without `closing`, which also counts what is being closed right now.
+  defp held(c), do: c.holder |> Holder.counts() |> Map.delete(:closing)
+  defp idle!(c, n), do: until!(fn -> held(c) == %{idle: n, offered: 0, lent: 0} end)
 
-  defp poll_idle!(c, n, until) do
-    counts = Holder.counts(c.holder)
-
+  defp until!(f, until \\ now() + @t) do
     cond do
-      counts == %{idle: n, offered: 0, lent: 0} -> :ok
-      now() >= until -> flunk("holder: #{inspect(counts)}")
-      true -> poll_idle!(c, n, until)
+      f.() -> :ok
+      now() >= until -> flunk("the holder did not get there")
+      true -> until!(f, until)
     end
   end
 

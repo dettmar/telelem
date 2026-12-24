@@ -222,8 +222,8 @@ defmodule Telelem.Wire.Upstream do
   authenticated request, which is part of the key a connection is kept under.
 
   **Take**, after the attach and its check (step 2), before any dial. The
-  attempt asks the holder once, for at most `Holder.call_ms/0`. No connection
-  in time: it connects as above.
+  attempt asks the holder once. No untouched connection within two times
+  `Holder.call_ms/0`: it connects as above.
 
   **Give back**, instead of the close, before `cleaned/3`. Only after
   `:finished` (so the end of the chunked body was read and `finish` accepted),
@@ -232,15 +232,21 @@ defmodule Telelem.Wire.Upstream do
   passive with no message waiting, and no cancel, stop, coordinator loss or
   deadline has arrived. After every other end the connection is closed.
 
+  **Cancellation.** Every step of both that can block is bounded and followed by
+  the check of step 2, before anything is sent or given away. So a cancel, stop,
+  coordinator loss or deadline that arrives during such a step ends the attempt
+  and closes the connection. What cannot be recalled is the request write once
+  begun, and the connection once the holder was told that it is free.
+
   **Failure.** A kept connection proves nothing about what was sent:
 
-    * Found dead, or with any byte on it, before `begin_dispatch`: nothing was
-      sent and no permission asked. It is dropped and the attempt connects
-      anew. Only that new connect can be reported with `Handoff.refused/2`.
-    * After `begin_dispatch` returned `:ok`: the attempt ends, with the claim
-      `:possible`. No second connection, no retry, no backup. This includes the
-      last look directly before the request: whatever the upstream sent by then
-      is not an answer to it.
+    * Found dead, or with any byte on it, when it is taken: nothing was sent and
+      no permission asked. The holder closes it and the attempt connects anew.
+      Only that new connect can be reported with `Handoff.refused/2`.
+    * After that, so also after `begin_dispatch` returned `:ok`: the attempt
+      ends, with the claim `:possible`. No second connection, no retry, no
+      backup. This includes the last look directly before the request: whatever
+      the upstream sent by then is not an answer to it.
 
   **What this cannot exclude.** Between that last look and the request's
   arrival, the upstream can close (the request then ends as above) or send
@@ -740,36 +746,16 @@ defmodule Telelem.Wire.Upstream do
 
     case Holder.take(r.holder, r.key, wait) do
       {:ok, %{conn: conn} = lease} ->
-        sock = Mint.HTTP.get_socket(conn)
-        s = %{s | conn: conn, sock: sock, kept: true}
-        s = %{s | opened_ms: lease.opened_ms, uses: lease.uses}
-
-        # Armed until the request, so that anything it sends is seen before.
-        if :ssl.setopts(sock, active: :once) == :ok, do: connected(s), else: anew(s)
+        s = %{s | conn: conn, sock: Mint.HTTP.get_socket(conn), armed: true, kept: true}
+        connected(%{s | opened_ms: lease.opened_ms, uses: lease.uses})
 
       :none ->
-        anew(s)
+        # That may have taken a while.
+        case check(s) do
+          :ok -> connect(s)
+          {:stop, cause} -> stop(s, {:stopped, :after_attach, cause})
+        end
     end
-  end
-
-  # No (usable) kept connection, and no permission asked for yet.
-  defp anew(s) do
-    if s.conn, do: Holder.close(s.conn)
-    s = %{s | conn: nil, sock: nil, kept: false, uses: 0}
-
-    case check(s) do
-      :ok -> connect(s)
-      {:stop, cause} -> stop(s, {:stopped, :after_attach, cause})
-    end
-  end
-
-  # The last look at a kept connection, which makes it passive again. `ssl`
-  # answers `setopts` after all it had already delivered.
-  defp untouched?(%{kept: false}), do: true
-
-  defp untouched?(%{sock: sock}) do
-    not Holder.touched?(sock) and :ssl.setopts(sock, active: false) == :ok and
-      not Holder.touched?(sock)
   end
 
   # Only after a clean exchange; true once the holder has the connection.
@@ -779,9 +765,10 @@ defmodule Telelem.Wire.Upstream do
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0
 
     lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
+    go? = fn -> check(s) == :ok end
 
-    clean? and not Holder.touched?(s.sock) and check(s) == :ok and
-      Holder.give(r.holder, r.key, lease) == :ok
+    clean? and not Holder.touched?(s.sock) and go?.() and
+      Holder.give(r.holder, r.key, lease, go?) == :ok
   end
 
   defp given_back?(_, _), do: false
@@ -870,7 +857,7 @@ defmodule Telelem.Wire.Upstream do
   # Gated: a connection is there, new or kept.
   defp connected(s) do
     case check(s) do
-      :ok -> if s.kept and Holder.touched?(s.sock), do: anew(s), else: dispatch(s)
+      :ok -> dispatch(s)
       {:stop, cause} -> stop(s, {:stopped, :after_connect, cause})
     end
   end
@@ -900,12 +887,8 @@ defmodule Telelem.Wire.Upstream do
         s = %{s | dispatched: true}
 
         case check(s) do
-          :ok ->
-            # Not sent, but the permission is used: no other connection.
-            if untouched?(s), do: request(s), else: stop(s, {:dispatch_error, :kept_connection})
-
-          {:stop, cause} ->
-            stop(s, {:stopped, :before_request, cause})
+          :ok -> if s.kept, do: last_look(s), else: request(s)
+          {:stop, cause} -> stop(s, {:stopped, :before_request, cause})
         end
 
       {:cancel, reason} ->
@@ -933,6 +916,23 @@ defmodule Telelem.Wire.Upstream do
     end
 
     request(s)
+  end
+
+  # A kept connection, directly before the request. Asking `ssl` can block, so
+  # what arrived meanwhile is checked after it; nothing after that check waits.
+  # Not sent, but the permission is used: no other connection.
+  defp last_look(s) do
+    untouched? = Holder.untouched?(s.sock)
+
+    case check(s) do
+      :ok ->
+        if untouched? and not Holder.touched?(s.sock),
+          do: request(s),
+          else: stop(s, {:dispatch_error, :kept_connection})
+
+      {:stop, cause} ->
+        stop(s, {:stopped, :before_request, cause})
+    end
   end
 
   # The one request call site, reached at most once per attempt (`ref` is
