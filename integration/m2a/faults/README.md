@@ -31,10 +31,10 @@ End of input halts the node with status 5. A failed step prints `{"event":"faile
 ## Rows
 
 - **A1, A2.** Hold the lane before its headers (A1) or after its first event (A2). Then `grants`, `kill-authority`, and `grants` again until `active` is 0. The dispatched grant must be `unresolved`, with its units still in `encumbered_units`.
-- **A1, finding the receipt.** The client gets a fixed 502 without `x-telelem-rid`, so take the ID from the node:
+- **A1, finding the receipt.** The client's 502 has the request's ID in `x-telelem-rid`. Check it against the node:
   1. With no other request running, note `receipt-ids`.
   2. Send the one A1 request. When the lane holds it, ask again. There must be exactly one new entry, with tenant `local`; any other number voids the row.
-  3. Kill the authority and let the client's request end. `receipt-ids` must be the same as in 2.
+  3. Kill the authority and let the client's request end. `receipt-ids` must be the same as in 2, and the new entry must be the ID in the 502.
   4. Read that ID with the client's own key at `/v1/receipts/ID`. Expect `authority_down`, outcome `failed` and exposure `possible`. The node's answer is only the address, not evidence of the outcome.
 
   Control: after an ordinary request, the newest entry is the `x-telelem-rid` of its response.

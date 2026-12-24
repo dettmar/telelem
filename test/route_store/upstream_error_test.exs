@@ -1,0 +1,322 @@
+for f <- ~w(store_lock boot_check foreground),
+    do: Code.require_file("../../scripts/route-store/#{f}.ex", __DIR__)
+
+defmodule RouteStore.UpstreamErrorTest.Upstream do
+  @moduledoc false
+  # Reports each request with its lane, then answers as the request's body says: with
+  # that status and a body and headers full of markers, or never (`silent`).
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, {lane, test}) do
+    {:ok, body, conn} = read_body(conn)
+    send(test, {:arrival, lane, body})
+
+    case body do
+      "silent" ->
+        receive do: (:never -> conn)
+
+      status ->
+        conn
+        |> put_resp_content_type("application/json")
+        |> put_resp_header("retry-after", "7331")
+        |> put_resp_header("www-authenticate", "Bearer realm=UPSTREAM-MARKER-realm")
+        |> put_resp_header("x-request-id", "UPSTREAM-MARKER-id")
+        |> send_resp(
+          String.to_integer(status),
+          ~s({"error":{"message":"UPSTREAM-MARKER-key","code":"UPSTREAM-MARKER-code"}})
+        )
+    end
+  end
+end
+
+defmodule RouteStore.UpstreamErrorTest do
+  @moduledoc """
+  What a client gets when the upstream answers with an error or not at all, through one
+  unmodified `RouteStore.Foreground.Composition`.
+
+  Each request runs `Telelem.Serve.HTTP.call/2` in its own process on Plug's test adapter
+  (no client socket, no listener). Its attempt is the real guarded
+  `Telelem.Wire.Upstream`, which dials a synthetic Bandit upstream over TLS on loopback in
+  this VM. The body of a request tells the upstream what to answer.
+
+  For each: the exact status and headers and the body (so nothing of the upstream's body
+  or headers), at most one arrival, and the receipt under the answer's own request id.
+  A dispatched unit is not given back.
+
+  Not covered: the real SDK, a client socket, an upstream error whose body never ends.
+
+      scripts/mix test test/route_store/upstream_error_test.exs
+  """
+  use ExUnit.Case, async: false
+
+  alias RouteStore.Foreground.Composition, as: C
+  alias RouteStore.UpstreamErrorTest.Upstream
+  alias Telelem.Admission.Authority
+  alias Telelem.Instance
+  alias Telelem.Ops.FileStore
+  alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bootstrap
+  alias Telelem.Serve.HTTP
+
+  @moduletag :tmp_dir
+  @moduletag :capture_log
+  @io 15_000
+  @tenant "local"
+  @route "chat"
+  @token "synthetic-rehearsal-token-0001"
+  @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
+  # Written out here rather than read from the adapter.
+  @headers [
+    {"cache-control", "no-store, no-transform"},
+    {"connection", "close"},
+    {"content-type", "application/json"}
+  ]
+  @unusable "The upstream gave no usable stream. Its HTTP status was "
+  @limited "The upstream is limiting requests. Its HTTP status was "
+  @dispatched ~w(ingress dispatch terminal)
+
+  test "an upstream error is named by its status only, with a request id; one arrival, no backup, no refund",
+       %{tmp_dir: dir} do
+    pki = pki()
+    ports = %{"a" => upstream_port!(pki, "a"), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    ids =
+      for {{n, status, code, message}, spent} <-
+            Enum.with_index(
+              [
+                {401, 502, "upstream_error", @unusable},
+                {429, 429, "upstream_rate_limited", @limited},
+                {500, 502, "upstream_error", @unusable},
+                # A complete answer with status 200 that is not a stream.
+                {200, 502, "upstream_error", @unusable}
+              ],
+              1
+            ) do
+        {id, body} = refused!(c, "#{n}", status)
+
+        assert body ==
+                 ~s({"error":{"message":"#{message}#{n}.","type":"upstream_error",) <>
+                   ~s("param":null,"code":"#{code}","upstream_status":#{n}}})
+
+        assert arrivals() == [{:arrival, "a", "#{n}"}]
+        assert kinds!(c, id, "possible") == @dispatched
+        assert %{encumbered_units: ^spent, spent_units: 0} = snapshot(c)
+        id
+      end
+
+    assert length(Enum.uniq(ids)) == 4
+    assert C.stop(c) == :ok
+  end
+
+  test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
+    pki = pki()
+    ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+    {id, body} = refused!(c, "429", 429)
+    assert %{"error" => %{"upstream_status" => 429}} = JSON.decode!(body)
+    assert arrivals() == [{:arrival, "b", "429"}]
+    assert kinds!(c, id, "possible") == ~w(ingress connect_refused dispatch terminal)
+    assert C.stop(c) == :ok
+  end
+
+  test "both lanes refuse: the plain 502, with a request id", %{tmp_dir: dir} do
+    c = composition!(dir, %{"a" => refusing_port(), "b" => refusing_port()}, pki().ca_pem, 10_000)
+    {id, body} = refused!(c, "500", 502)
+
+    assert body ==
+             ~s({"error":{"message":"The request failed before a response started.",) <>
+               ~s("type":"gateway_error","param":null,"code":"bad_gateway"}})
+
+    assert arrivals() == []
+    assert kinds!(c, id, "none") == ~w(ingress connect_refused connect_refused terminal)
+    assert C.stop(c) == :ok
+  end
+
+  test "a silent upstream until the deadline: 504, with a request id", %{tmp_dir: dir} do
+    pki = pki()
+    ports = %{"a" => upstream_port!(pki, "a"), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 1_500)
+    {id, body} = refused!(c, "silent", 504)
+
+    assert body ==
+             ~s({"error":{"message":"The request ran out of time before a response started.",) <>
+               ~s("type":"gateway_error","param":null,"code":"gateway_timeout"}})
+
+    assert arrivals() == [{:arrival, "a", "silent"}]
+    assert kinds!(c, id, "possible") == @dispatched
+    assert C.stop(c) == :ok
+  end
+
+  # ── requests ────────────────────────────────────────────────────────────
+
+  # One request in its own process, as a server runs it, and its answer checked but for
+  # the body: `{request id, body}`. Returns once the attempt's owner is gone, so that the
+  # one slot is free.
+  defp refused!(c, body, status) do
+    conn =
+      Task.async(fn ->
+        Plug.Test.conn(:post, "/v1/chat/completions", body)
+        |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+        |> Plug.Conn.put_req_header("content-length", "#{byte_size(body)}")
+        |> HTTP.call(c.http)
+      end)
+      |> Task.await(@io)
+
+    assert {body, conn.status} == {body, status}
+    assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
+    assert Enum.sort(conn.resp_headers) == @headers ++ [{"x-telelem-rid", id}]
+    refute conn.resp_body =~ "MARKER"
+    await_idle!(c, System.monotonic_time(:millisecond) + @io)
+    {id, conn.resp_body}
+  end
+
+  # Bounded re-read of the ledger; no sleep.
+  defp await_idle!(c, until) do
+    cond do
+      snapshot(c).active == 0 -> :ok
+      System.monotonic_time(:millisecond) >= until -> flunk("the slot was not freed")
+      true -> await_idle!(c, until)
+    end
+  end
+
+  defp snapshot(c), do: Authority.snapshot(Instance.authority(c.http.primary.authority))
+
+  defp arrivals do
+    receive do
+      {:arrival, _, _} = a -> [a | arrivals()]
+    after
+      0 -> []
+    end
+  end
+
+  # The event kinds of the request's complete, failed receipt.
+  defp kinds!(c, id, exposure) do
+    conn =
+      Plug.Test.conn(:get, "/v1/receipts/" <> id)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+      |> HTTP.call(c.http)
+
+    assert conn.status == 200
+
+    assert %{
+             "request_id" => ^id,
+             "completeness" => "complete",
+             "observed_outcome" => "failed",
+             "exposure" => ^exposure,
+             "events" => events
+           } = JSON.decode!(conn.resp_body)
+
+    Enum.map(events, & &1["kind"])
+  end
+
+  # ── composition ─────────────────────────────────────────────────────────
+
+  defp composition!(dir, ports, ca_pem, deadline_ms) do
+    sb = Path.join(dir, "sbx")
+    store_dir = Path.join(sb, "store")
+    fx = Path.join(dir, "fx")
+    File.mkdir_p!(fx)
+    File.mkdir_p!(store_dir)
+    File.chmod!(store_dir, 0o700)
+
+    rev =
+      Revision.new!(
+        route_id: @route,
+        rev: 1,
+        deployments: ["a", "b"],
+        preferred: "a",
+        fallback_on_refusal: true,
+        deadline_ms: deadline_ms,
+        max_attempts: 2
+      )
+
+    :ok = FileStore.provision(store_dir, @tenant, rev)
+
+    {:ok, store} =
+      FileStore.start(
+        name: :telelem_upstream_error_store,
+        dir: store_dir,
+        tenant_id: @tenant,
+        route_id: @route
+      )
+
+    on_exit(fn -> if Process.alive?(store), do: FileStore.stop(store) end)
+
+    doc = %{
+      "version" => 2,
+      "tenant_id" => @tenant,
+      "mode" => "sandbox",
+      "fixture_targets" =>
+        Map.new(ports, fn {id, port} ->
+          {id, %{"host" => "127.0.0.1", "port" => port, "ca_pem" => ca_pem}}
+        end),
+      "sandbox_store_root" => store_dir,
+      "sandbox_signer_ref" => "sandbox:local-fixture"
+    }
+
+    {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
+
+    {:ok, c} =
+      C.start(%{
+        store: store,
+        tenant: @tenant,
+        route: @route,
+        bindings: bindings,
+        auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
+      })
+
+    c
+  end
+
+  # ── synthetic upstreams ─────────────────────────────────────────────────
+
+  # Bound and never listening: the kernel refuses every connect, and nothing else can take
+  # the port. The on_exit closure keeps the socket referenced.
+  defp refusing_port do
+    {:ok, s} = :socket.open(:inet, :stream, :tcp)
+    :ok = :socket.bind(s, %{family: :inet, addr: {127, 0, 0, 1}, port: 0})
+    {:ok, %{port: port}} = :socket.sockname(s)
+    on_exit(fn -> :socket.close(s) end)
+    port
+  end
+
+  defp upstream_port!(%{server: server}, lane) do
+    bandit =
+      start_supervised!(
+        {Bandit,
+         plug: {Upstream, {lane, self()}},
+         scheme: :https,
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false,
+         http_options: [compress: false, log_exceptions_with_status_codes: []],
+         thousand_island_options: [
+           shutdown_timeout: 200,
+           transport_options: [cert: server[:cert], key: server[:key], cacerts: server[:cacerts]]
+         ]},
+        id: lane
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(bandit)
+    port
+  end
+
+  defp pki do
+    opts = [digest: :sha256, key: {:namedCurve, :secp256r1}]
+
+    %{server_config: server, client_config: client} =
+      :public_key.pkix_test_data(%{
+        server_chain: %{root: opts, peer: [{:extensions, [@san]} | opts]},
+        client_chain: %{root: opts, peer: opts}
+      })
+
+    [root] = for c <- client[:cacerts], :public_key.pkix_is_issuer(server[:cert], c), do: c
+    %{server: server, ca_pem: :public_key.pem_encode([{:Certificate, root, :not_encrypted}])}
+  end
+end
