@@ -187,6 +187,27 @@ defmodule Telelem.Serve.FallbackTest do
     assert calls == [{OwnerGuard, :start}, {OwnerGuard, :start}, {Handoff, :submit_cancel}]
   end
 
+  # The ungated path has the same check in `wire_upstream_test.exs`.
+  test "the gated upstream socket is opened with nodelay", ctx do
+    port = serving_port!(ctx, [event(1), :gate, stop(), @marker])
+    r = requester!()
+    go(r, run(cfg!(ctx, %{"a" => port})))
+    assert_receive {:upstream_gate, upstream}, @io
+
+    # The gateway's end of the connection, held open at the gate.
+    assert [sock] =
+             for(
+               p <- Port.list(),
+               Port.info(p, :name) == {:name, ~c"tcp_inet"},
+               match?({:ok, {_, ^port}}, :inet.peername(p)),
+               do: p
+             )
+
+    assert :inet.getopts(sock, [:nodelay]) == {:ok, [nodelay: true]}
+    send(upstream, :go)
+    assert_receive {:result, ^r, {:complete, _, _}}, @io
+  end
+
   # ── no backup, or none that serves ──────────────────────────────────────
 
   test "R2: both refused: one failed outcome, two refusals, nothing written, no third launch",

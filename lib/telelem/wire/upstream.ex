@@ -128,7 +128,8 @@ defmodule Telelem.Wire.Upstream do
   deadline; each once. Legacy attempts and the `Limits` defaults are not
   affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
   any other key are refused: the destination, trust and transport options
-  come only from the target and the limits, and no Recorder runs.
+  come only from the target and the limits (plus a fixed `nodelay: true`),
+  and no Recorder runs.
   `:gate` is exactly `[target: t, deadline: d]`:
 
     * `t` is a `Telelem.Sandbox.VerifiedTarget` that
@@ -668,6 +669,9 @@ defmodule Telelem.Wire.Upstream do
 
   # ── connect / dispatch ──────────────────────────────────────────────────
 
+  # Both connects set `nodelay`: without it the kernel can hold the request until
+  # the upstream acknowledges the client's last handshake message, which a
+  # server with nothing to send delays by about 40 ms.
   defp connect(%{gate: %{target: t, deadline: d}} = s) do
     timeout = connect_clamp(s.limits.connect_timeout_ms, d, System.monotonic_time(:millisecond))
 
@@ -681,6 +685,7 @@ defmodule Telelem.Wire.Upstream do
           VerifiedTarget.tls_opts(t) ++
             [
               timeout: timeout,
+              nodelay: true,
               recbuf: s.limits.upstream_recbuf,
               buffer: s.limits.upstream_read_buffer
             ]
@@ -723,6 +728,7 @@ defmodule Telelem.Wire.Upstream do
             verify: :verify_peer,
             versions: [:"tlsv1.3", :"tlsv1.2"],
             timeout: s.limits.connect_timeout_ms,
+            nodelay: true,
             recbuf: s.limits.upstream_recbuf,
             # user-level read size of the TCP driver: caps one TCP read, so
             # (measured) one TLS delivery; hard_cap still enforces the bound
