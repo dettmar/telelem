@@ -114,6 +114,26 @@ defmodule Telelem.AdmissionModelTest do
        {:reserve, 2, 1, 1},
        {:settle, 1, 0},
        {:reserve, 2, 1, 5}
+     ]},
+    {"a removed grant keeps its units; its token, timer and usage find nothing",
+     %{slots: 2, units: 6, ttl: 5, keep: 1},
+     [
+       {:reserve, 0, 0, 3},
+       {:authorize, 0},
+       {:cancel, 0},
+       {:reserve, 1, 0, 1},
+       {:cancel, 1},
+       {:authorize, 0},
+       {:cancel, 0},
+       {:settle, 0, 3},
+       {:reconcile, 0, 3},
+       {:reserve, 2, 1, 4},
+       {:reserve, 0, 1, 2},
+       {:advance, 5},
+       :crash_authority,
+       {:reconcile, 1, 0},
+       {:authorize, 1},
+       {:kill_owner, 1}
      ]}
   ]
 
@@ -129,6 +149,18 @@ defmodule Telelem.AdmissionModelTest do
               cmds <- commands_gen(),
               max_runs: 300 do
       run_sequence!(config, cmds, dir)
+    end
+  end
+
+  # Few op ids and a small bound, so grants are removed and their op ids, tokens and
+  # timers are used again.
+  property "with a bounded number of finished grants, authority and model still agree",
+           %{tmp_dir: dir} do
+    check all config <- config_gen(),
+              keep <- integer(1..3),
+              cmds <- commands_gen(),
+              max_runs: 300 do
+      run_sequence!(Map.put(config, :keep, keep), cmds, dir)
     end
   end
 
@@ -257,6 +289,7 @@ defmodule Telelem.AdmissionModelTest do
          transport: {NoTransport, nil},
          clock: {ManualClock, ctx.clock},
          reserve_ttl: ctx.config.ttl,
+         keep_closed: Map.get(ctx.config, :keep, :infinity),
          max_restarts: 10_000,
          max_seconds: 1}
       )
@@ -416,7 +449,8 @@ defmodule Telelem.AdmissionModelTest do
       available_units: s.available_units,
       prior_instances: s.coverage.prior_instances,
       prior_exposure: s.coverage.prior_exposure,
-      states: Map.new(s.grants, fn {_, g} -> {g.op_id, g.state} end)
+      states: Map.new(s.grants, fn {_, g} -> {g.op_id, g.state} end),
+      folded: s.folded
     }
   end
 

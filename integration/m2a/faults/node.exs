@@ -124,7 +124,8 @@ defmodule Telelem.Integration.FaultNode do
 
   # ── Authority ───────────────────────────────────────────────────────────
 
-  # The current authority and every grant of this instance's life with its state.
+  # The current authority and every grant its ledger still keeps, with its state. `folded`
+  # counts the older finished grants that it no longer keeps.
   defp command("grants", node) do
     snap = Instance.snapshot(node.instance)
 
@@ -139,6 +140,7 @@ defmodule Telelem.Integration.FaultNode do
       :reserved_units,
       :encumbered_units,
       :spent_units,
+      :folded,
       :stale_rejections
     ]
 
@@ -160,7 +162,7 @@ defmodule Telelem.Integration.FaultNode do
     end
   end
 
-  # Offers every grant of an earlier incarnation to the current authority. A refusal
+  # Offers every kept grant of an earlier incarnation to the current authority. A refusal
   # changes only its `stale_rejections` count.
   defp command("old-grants", node) do
     snap = Instance.snapshot(node.instance)

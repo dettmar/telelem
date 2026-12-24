@@ -129,7 +129,8 @@ defmodule Telelem.Admission.Authority do
   `owner`, monitored, TTL armed) although the caller saw a timeout. The late
   reply is discarded. To learn the grant id, retry with the same `op_id`
   (`{:duplicate, grant_id}`); to give it up, `cancel/2` it or let `owner`
-  exit.
+  exit. If the instance bounds its finished grants (`keep_closed`), such a retry
+  is a new reservation once the first grant has finished and been removed.
   """
   @spec reserve(GenServer.server(), term(), pid(), pos_integer(), timeout()) :: result()
   def reserve(auth, op_id, owner, units, timeout) when is_pid(owner) and is_wait(timeout),
@@ -223,8 +224,10 @@ defmodule Telelem.Admission.Authority do
     table = Keyword.fetch!(opts, :table)
     meta = Directory.meta(table)
 
+    keep_closed = Map.get(meta, :keep_closed, :infinity)
+
     {ledger, fence} =
-      (Directory.ledger(table) || Ledger.new(meta.limits, meta.instance_id))
+      (Directory.ledger(table) || Ledger.new(meta.limits, meta.instance_id, keep_closed))
       |> Ledger.next_incarnation()
 
     # Commit the new incarnation (and the fence) before anything can observe it.

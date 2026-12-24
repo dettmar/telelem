@@ -40,7 +40,8 @@ defmodule RouteStore.DispatchBudgetTest do
 
     * Every request of the budget is a complete 200 under its own grant.
     * Each dispatched grant ends unresolved with its unit encumbered. Nothing is
-      settled, spent or refunded.
+      settled, spent or refunded. The ledger keeps the last 64 grants; the others are
+      in its `folded` totals, with their units.
     * The receipts store keeps its own bound: the last 1024 events, so the last 256
       receipts of four events, complete. Older receipts are not found. No event was
       dropped before it was retained.
@@ -69,6 +70,7 @@ defmodule RouteStore.DispatchBudgetTest do
   @token "synthetic-rehearsal-token-0001"
   # Written out here rather than read from the composition or the store.
   @budget 512
+  @kept_grants 64
   @retained 1_024
   @events_per_request 4
   @marker "data: [DONE]\n\n"
@@ -104,8 +106,12 @@ defmodule RouteStore.DispatchBudgetTest do
     assert %{incarnation: 1, limits: %{slots: 1, units: @budget}} = snap
     assert %{active: 0, reserved_units: 0, spent_units: 0} = snap
     assert %{encumbered_units: @budget, available_units: 0} = snap
-    assert Enum.sort(Map.keys(snap.grants)) == Enum.sort(gids)
+    assert length(Enum.uniq(gids)) == @budget
+    assert Enum.sort(Map.keys(snap.grants)) == Enum.sort(Enum.take(gids, -@kept_grants))
     assert Enum.all?(Map.values(snap.grants), &match?(%{state: :unresolved, units: 1}, &1))
+    folded = @budget - @kept_grants
+    assert %{unresolved: ^folded, unresolved_units: ^folded} = snap.folded
+    assert %{released: 0, settled: 0, settled_units: 0} = snap.folded
 
     evicted = @budget * @events_per_request - @retained
     kept = div(@retained, @events_per_request)

@@ -12,9 +12,9 @@ One command per line. The node answers each with one JSON object on one line, in
 
 | Command | Answer | Row |
 | --- | --- | --- |
-| `grants` | Current authority and incarnation, unit counts, and every grant (`INCARNATION.SEQUENCE`) with its state and owner | A1–A4 |
+| `grants` | Current authority and incarnation, unit counts, and every live grant and the newest 64 finished ones (`INCARNATION.SEQUENCE`) with state and owner. `folded` counts the older finished grants; their units stay in the unit counts | A1–A4 |
 | `kill-authority` | The killed pid, the reason in its `:DOWN`, the successor's pid and incarnation | A1–A4 |
-| `old-grants` | Offers every grant of an earlier incarnation to the current authority; `refused` is its reason, or `null` if it was accepted | A4 |
+| `old-grants` | Offers every listed grant of an earlier incarnation to the current authority; `refused` is its reason, or `null` if it was accepted | A4 |
 | `attach-observer` | Attaches the optional observer. There is none until then | A5 |
 | `observer` | How many observations of each kind it has received | A5, control |
 | `kill-observer` | The killed pid and the reason in its `:DOWN` | A5 |

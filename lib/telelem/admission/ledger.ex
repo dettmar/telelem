@@ -63,6 +63,31 @@ defmodule Telelem.Admission.Ledger do
   `{:error, :stale_incarnation}`, never `:duplicate`. `:duplicate` means the
   returned token is a live, usable grant in the current incarnation.
 
+  ## Finished grants and `keep_closed`
+
+  A grant that holds no slot any more (`:released`, `:unresolved` or
+  `:settled`) is *finished*. By default (`keep_closed: :infinity`) every one is
+  kept, so the ledger grows with each grant. With `keep_closed: n` (at least 1)
+  it keeps the `n` grants that finished last; an older one is removed and only
+  counted in `folded`, so the ledger holds at most `slots + n` grants. A grant
+  that is settled after it finished keeps its place in that order.
+
+  Removing a grant forgets which operation holds a unit, never how many are
+  held: it changes no counter and refunds nothing. `folded` has the number of
+  removed grants per final state, `unresolved_units` (part of
+  `encumbered_units`) and `settled_units` (part of `spent_units`).
+
+  For a removed grant:
+
+    * authorize, cancel, settle and expire return `:unknown_grant`, or
+      `:stale_incarnation` if the token is from an earlier incarnation
+    * reconcile returns `:unknown_grant`. Usage that arrives this late can no
+      longer be matched, so an unresolved grant's units stay encumbered for the
+      rest of the instance life
+    * `reserve/4` with its op id is **accepted as a new grant**. With a bounded
+      `keep_closed`, a caller must never reuse an op id, and a retry with the
+      same op id is idempotent only while the first grant is still kept
+
   ## Coverage (M1: deliberately volatile)
 
   The ledger lives only in memory and covers **one instance life**. It
@@ -87,7 +112,17 @@ defmodule Telelem.Admission.Ledger do
             active: 0,
             reserved_units: 0,
             encumbered_units: 0,
-            spent_units: 0
+            spent_units: 0,
+            keep_closed: :infinity,
+            # Ids of the finished grants in `grants`, oldest first. Unused with :infinity.
+            closed: :queue.new(),
+            folded: %{
+              released: 0,
+              unresolved: 0,
+              settled: 0,
+              unresolved_units: 0,
+              settled_units: 0
+            }
 
   @type instance_id :: binary()
   @type grant_id :: {instance_id(), non_neg_integer(), pos_integer()}
@@ -101,6 +136,14 @@ defmodule Telelem.Admission.Ledger do
           actual: non_neg_integer() | nil
         }
   @type limits :: %{slots: non_neg_integer(), units: non_neg_integer()}
+  @type keep_closed :: :infinity | pos_integer()
+  @type folded :: %{
+          released: non_neg_integer(),
+          unresolved: non_neg_integer(),
+          settled: non_neg_integer(),
+          unresolved_units: non_neg_integer(),
+          settled_units: non_neg_integer()
+        }
   @type t :: %__MODULE__{}
   @type result :: {:ok | :duplicate, grant_id(), t()} | {:error, term(), t()}
   @type fence :: %{released: [grant_id()], held: [grant_id()]}
@@ -111,11 +154,17 @@ defmodule Telelem.Admission.Ledger do
   @spec new_instance_id() :: instance_id()
   def new_instance_id, do: :crypto.strong_rand_bytes(16)
 
-  @spec new(limits(), instance_id()) :: t()
-  def new(%{slots: slots, units: units} = limits, instance_id)
+  @doc "An empty ledger. `keep_closed` bounds the finished grants it keeps (see moduledoc)."
+  @spec new(limits(), instance_id(), keep_closed()) :: t()
+  def new(%{slots: slots, units: units} = limits, instance_id, keep_closed \\ :infinity)
       when is_integer(slots) and slots >= 0 and is_integer(units) and units >= 0 and
-             is_binary(instance_id) and byte_size(instance_id) >= 16 do
-    %__MODULE__{limits: Map.take(limits, [:slots, :units]), instance_id: instance_id}
+             is_binary(instance_id) and byte_size(instance_id) >= 16 and
+             (keep_closed == :infinity or (is_integer(keep_closed) and keep_closed >= 1)) do
+    %__MODULE__{
+      limits: Map.take(limits, [:slots, :units]),
+      instance_id: instance_id,
+      keep_closed: keep_closed
+    }
   end
 
   @doc """
@@ -140,7 +189,8 @@ defmodule Telelem.Admission.Ledger do
   end
 
   @doc """
-  All-or-none reservation of one slot plus `units`, idempotent by `op_id`.
+  All-or-none reservation of one slot plus `units`, idempotent by `op_id`
+  (with a bounded `keep_closed`, only while that op's grant is kept).
 
   For an op id that is already known:
 
@@ -282,11 +332,16 @@ defmodule Telelem.Admission.Ledger do
       encumbered_units: l.encumbered_units,
       spent_units: l.spent_units,
       available_units: available_units(l),
-      grants: l.grants
+      grants: l.grants,
+      folded: l.folded
     }
   end
 
-  @doc "Recompute the cached counters from the grants. Self-check only; the test model does not use it."
+  @doc """
+  Recompute the cached counters from the grants and the `folded` totals, and
+  check that every grant ever issued is in exactly one of the two. Self-check
+  only; the test model does not use it.
+  """
   @spec consistent?(t()) :: boolean()
   def consistent?(l) do
     gs = Map.values(l.grants)
@@ -297,12 +352,25 @@ defmodule Telelem.Admission.Ledger do
 
     l.active == Enum.count(gs, &live?/1) and
       l.reserved_units == sum.([:reserved], & &1.units) and
-      l.encumbered_units == sum.([:dispatched, :unresolved], & &1.units) and
-      l.spent_units == sum.([:settled], & &1.actual) and
-      map_size(l.ops) == map_size(l.grants)
+      l.encumbered_units ==
+        sum.([:dispatched, :unresolved], & &1.units) + l.folded.unresolved_units and
+      l.spent_units == sum.([:settled], & &1.actual) + l.folded.settled_units and
+      map_size(l.ops) == map_size(l.grants) and
+      l.seq ==
+        map_size(l.grants) + l.folded.released + l.folded.unresolved + l.folded.settled and
+      closed_consistent?(l, gs)
   end
 
   # -- internals -------------------------------------------------------------
+
+  defp closed_consistent?(%{keep_closed: :infinity} = l, _gs), do: :queue.is_empty(l.closed)
+
+  defp closed_consistent?(l, gs) do
+    finished = for g <- gs, not live?(g), do: g.id
+
+    length(finished) <= l.keep_closed and
+      Enum.sort(:queue.to_list(l.closed)) == Enum.sort(finished)
+  end
 
   defp with_current(l, gid, fun) do
     case token(l, gid) do
@@ -376,8 +444,42 @@ defmodule Telelem.Admission.Ledger do
         encumbered_units: l.encumbered_units - enc(from, u) + enc(to, u)
     }
 
-    %{l | grants: Map.put(l.grants, g.id, %{g | state: to})}
+    l = %{l | grants: Map.put(l.grants, g.id, %{g | state: to})}
+    if live(from) == 1 and live(to) == 0, do: finished(l, g.id), else: l
   end
+
+  # A grant enters the queue once, when it frees its slot. That adds at most one grant
+  # over the bound, so removing the oldest one restores it. The newest always stays.
+  defp finished(%{keep_closed: :infinity} = l, _gid), do: l
+
+  defp finished(l, gid) do
+    l = %{l | closed: :queue.in(gid, l.closed)}
+    # Every kept grant is either live (counted in `active`) or in the queue.
+    if map_size(l.grants) - l.active > l.keep_closed, do: fold_oldest(l), else: l
+  end
+
+  # Moves the oldest finished grant into the totals. The counters stay as they are: its
+  # units remain encumbered or spent.
+  defp fold_oldest(l) do
+    {{:value, gid}, closed} = :queue.out(l.closed)
+    {g, grants} = Map.pop!(l.grants, gid)
+
+    %{
+      l
+      | closed: closed,
+        grants: grants,
+        ops: Map.delete(l.ops, g.op_id),
+        folded: fold(l.folded, g)
+    }
+  end
+
+  defp fold(f, %{state: :released}), do: %{f | released: f.released + 1}
+
+  defp fold(f, %{state: :unresolved, units: u}),
+    do: %{f | unresolved: f.unresolved + 1, unresolved_units: f.unresolved_units + u}
+
+  defp fold(f, %{state: :settled, actual: a}),
+    do: %{f | settled: f.settled + 1, settled_units: f.settled_units + a}
 
   defp live(s) when s in @live, do: 1
   defp live(_), do: 0
