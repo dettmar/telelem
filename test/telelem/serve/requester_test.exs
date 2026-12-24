@@ -684,6 +684,55 @@ defmodule Telelem.Serve.RequesterTest do
     assert ev.upstream == :not_observed
   end
 
+  test "a complete stream waits for its owner's exit, at most 100 ms, and is complete either way",
+       ctx do
+    complete = fn c, res ->
+      assert {:complete, %{terminal: :written, outcome: :done, cancel: :not_submitted}, _} = res
+      safe!(res)
+      # Nothing of the wait is left behind.
+      assert {:monitors, []} = Process.info(c.req, :monitors)
+      att = c.att
+      refute Enum.any?(mailbox(c.req), &match?({:DOWN, _, :process, ^att, _}, &1))
+    end
+
+    # It was gone before the wait.
+    c = start!(ctx, 5_000)
+    serve!(c, writer(self(), true))
+    elect!(c)
+    finish(c, :term)
+    reply(assert_writer!({:header, @rid}), :ok)
+    marker = assert_writer!({:chunk, @marker})
+    assert_receive {:finish, :ok}, @t
+    ref = Process.monitor(c.att)
+    Process.exit(c.att, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, _}, @t
+    reply(marker, :ok)
+    assert_receive {:result, _, res}, @t
+    complete.(c, res)
+
+    # It never exits: the bound ends the wait, and the owner is left alone.
+    c = start!(ctx, 5_000)
+    started = now()
+    serve!(c, writer(self()))
+    elect!(c)
+    finish(c, :term)
+    assert_receive {:result, _, res}, @t
+    assert now() - started >= 100
+    assert Process.alive?(c.att)
+    complete.(c, res)
+
+    # It exits right after its finish, as the real owner does: the result comes after that.
+    c = start!(ctx, 5_000)
+    serve!(c, writer(self()))
+    elect!(c)
+    {h, d} = {c.h, c.d}
+    end_it = fn -> Handoff.finish(h, :term, @marker, deadline: d) && exit(:shutdown) end
+    send(c.att, {:call, end_it})
+    assert_receive {:result, _, res}, @t
+    refute Process.alive?(c.att)
+    complete.(c, res)
+  end
+
   test "stream wait expires at D + grace: one cancel, no write; coordinator death before an outcome: no cancel",
        ctx do
     c = start!(ctx, 200)

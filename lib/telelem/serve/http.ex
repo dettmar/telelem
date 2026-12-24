@@ -358,7 +358,8 @@ defmodule Telelem.Serve.HTTP do
 
   Every response this module starts has its own exact header list
   (replacing whatever earlier plugs set), no `before_send` hooks and no
-  response cookies, and `connection: close`. Only the stream response and a
+  response cookies. All but the stream have `connection: close` ("Connection
+  reuse" below). Only the stream response and a
   failed request (both below) carry a request id header; no fixed response
   carries a request id, and a receipt read carries only the requested one, in
   its body.
@@ -390,7 +391,7 @@ defmodule Telelem.Serve.HTTP do
       sent: no body, other header or reason phrase.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
-      does not compress it), `connection: close` and exactly one
+      does not compress it) and exactly one
       `x-telelem-rid` whose value is the `request_id` Requester hands the
       writer (the `Telelem.Serve.Primary.Handle`'s gateway-generated id, the
       receipt lookup key), checked with `Telelem.Sandbox.Id.valid?/1` before
@@ -402,15 +403,16 @@ defmodule Telelem.Serve.HTTP do
 
   From the disposition:
 
-    * `{:complete, evidence, _}` returns the slot's latest conn normally, and
-      only if it is consistent: evidence `header: :ok` and `terminal:
+    * `{:complete, evidence, _}` ends the body and returns the slot's latest
+      conn normally, and only if it is consistent: evidence `header: :ok` and `terminal:
       :written`; `evidence.chunks` a nonnegative integer; the body was read
       once; every invoked writer call succeeded, exactly `evidence.chunks +
       2` of them (header, data chunks, marker); the latest conn is in state
       `:chunked` with status 200, with the request's adapter module and
-      owner. This module writes no empty
-      chunk; returning the chunked conn lets the server end it (Bandit's
-      `commit_response!` writes the terminator).
+      owner. This module then writes the last (empty) chunk itself, once, and
+      returns the conn as `:sent`, so the server writes nothing more. Left to
+      Bandit, a failed last chunk would be ignored and the connection kept. Here
+      it is an **abort**.
     * `{:no_write, why, evidence, _}` with no writer call invoked: one answer
       chosen from the log-safe `why` and `evidence` only. It is a failed request
       (above) if the evidence has a request id, unless the coordinator was
@@ -447,6 +449,34 @@ defmodule Telelem.Serve.HTTP do
   in the tests); per its source the HTTP/1 handler then closes the
   connection (not exercised: no socket here). Nothing is retried or written
   a second time.
+
+  ## Connection reuse
+
+  The client's connection is kept only after a complete stream: the `:complete`
+  case above, last chunk included. The stream's headers then say nothing about
+  the connection, which in HTTP/1.1 means that it stays open. Every other ending
+  closes it: `connection: close` on every other response, and an abort. The
+  server closes it too if the client asked for that, and at its own limits
+  (`Telelem.Serve.ListenerSpec`).
+
+    * **Framing.** On a kept connection exactly the announced `content-length`
+      was read, so the next byte is the first of the next request. An early
+      refusal may leave body bytes unread; closing is what keeps them from
+      being read as a request.
+    * **Requests sent ahead** wait and are answered in order, one at a time. If
+      the one before them does not end as above, they are never started.
+    * **Nothing carries over.** Every request on the connection passes all of
+      the checks above again, its own `authorization` included, and gets its own
+      id, coordinator and authority. The slot is deleted before the response
+      ends. Messages that a request left in the connection process name its own
+      processes and references, so a later request's receives do not match them.
+      Bandit drops them when it next waits for a request, and clears the process
+      dictionary after each one.
+    * **The attempt's slot** is freed when its owner process has exited.
+      `Telelem.Serve.Requester` waits for that, at most 100 ms, before it returns
+      `:complete`, so before the last chunk. A client that sends its next request
+      at once then normally finds the slot free. If it does not, and all others
+      are taken, that request gets the usual 503 and a close.
 
   ## Not covered
 
@@ -558,8 +588,7 @@ defmodule Telelem.Serve.HTTP do
 
   @stream_headers [
     {"content-type", "text/event-stream; charset=utf-8"},
-    {"cache-control", "no-cache, no-transform"},
-    {"connection", "close"}
+    {"cache-control", "no-cache, no-transform"}
   ]
 
   @forbidden [:permission_denied, :mode_mismatch, :target_denied]
@@ -1097,7 +1126,7 @@ defmodule Telelem.Serve.HTTP do
   defp finish(_result, slot) when not is_map(slot), do: abort!()
 
   defp finish({:returned, {:complete, ev, _private}}, slot) do
-    if complete?(ev, slot), do: slot.conn, else: abort!()
+    if complete?(ev, slot), do: end_stream(slot.conn), else: abort!()
   end
 
   defp finish({:returned, {:aborted, _why, _ev, _private}}, _slot), do: abort!()
@@ -1124,6 +1153,15 @@ defmodule Telelem.Serve.HTTP do
     do: c.owner === owner
 
   defp chunked_conn?(_conn, _mod, _owner), do: false
+
+  # The last chunk, through the adapter itself: `Plug.Conn.chunk/2` never passes an
+  # empty one on, and Bandit keeps the connection even if its own write of it fails.
+  defp end_stream(%Plug.Conn{adapter: {mod, payload}} = conn) do
+    case contained(fn -> mod.chunk(payload, "") end) do
+      {:returned, {:ok, _body, payload}} -> %{conn | adapter: {mod, payload}, state: :sent}
+      _ -> abort!()
+    end
+  end
 
   # See "Failed request" in the moduledoc.
   defp failed(conn, why, ev) do

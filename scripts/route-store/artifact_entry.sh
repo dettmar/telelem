@@ -58,7 +58,8 @@
 # PID (the container's PID 1), holding the locked descriptor. erl boots the artifact in
 # embedded mode, so only the artifact's code runs; RouteStore.Foreground (in the
 # artifact) does the in-VM gates before any FileStore call. There is no compiler,
-# elixir or Mix here.
+# elixir or Mix here. The +sbwt flags stop idle scheduler threads (normal, dirty CPU and
+# dirty I/O) from spinning before they sleep; they are part of the argv that the VM checks.
 #
 # Trust: a read-only bind does not freeze the host's bytes. The host directory that
 # holds the artifact (and BOOT_DIR) must be trusted, stable staging that nothing
@@ -123,6 +124,7 @@ R=$A/rt/releases/0.1.0
 rs_stdout_sink /dev/null || boot_refuse entry_stdout_unexpected
 rs_stderr_sink /dev/null || boot_refuse entry_stderr_unexpected
 exec /opt/lock/with-route-store-lock /sbx/store -- \
-  /usr/local/lib/erlang/bin/erl -mode embedded -boot_var TELELEM "$A/rt" -noinput \
+  /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \
+  -mode embedded -boot_var TELELEM "$A/rt" -noinput \
   -boot "$R/telelem" -config "$R/sys.config" \
   -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit"

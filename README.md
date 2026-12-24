@@ -92,7 +92,7 @@ The [contracts](docs/m2a-contracts.md) have the exact rules.
 
 - **Synthetic use only.** Do not use real provider keys or real data, and do not expose the gateway to a network.
 - **Small scope.** One machine, one route, two deployments of the same protocol, streaming answers only.
-- **Fixed ceilings.** At most 128 upstream attempts at once, and 1,000,000 dispatches per start. A refused connection does not count as a dispatch. When the dispatches are used up, the gateway answers 503 until it is restarted.
+- **Fixed ceilings.** At most 128 upstream attempts at once, and 1,000,000 dispatches per start. A refused connection does not count as a dispatch. When the dispatches are used up, the gateway answers 503 until it is restarted. At most 512 client connections are open at once; further clients wait.
 - **No usage or cost figures.** Receipts always report usage as `unknown`.
 - **No license yet.** You can read the code, but no permission to reuse it has been granted.
 

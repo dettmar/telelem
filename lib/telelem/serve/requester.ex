@@ -249,6 +249,15 @@ defmodule Telelem.Serve.Requester do
   be lost (`{:error, :unconfirmed}`) after `{:done, _}` was sent: that
   `{:done, _}` is still observed and decides `:complete`.
 
+  **The attempt's slot.** Before it returns `:complete`, the requester waits at
+  most 100 ms for the elected owner to exit, which is what frees the attempt's
+  slot. The caller ends the response after that, so a client that sends its next
+  request at once does not find its own slot still taken. The owner needs nothing
+  from the requester by then, and the wait decides nothing: the result is the same
+  `:complete` if the owner exits, was already gone or takes longer. The admission
+  authority sees the same exit through its own monitor. Nothing orders that signal
+  before this one, so this makes a needless refusal unlikely, not impossible.
+
   Bounds are monotonic clock checks and receive timeouts, not real-time
   guarantees: a writer call already started cannot be interrupted, so a
   blocking writer delays every bound here, and no overall wall-clock bound
@@ -269,6 +278,8 @@ defmodule Telelem.Serve.Requester do
   @serve_opt_keys [:stream_grace_ms, :observe_ms]
   @default_grace 1_000
   @max_grace 60_000
+  # The longest wait for the elected owner's exit before `:complete`.
+  @release_ms 100
   # The longest timeout `receive ... after` accepts.
   @max_wait 4_294_967_295
 
@@ -636,9 +647,12 @@ defmodule Telelem.Serve.Requester do
       {@tag, ^h, {:done, _} = outcome} ->
         s = observed(s, outcome)
 
-        if why == nil and s.ev.terminal == :written,
-          do: {:complete, s.ev, s.pv},
-          else: ended(s, {:outcome, s.ev.outcome})
+        if why == nil and s.ev.terminal == :written do
+          await_release(s)
+          {:complete, s.ev, s.pv}
+        else
+          ended(s, {:outcome, s.ev.outcome})
+        end
 
       {@tag, ^h, {kind, _} = outcome} when kind in [:incomplete, :failed] ->
         s = observed(s, outcome)
@@ -649,6 +663,20 @@ defmodule Telelem.Serve.Requester do
     after
       s.observe_ms -> ended(s, why || :outcome_not_observed)
     end
+  end
+
+  # See "The attempt's slot" in the moduledoc. The outcome is already decided, and
+  # nothing here can change it.
+  defp await_release(s) do
+    mon = Process.monitor(elected_owner(s))
+
+    receive do
+      {:DOWN, ^mon, :process, _, _} -> :ok
+    after
+      @release_ms -> :ok
+    end
+
+    Process.demonitor(mon, [:flush])
   end
 
   # ── Writer calls (contained) ────────────────────────────────────────────

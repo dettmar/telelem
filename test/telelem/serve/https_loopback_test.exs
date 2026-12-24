@@ -117,7 +117,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   Accepted teardown (test-only, Linux `/proc`): the child (`:accepted` mode)
   binds a one-shot listener as in the permit tests, but with a fixture-only
   plug (`HTTPSLoopbackChild.Fixed`, one fixed length-delimited `GET`
-  response) and `max_requests` 2 instead of the policy's 1, so a completed
+  response), which asks for no close, so a completed
   response leaves the connection open; the test pins exactly that options
   difference. Over one verified TLS 1.3 / ALPN `http/1.1` connection this
   test sends one fixed `GET` and reads the whole response by its
@@ -155,7 +155,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   one still-open accepted connection after a complete response (not whether
   its handler was idle or re-armed, not with a request in flight,
   several connections, a connection still in the listen backlog, or
-  `Telelem.Serve.HTTP` and the `max_requests: 1` policy), which process
+  `Telelem.Serve.HTTP`), which process
   closed which socket or in what order during that stop, the exit of any
   other process (Bandit or
   Thousand Island supervisor, acceptor, a process that received the socket),
@@ -422,18 +422,13 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
   end
 
   test "accepted teardown: the ordinary stop of a one-shot listener closes its still-open accepted TLS connection after a complete response, and both sockets in the still-live child BEAM" do
-    # The fixture options are the permit options with only the plug and the
-    # request cap replaced; TLS, transport and timeouts are unchanged.
+    # The fixture options are the permit options with only the plug replaced;
+    # TLS, transport, request cap and timeouts are unchanged.
     accepted = Child.accepted_options()
     permit = Child.permit_options(0)
 
-    assert Keyword.drop(accepted, [:plug, :http_1_options]) ==
-             Keyword.drop(permit, [:plug, :http_1_options])
-
+    assert Keyword.delete(accepted, :plug) == Keyword.delete(permit, :plug)
     assert Keyword.fetch!(accepted, :plug) == {Child.Fixed, Child.path()}
-
-    assert Keyword.fetch!(accepted, :http_1_options) ==
-             Keyword.replace!(Keyword.fetch!(permit, :http_1_options), :max_requests, 2)
 
     port = open_child(:accepted, [:eof])
     calls = "listen calls wrapper 1 transport 1 ssl 1"
