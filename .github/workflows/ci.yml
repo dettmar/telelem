@@ -4,7 +4,8 @@
 # scripts/mix. TELELEM_RUNNER=docker turns off the local-mix fallback. Only
 # scripts/setup (image build + `deps.get --check-locked`) and `uv sync --locked`
 # use the network. After that, Mix runs with `--network none`, or with
-# `--network host` for the loopback M1 fixture. No secrets or provider
+# `--network host` for the loopback M1 fixture. The sdk job builds the artifact
+# offline and starts it in a container without a network. No secrets or provider
 # credentials are referenced anywhere in this workflow.
 #
 # Action pins (verified upstream on 2026-11-24: tag -> commit, GitHub-verified signature):
@@ -175,3 +176,26 @@ jobs:
           result="$(grep -E '^Result: ' "$log" | tail -n 1)"
           echo "$result"
           [[ "$result" =~ ^Result:\ [1-9][0-9]*\ passed(\ \([^\)]*\))?$ ]] || { echo "::error::M1 cases skipped, excluded, invalid or failed"; exit 1; }
+
+  sdk:
+    name: integration/sdk/run (real SDK, built gateway)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          enable-cache: false
+      - name: Require a Docker daemon (no local-mix fallback)
+        run: docker info --format 'docker {{.ServerVersion}}'
+      - name: "[online] scripts/setup and uv sync --locked"
+        run: |
+          scripts/setup
+          (cd fixtures/wire && uv sync --locked)
+      - name: integration/sdk/run (offline; a check that fails or does not run fails the job)
+        run: integration/sdk/run
