@@ -472,10 +472,11 @@ defmodule Telelem.Serve.HTTP do
       processes and references, so a later request's receives do not match them.
       Bandit drops them when it next waits for a request, and clears the process
       dictionary after each one.
-    * **The attempt's slot** is freed when its owner process has exited, which
-      can be just after the client has the last chunk. A client that sends its
-      next request at once can therefore still count twice for a moment. If all
-      other slots are taken, that request gets the usual 503 and a close.
+    * **The attempt's slot** is freed when its owner process has exited.
+      `Telelem.Serve.Requester` waits for that, at most 100 ms, before it returns
+      `:complete`, so before the last chunk. A client that sends its next request
+      at once then normally finds the slot free. If it does not, and all others
+      are taken, that request gets the usual 503 and a close.
 
   ## Not covered
 

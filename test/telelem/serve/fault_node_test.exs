@@ -374,18 +374,20 @@ defmodule Telelem.Serve.FaultNodeTest do
     stop_node(node)
   end
 
-  test "128 kept clients at full speed: each answer is its own or a 503, and every slot returns",
+  test "128 kept clients at full speed: each answer is its own, needless 503s are rare, every slot returns",
        %{tmp_dir: tmp} do
     node = start_node(tmp)
 
     results =
       1..128
-      |> Task.async_stream(&busy_client(node, &1, 5), max_concurrency: 128, timeout: 60_000)
+      |> Task.async_stream(&busy_client(node, &1, 20), max_concurrency: 128, timeout: 60_000)
       |> Enum.flat_map(fn {:ok, results} -> results end)
 
-    # A slot is freed just after its answer, so a few requests can find none free. How many
-    # depends on the machine, so no number is expected here.
+    # There are as many slots as clients. The gateway waits for the slot before it ends a
+    # stream, but nothing guarantees the order, so a 503 is allowed. Without that wait they
+    # were 6 to 7 % here.
     served = Enum.count(results, &(&1 == :served))
+    assert length(results) - served <= div(length(results), 100)
 
     assert %{"active" => 0} = settled(node)
     kept!(node, connect(node), "after")

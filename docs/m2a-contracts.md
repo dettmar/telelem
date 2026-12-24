@@ -56,7 +56,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 - One connection carries at most 1,000 requests. The last answer says `Connection: close`.
 - The gateway closes a connection that waits 15 seconds for its next request. A client can send a request just as that happens; that request was not started. Clients should drop idle connections sooner.
 - At most 512 client connections are open, in four groups of 128. A new client whose group is full waits, before its TLS handshake, until that group has room, even if another group has some.
-- A slot is free again just after the answer that used it. A client that sends its next request at once can find its own slot still taken. If all other slots are taken too, that request gets the usual 503 and a close. This needs about 128 busy clients.
+- The gateway holds back the final chunk of a completed answer until its attempt has ended and freed its slot, but never longer than 100 ms. The answer, `[DONE]` included, has been sent by then, and the outcome is already decided: a slow end changes neither. So a client that sends its next request at once normally finds a slot. This is not a guarantee, above all if the attempt took longer to end: with all other slots taken, that request gets the usual 503 and a close.
 
 The connection to the upstream is not reused: each attempt opens its own.
 
