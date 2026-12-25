@@ -36,17 +36,48 @@ defmodule Telelem.WireSSETest do
 
   test "classifies heartbeat, preamble, semantic, done and error events" do
     assert SSE.classify(": keep-alive\n\n") == :comment
+    assert SSE.classify("\n: after an extra blank line\n\n") == :comment
+    assert SSE.classify("\n\n") == :unsupported
     assert SSE.classify(ev(delta(%{"role" => "assistant", "content" => ""}))) == :preamble
     assert SSE.classify(ev(delta(%{"role" => "assistant", "content" => nil}))) == :preamble
     assert SSE.classify(ev(delta(%{"content" => "x"}))) == :semantic
 
     tool = %{"tool_calls" => [%{"index" => 0, "function" => %{"arguments" => "{\"ci"}}]}
     assert SSE.classify(ev(delta(tool))) == :semantic
+    assert SSE.classify(ev(delta(%{"function_call" => %{"arguments" => "{"}}))) == :semantic
     assert SSE.classify(ev(delta(%{}, "stop"))) == :semantic
     assert SSE.classify(ev(%{"choices" => [], "usage" => %{"total_tokens" => 1}})) == :semantic
     assert SSE.classify(ev(%{"error" => %{"message" => "boom"}})) == :error_event
     assert SSE.classify("data: [DONE]\n\n") == :done
     assert SSE.classify("data: not json\n\n") == :unsupported
+  end
+
+  test "reasoning counts as output only as a non-empty string or list" do
+    for field <- ~w(reasoning reasoning_content reasoning_details) do
+      assert SSE.classify(ev(delta(%{field => "hm"}))) == :semantic
+      assert SSE.classify(ev(delta(%{field => [%{"text" => "hm"}]}))) == :semantic
+
+      for v <- [nil, "", [], %{}, false, true, 0] do
+        assert SSE.classify(ev(delta(%{"role" => "assistant", field => v}))) == :preamble
+      end
+    end
+
+    assert SSE.classify(ev(delta(%{"unknown" => "hm"}))) == :preamble
+  end
+
+  test "comment lines are ignored next to data; other fields are not accepted" do
+    chunk = ev(delta(%{"content" => "a"}, "stop"))
+    assert SSE.classify(": c\n" <> chunk) == :semantic
+    assert SSE.finish_reasons(": c\n" <> chunk) == ["stop"]
+    assert SSE.classify("data: {\r\n: c\r\ndata: }\r\n\r\n") == :preamble
+    assert SSE.classify(": c\ndata: {\"error\":\"x\"}\n\n") == :error_event
+    assert SSE.classify(": c\ndata: not json\n\n") == :unsupported
+
+    for line <- ["event: message", "id: 1", "retry: 1"] do
+      assert SSE.classify(line <> "\n" <> chunk) == :unsupported
+      assert SSE.classify(": c\n" <> line <> "\n" <> chunk) == :unsupported
+      assert SSE.classify(line <> "\n\n") == :unsupported
+    end
   end
 
   test "the success sentinel must be exact; SDK-terminal look-alikes are flagged, not accepted" do
@@ -59,7 +90,8 @@ defmodule Telelem.WireSSETest do
     assert SSE.classify("data: [DONE]\ndata: more\n\n") == :bad_sentinel
     assert SSE.classify("data:  [DONE]\n\n") == :unsupported
     assert SSE.classify("event: done\ndata: [DONE]\n\n") == :unsupported
-    assert SSE.classify(": hb\ndata: [DONE]\n\n") == :unsupported
+    assert SSE.classify(": hb\ndata: [DONE]\n\n") == :done
+    assert SSE.classify(": hb\ndata: [DONE]x\n\n") == :bad_sentinel
   end
 
   test "error events follow the SDK's truthiness test; finish reasons are extracted" do

@@ -62,7 +62,8 @@ defmodule Telelem.Wire.Upstream do
       `{:error, :unconfirmed}` the attempt ends `:finish_unconfirmed` and
       never retries), and only if:
       the attempt was released, every earlier event was transferred, a
-      `finish_reason` in `#{inspect(["stop", "tool_calls", "length"])}` was seen (and no other), no
+      `finish_reason` that OpenAI documents for chat completions (`stop`, `length`,
+      `tool_calls`, `content_filter`, `function_call`) was seen (and no other), no
       error event and no protocol violation. Otherwise the held `[DONE]` is
       dropped and the attempt ends without `finish`: the coordinator reports
       `incomplete` (after commit) or `failed`. The upstream's own finish
@@ -72,9 +73,15 @@ defmodule Telelem.Wire.Upstream do
       grammar, or any non-comment event after `[DONE]` is a protocol
       violation. It is not forwarded, reading stops, and earlier complete
       events are still flushed.
+    * **The first output starts the response**: text, reasoning, a tool call, a
+      refusal, a finish reason or usage (`:semantic`). The attempt then becomes
+      `ready` and forwards what it holds. Reasoning must count: a model can send
+      more of it before its text than `high_water`, and a reader that holds all
+      of that stops reading for good. It opens no way to a second request: a
+      backup is decided by a refused connect, before the request is sent.
     * A top-level error event stops reading. If the attempt already holds
-      content it is released and the error event is forwarded (the SDK raises
-      `APIError`), then it ends `incomplete`. An error before any content
+      output it is released and the error event is forwarded (the SDK raises
+      `APIError`), then it ends `incomplete`. An error before any output
       fails the attempt before commit and nothing is forwarded.
     * A clean HTTP end without `[DONE]`, a reset or an overflow ends the
       attempt without `finish`.
@@ -1096,7 +1103,9 @@ defmodule Telelem.Wire.Upstream do
   defp response({:done, ref}, %{ref: ref, ended: nil} = s), do: %{s | ended: :done}
   defp response(_other, s), do: s
 
-  @supported_finish ["stop", "tool_calls", "length"]
+  # Every value OpenAI documents. Each says why the model stopped, not that the
+  # stream is damaged; the client gets it unchanged.
+  @supported_finish ["stop", "length", "tool_calls", "content_filter", "function_call"]
 
   defp enqueue({kind, ev}, s) do
     s = %{s | stats: %{s.stats | events_in: s.stats.events_in + 1}}
@@ -1158,11 +1167,7 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp error_message(ev) do
-    ev
-    |> String.replace_prefix("data: ", "")
-    |> String.trim()
-    |> JSON.decode()
-    |> case do
+    case JSON.decode(SSE.data(ev)) do
       {:ok, %{"error" => %{"message" => m}}} when is_binary(m) -> String.slice(m, 0, 200)
       _ -> :unparsed
     end

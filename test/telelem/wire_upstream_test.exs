@@ -163,6 +163,9 @@ defmodule Telelem.WireUpstreamTest do
         JSON.encode!(%{"choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => reason}]}) <>
         "\n\n"
 
+  defp delta_ev(delta),
+    do: "data: " <> JSON.encode!(%{"choices" => [%{"index" => 0, "delta" => delta}]}) <> "\n\n"
+
   defp event(i, pad \\ 300) do
     payload = %{
       "choices" => [
@@ -253,6 +256,41 @@ defmodule Telelem.WireUpstreamTest do
     upstream!()
     assert [sock] = sockets_to(ctx.port)
     assert :inet.getopts(sock, [:nodelay]) == {:ok, [nodelay: true]}
+  end
+
+  test "reasoning is forwarded as it arrives, before any text, within the same bounds", ctx do
+    for {field, value} <- [
+          {"reasoning_content", &"#{&1}"},
+          {"reasoning", &"#{&1}"},
+          {"reasoning_details", &[%{"type" => "reasoning.text", "text" => &1}]}
+        ] do
+      a = start(ctx)
+      h = a.h
+      up = upstream!()
+      ev = &delta_ev(%{field => value.("#{&1}:" <> String.duplicate("r", 300))})
+
+      # The first one reaches the requester while the upstream has sent nothing else.
+      first = ev.(1)
+      push(up, first)
+      assert_receive {@tag_h, ^h, {:data, ^first}}, 2_000, field
+
+      # Without credit the reader stops at high_water, as it does for text.
+      rest = for i <- 2..20, do: ev.(i)
+      for e <- rest, do: push(up, e)
+      assert eventually(fn -> probe(a.pid).paused end), field
+      s = probe(a.pid)
+      assert s.retained >= a.limits.high_water and s.retained <= a.limits.hard_cap
+      assert s.in_flight <= a.limits.window
+
+      # With credit: all of it, in order, still before any text.
+      send(a.pid, {:telelem_wire_credit, h, 1_000_000})
+      for e <- rest, do: assert_receive({@tag_h, ^h, {:data, ^e}}, 2_000, field)
+
+      for e <- [event(1), @stop, @done], do: push(up, e)
+      send(up, :finish)
+      {msgs, _} = collect(h)
+      assert {:done, {:upstream_done, "stop"}} in msgs
+    end
   end
 
   test "cancel while paused for credit closes the TLS socket within the cleanup timeout", ctx do
@@ -423,7 +461,7 @@ defmodule Telelem.WireUpstreamTest do
     assert r.outcome == {:done, {:upstream_done, "stop"}}
     assert List.last(r.data) == @done
 
-    for reason <- ["tool_calls", "length"] do
+    for reason <- ["tool_calls", "length", "content_filter", "function_call"] do
       r = run_script(ctx, [event(1), finish_ev(reason), @done, :finish])
       assert r.outcome == {:done, {:upstream_done, reason}}
       assert r.data == [event(1), finish_ev(reason), @done]
@@ -453,8 +491,6 @@ defmodule Telelem.WireUpstreamTest do
            {:protocol_violation, {:bad_sentinel, 15}}},
           {[event(1), @stop, "data:[DONE]x\n\n", :finish],
            {:protocol_violation, {:bad_sentinel, 14}}},
-          {[event(1), finish_ev("content_filter"), @done, :finish],
-           {:unsupported_finish_reason, "content_filter"}},
           {[event(1), finish_ev("max_tokens"), @done, :finish],
            {:unsupported_finish_reason, "max_tokens"}},
           # One supported reason does not cover for another that is not.
@@ -471,7 +507,14 @@ defmodule Telelem.WireUpstreamTest do
              {:after_end, @stop},
              {:after_end, @done},
              :finish
-           ], {:protocol_violation, {:unsupported, 19}}}
+           ], {:protocol_violation, {:unsupported, 19}}},
+          # A comment line hides nothing: these are judged by their data.
+          {[event(1), @stop, ": c\ndata: [DONE]x\n\n", :finish],
+           {:protocol_violation, {:bad_sentinel, 19}}},
+          {[event(1), @stop, @done, ": c\n" <> event(2), :finish],
+           {:protocol_violation, {:event_after_done, :semantic}}},
+          {[event(1), ": c\n" <> finish_ev("other"), @done, :finish],
+           {:unsupported_finish_reason, "other"}}
         ] do
       r = run_script(ctx, steps)
       assert {:incomplete, _} = r.outcome, inspect(steps)
@@ -479,6 +522,38 @@ defmodule Telelem.WireUpstreamTest do
       refute Enum.any?(r.data, &String.starts_with?(&1, "data: [DONE]")), inspect(steps)
       refute Enum.any?(r.data, &String.starts_with?(&1, "data:[DONE]"))
     end
+  end
+
+  test "comment lines inside an event are passed on with it and change nothing", ctx do
+    steps = [": c\n" <> event(1), ": c\n: d\n" <> @stop, "data: [DONE]\n: c\n\n"]
+    r = run_script(ctx, steps ++ [:finish])
+    assert r.outcome == {:done, {:upstream_done, "stop"}}
+    assert r.data == steps
+
+    err = ": c\ndata: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
+    r = run_script(ctx, [err, {:after_end, @done}, :finish])
+    assert {:failed, _} = r.outcome
+    assert r.reason == {:upstream_error_event, "boom"}
+    assert r.data == []
+  end
+
+  test "after reasoning, an error or a cut ends as after text: incomplete, not failed", ctx do
+    think = delta_ev(%{"reasoning_content" => "hm"})
+    err = "data: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
+
+    r = run_script(ctx, [think, err, {:after_end, @done}, :finish])
+    assert {:incomplete, _} = r.outcome
+    assert r.reason == {:upstream_error_event, "boom"}
+    assert r.data == [think, err]
+
+    r = run_script(ctx, [think, {:sleep, 30}, :abort])
+    assert {:incomplete, _} = r.outcome
+    assert r.data == [think]
+
+    r = run_script(ctx, [think, @done, :finish])
+    assert {:incomplete, _} = r.outcome
+    assert r.reason == {:done_without_finish_reason, :no_finish}
+    assert r.data == [think]
   end
 
   test "an error event ends the stream: forwarded after content (incomplete), failed before content",

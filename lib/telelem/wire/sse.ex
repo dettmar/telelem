@@ -31,12 +31,20 @@ defmodule Telelem.Wire.SSE do
       SDK would treat it as a success marker, so it must never be forwarded.
     * `:error_event`: a JSON object with a truthy top-level `"error"`.
     * `:semantic`: a `chat.completion.chunk`-shaped object carrying content,
-      tool calls, refusal, a finish reason or usage.
+      reasoning, tool calls (or the older `function_call`), refusal, a finish
+      reason or usage. Reasoning is a non-empty string or list in a delta's
+      `reasoning`, `reasoning_content` or `reasoning_details`: providers send
+      it under these names, and it is output like text.
     * `:preamble`: a JSON object with none of those (e.g. the role-only chunk).
     * `:unsupported`: anything else: non-data fields (`event:`, `id:`,
-      `retry:`), data that is not a JSON object, or a mix of comment and data
-      lines. This is outside the M1 grammar and is treated as a protocol
-      violation, not forwarded.
+      `retry:`) or data that is not a JSON object. This is outside the M1
+      grammar and is treated as a protocol violation, not forwarded.
+
+  Comment lines inside a data event are skipped, as the SDK does: the event is
+  judged by its data and forwarded with them. The other fields stay out because
+  they change what the pinned SDK does: after one `id:` it takes every later
+  heartbeat for an event without data and fails on it, and `event: thread.*`
+  changes the shape of what it returns.
   """
 
   @type kind ::
@@ -81,17 +89,25 @@ defmodule Telelem.Wire.SSE do
   @doc "Classifies one complete event (see the moduledoc grammar)."
   @spec classify(binary()) :: kind()
   def classify(ev) do
-    lines = String.split(ev, ["\r\n", "\n", "\r"], trim: true)
-    {comments, fields} = Enum.split_with(lines, &String.starts_with?(&1, ":"))
-    parsed = Enum.map(fields, &field/1)
+    fields = fields(ev)
 
     cond do
-      fields == [] and comments != [] -> :comment
+      # Without a field, a colon can only be a comment's.
+      fields == [] and String.contains?(ev, ":") -> :comment
       fields == [] -> :unsupported
-      comments != [] -> :unsupported
-      Enum.any?(parsed, fn {name, _} -> name != "data" end) -> :unsupported
-      true -> classify_data(Enum.map_join(parsed, "\n", &elem(&1, 1)))
+      Enum.any?(fields, fn {name, _} -> name != "data" end) -> :unsupported
+      true -> ev |> data() |> classify_data()
     end
+  end
+
+  @doc "The data of one event: its field values joined with `\\n`, without comment lines."
+  @spec data(binary()) :: binary()
+  def data(ev), do: ev |> fields() |> Enum.map_join("\n", &elem(&1, 1))
+
+  defp fields(ev) do
+    for line <- String.split(ev, ["\r\n", "\n", "\r"], trim: true),
+        not String.starts_with?(line, ":"),
+        do: field(line)
   end
 
   defp field(line) do
@@ -125,12 +141,7 @@ defmodule Telelem.Wire.SSE do
   """
   @spec finish_reasons(binary()) :: [term()]
   def finish_reasons(ev) do
-    payload =
-      ev
-      |> String.split(["\r\n", "\n", "\r"], trim: true)
-      |> Enum.map_join("\n", &(&1 |> field() |> elem(1)))
-
-    case JSON.decode(payload) do
+    case JSON.decode(data(ev)) do
       {:ok, %{"choices" => choices}} when is_list(choices) ->
         for %{} = ch <- choices, present?(ch["finish_reason"]), do: ch["finish_reason"]
 
@@ -147,7 +158,8 @@ defmodule Telelem.Wire.SSE do
         %{} = ch ->
           d = ch["delta"] || %{}
 
-          present?(d["content"]) or present?(d["tool_calls"]) or present?(d["refusal"]) or
+          present?(d["content"]) or reasoning?(d) or present?(d["tool_calls"]) or
+            present?(d["function_call"]) or present?(d["refusal"]) or
             present?(ch["finish_reason"])
 
         _ ->
@@ -155,6 +167,13 @@ defmodule Telelem.Wire.SSE do
       end)
 
     usage? or choices?
+  end
+
+  defp reasoning?(d) do
+    Enum.any?(["reasoning", "reasoning_content", "reasoning_details"], fn name ->
+      v = d[name]
+      (is_binary(v) or is_list(v)) and present?(v)
+    end)
   end
 
   # Python truthiness, as the SDK's `data.get("error")` test.
