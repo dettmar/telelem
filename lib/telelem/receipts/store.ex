@@ -11,10 +11,11 @@ defmodule Telelem.Receipts.Store do
   every `lookup/3` and `stats/1`, so a read sees every record whose
   publication completed before the read was issued.
 
-  A sweep that finds nothing pending is the last one: the store then sleeps,
-  without a timer, until the next record's producer sends it `:wake`. That
-  message has no evidence in it (`Telelem.Receipts.Producer`, "Waking a
-  sleeping store").
+  After a sweep that finds nothing pending the store sleeps until the next
+  record's producer sends it `:wake`. That message has no evidence in it
+  (`Telelem.Receipts.Producer`, "Waking a sleeping store"). Asleep, it still
+  sweeps once a second (or every `sweep_ms`, if that is longer), for records
+  whose producer died before its `:wake`.
 
   ## Limits (options and their defaults)
 
@@ -101,6 +102,8 @@ defmodule Telelem.Receipts.Store do
     sweep_ms: 10
   ]
   @modes [:sandbox, :serving]
+  # Between the sweeps of a sleeping store, unless `sweep_ms` is longer.
+  @asleep_ms 1_000
 
   # -- API -------------------------------------------------------------------
 
@@ -163,10 +166,9 @@ defmodule Telelem.Receipts.Store do
     limits = Map.new(Keyword.delete(opts, :sweep_ms))
     true = :ets.insert_new(descriptor, {:binding, producer, mode, limits})
 
-    schedule(opts[:sweep_ms])
-
     {:ok,
      %{
+       timer: schedule(opts[:sweep_ms]),
        mode: mode,
        producer: producer,
        sweep_ms: opts[:sweep_ms],
@@ -217,19 +219,17 @@ defmodule Telelem.Receipts.Store do
   end
 
   @impl true
+  # Each `:sweep` starts the next timer, so there is always one timer or one waiting `:sweep`.
   def handle_info(:sweep, %{producer: p} = s) do
     if :ets.info(p.table, :size) == 0 and Producer.sleep(p) do
-      {:noreply, s}
+      {:noreply, %{s | timer: schedule(max(s.sweep_ms, @asleep_ms))}}
     else
-      schedule(s.sweep_ms)
-      {:noreply, sweep(s)}
+      Producer.awaken(p)
+      {:noreply, sweep(%{s | timer: schedule(s.sweep_ms)})}
     end
   end
 
-  def handle_info(:wake, s) do
-    wake(s)
-    {:noreply, s}
-  end
+  def handle_info(:wake, s), do: {:noreply, wake(s)}
 
   def handle_info(_msg, s), do: {:noreply, s}
 
@@ -324,14 +324,19 @@ defmodule Telelem.Receipts.Store do
 
   defp schedule(ms), do: Process.send_after(self(), :sweep, ms)
 
-  # The timer runs again, if the store slept; a later `:wake` for the same sleep is ignored.
+  # Back to the short interval, if the store slept; a later `:wake` for the same sleep is
+  # ignored.
   defp wake(%{producer: p} = s) do
     if Producer.asleep?(p) do
       Producer.awaken(p)
-      schedule(s.sweep_ms)
-    end
 
-    :ok
+      # `false`: the slow timer has just fired, and its `:sweep` is waiting.
+      if Process.cancel_timer(s.timer),
+        do: %{s | timer: schedule(s.sweep_ms)},
+        else: s
+    else
+      s
+    end
   end
 
   defp authorize(
@@ -367,7 +372,7 @@ defmodule Telelem.Receipts.Store do
     else
       # A read can get here before the producers' `:wake`. Slots are freed only awake, which
       # bounds those messages.
-      wake(s)
+      s = wake(s)
 
       1..p.max_pending
       |> Enum.flat_map(&:ets.take(p.table, &1))

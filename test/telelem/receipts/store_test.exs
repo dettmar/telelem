@@ -224,7 +224,7 @@ defmodule Telelem.Receipts.StoreTest do
       messages
     end
 
-    test "an idle store has no timer; a record wakes it, is swept without a read, and it sleeps again" do
+    test "an idle store only sweeps once a second; a record wakes it, is swept without a read, and it sleeps again" do
       {store, p} = start(sweep_ms: 1)
       session = :trace.session_create(:receipts_sleep, self(), [])
       1 = :trace.process(session, store, true, [:receive])
@@ -237,10 +237,44 @@ defmodule Telelem.Receipts.StoreTest do
           do: assert_receive({:trace, ^store, :receive, ^m}, 1_000)
 
       assert quiet?(store, 0)
+      # The slow sweep, which finds nothing and leaves it asleep.
+      assert_receive {:trace, ^store, :receive, :sweep}, 2_000
+      assert quiet?(store, 0)
       :trace.session_destroy(session)
 
       assert %{retained: 1} = :sys.get_state(store)
       assert pending(p) == 0 and Producer.asleep?(p)
+    end
+
+    # Regression (review of 0e8658b): the store had no timer at all here, so one producer
+    # killed between its insert and its wake stopped all evidence until the next read.
+    test "a killed producer's record in the last slot is swept without a read or a wake" do
+      {store, p} = start(max_pending: 1, sweep_ms: 1)
+      session = :trace.session_create(:receipts_full, self(), [])
+      1 = :trace.process(session, store, true, [:receive])
+      assert quiet?(store, 1_000)
+      assert Producer.asleep?(p)
+
+      # What the killed producer leaves: its row in the only slot, and no message.
+      {:ok, e} = Telelem.Receipts.Event.new(ev("dead", :ingress))
+      true = :ets.insert_new(p.table, {1, 1, {"local", "dead"}, self(), 1, 0, e})
+      assert {{:dropped, :overflow}, _} = Writer.record(open(p, "full"), ev("full", :ingress))
+      assert Producer.asleep?(p) and pending(p) == 1
+
+      # The store's own timer, with nothing else sent to it: the slow sweep, then the short
+      # interval until nothing is pending.
+      for _ <- 1..2, do: assert_receive({:trace, ^store, :receive, :sweep}, 2_000)
+      assert quiet?(store, 0)
+      :trace.session_destroy(session)
+      assert %{retained: 1} = :sys.get_state(store)
+      assert pending(p) == 0
+
+      # Publication works again. The overflow stays declared.
+      ok(open(p, "next"), :ingress)
+      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "dead")
+      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "next")
+      assert {:error, :not_found} = lookup(store, "full")
+      assert %{overflow: 1, loss?: true} = Store.stats(store)
     end
 
     test "a record published between the last look at the table and the sleep keeps the store awake" do
@@ -254,6 +288,22 @@ defmodule Telelem.Receipts.StoreTest do
       # Control: with nothing pending the same step does put it to sleep.
       Store.stats(store)
       assert Producer.sleep(p) and Producer.asleep?(p)
+    end
+
+    test "a wake that finds the slow timer already fired adds no second timer" do
+      {store, p} = asleep()
+      # As if it had fired: no timer, and its :sweep behind the wake in the mailbox.
+      %{timer: slow} = :sys.get_state(store)
+      true = is_integer(Process.cancel_timer(slow))
+      :ok = :sys.suspend(store)
+      ok(open(p, "s1"), :ingress)
+      :ok = :sys.resume(store)
+      assert %{timer: ^slow} = :sys.get_state(store)
+      refute Producer.asleep?(p)
+
+      send(store, :sweep)
+      assert %{timer: timer, retained: 1} = :sys.get_state(store)
+      assert timer != slow and is_integer(Process.read_timer(timer))
     end
 
     test "a read of a sleeping store sees every record published before it" do
@@ -286,6 +336,7 @@ defmodule Telelem.Receipts.StoreTest do
 
     test "a hanging store gets at most one bare :wake per pending slot" do
       {store, p} = asleep(max_pending: 8)
+      %{timer: slow} = :sys.get_state(store)
       :ok = :sys.suspend(store)
 
       results =
@@ -300,6 +351,9 @@ defmodule Telelem.Receipts.StoreTest do
       :ok = :sys.resume(store)
       assert %{pending: 0, retained: 8, overflow: 12} = Store.stats(store)
       refute Producer.asleep?(p)
+      # One timer, whatever the number of wakes.
+      %{timer: timer} = :sys.get_state(store)
+      assert Process.read_timer(slow) == false and is_integer(Process.read_timer(timer))
       # Awake, it gets no more of them.
       :ok = :sys.suspend(store)
       ok(open(p, "late"), :ingress)
@@ -307,11 +361,13 @@ defmodule Telelem.Receipts.StoreTest do
       :ok = :sys.resume(store)
     end
 
-    # Whether the traced store receives nothing for 200 of its sweep intervals, after at
-    # most `n` messages.
+    # Whether the traced store (sweep_ms: 1) receives no :sweep or :wake for 200 ms, after at
+    # most `n` of them. Cancelling a timer of another scheduler gives it a reply from OTP,
+    # `{ref, result}`, which is not counted.
     defp quiet?(store, n) do
       receive do
-        {:trace, ^store, :receive, _} -> n > 0 and quiet?(store, n - 1)
+        {:trace, ^store, :receive, m} when m in [:sweep, :wake] ->
+          n > 0 and quiet?(store, n - 1)
       after
         200 -> true
       end

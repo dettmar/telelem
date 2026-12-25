@@ -32,7 +32,7 @@ defmodule Telelem.Receipts.Producer do
 
   ## Waking a sleeping store
 
-  The store has no sweep timer while nothing is pending. It then sets a flag in
+  The store hardly sweeps while nothing is pending. It then sets a flag in
   the shared array below, and only the store clears it. A producer that sees
   the flag **after** its insert sends the store the bare atom `:wake`. Either
   the producer sees the flag, or `sleep/1` sees the row and the store stays
@@ -40,12 +40,13 @@ defmodule Telelem.Receipts.Producer do
 
   The message carries no evidence and decides nothing: publication succeeded
   before it. A producer killed between the two leaves its record in the table;
-  every read sees it, and the next accepted record wakes the store. (Only if
-  producers died there with every slot, one after another, would records
-  overflow, as counted loss, until the next read.) Records that are not
-  accepted send nothing, and the first message that the store handles clears
-  the flag, so even a store that hangs gets at most `max_pending` of them,
-  plus one for each producer that saw the flag just before.
+  every read sees it, and the next accepted record wakes the store. If such
+  records fill every slot, later ones overflow, as counted loss, and send
+  nothing: the store's own slow sweep, at most a second or one `sweep_ms`
+  apart, then frees the slots. It needs no producer. The first message that
+  the store handles clears the flag, so even a store that hangs gets at most
+  `max_pending` of them, plus one for each producer that saw the flag just
+  before.
 
   ## Fixed-size loss indicator
 
@@ -88,7 +89,7 @@ defmodule Telelem.Receipts.Producer do
   @store_down 4
   @rejected 5
   @evicted 6
-  # 1 while the store sleeps, without a sweep timer. Only the store writes it.
+  # 1 while the store sleeps and only the slow sweep runs. Only the store writes it.
   @asleep 7
   @slot0 8
 
