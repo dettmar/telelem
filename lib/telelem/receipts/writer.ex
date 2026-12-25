@@ -109,7 +109,7 @@ defmodule Telelem.Receipts.Writer do
         event.tenant_id != tenant or event.request_id != request ->
           {:error, {:invalid, :request}}
 
-        byte_size(Event.encode(event)) > p.max_event_bytes ->
+        not Event.fits?(event, p.max_event_bytes) ->
           {:error, {:invalid, :encoded_size}}
 
         true ->
