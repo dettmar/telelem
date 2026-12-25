@@ -70,7 +70,8 @@ defmodule Telelem.Wire.Upstream do
       chunk is forwarded unchanged when it arrives. The gateway never
       synthesizes or rewrites a terminal.
     * A `[DONE]`-prefixed but non-exact sentinel, any event outside the M1
-      grammar, or any non-comment event after `[DONE]` is a protocol
+      grammar, any non-comment event after `[DONE]`, or anything but blank
+      lines and whole comment lines left there when the body ends is a protocol
       violation. It is not forwarded, reading stops, and earlier complete
       events are still flushed.
     * **The first output starts the response**: text, reasoning, a tool call, a
@@ -1099,8 +1100,14 @@ defmodule Telelem.Wire.Upstream do
     %{s | err_body: s.err_body <> keep}
   end
 
-  # A violation or error event already ended the read side; keep that reason.
-  defp response({:done, ref}, %{ref: ref, ended: nil} = s), do: %{s | ended: :done}
+  # A violation or error event already ended the read side; keep that reason. What is
+  # left after a held [DONE] is judged here, once: `broken/2` clears `rest`.
+  defp response({:done, ref}, %{ref: ref, ended: nil} = s) do
+    if s.held_done == nil or SSE.nothing_left?(s.rest),
+      do: %{s | ended: :done},
+      else: violation(s, {:unparsed_after_done, byte_size(s.rest)})
+  end
+
   defp response(_other, s), do: s
 
   # Every value OpenAI documents. Each says why the model stopped, not that the
@@ -1610,7 +1617,13 @@ defmodule Telelem.Wire.Upstream do
     :transfer_refused
   ]
 
-  @violations [:unsupported_framing, :event_after_done, :bad_sentinel, :unsupported]
+  @violations [
+    :unsupported_framing,
+    :event_after_done,
+    :unparsed_after_done,
+    :bad_sentinel,
+    :unsupported
+  ]
   @stages [:after_attach, :after_connect, :before_request]
 
   @doc false

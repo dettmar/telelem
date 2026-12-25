@@ -602,6 +602,8 @@ defmodule Telelem.WireUpstreamGateTest do
       {{:protocol_violation, {:unsupported_framing, {:http_version, secret}}},
        {:protocol_violation, :unsupported_framing}},
       {{:protocol_violation, {:bad_sentinel, 12}}, {:protocol_violation, :bad_sentinel}},
+      {{:protocol_violation, {:unparsed_after_done, 12}},
+       {:protocol_violation, :unparsed_after_done}},
       {{:protocol_violation, secret}, {:protocol_violation, :other}},
       {{:overflow, {:hard_cap, 300_000}}, {:overflow, :hard_cap}},
       {{:overflow, secret}, {:overflow, :other}},

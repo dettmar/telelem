@@ -347,12 +347,21 @@ defmodule RouteStore.UpstreamErrorTest do
           ],
           do: {name, hi <> sep <> stop <> sep <> done}
 
-    answers = for {name, bytes} <- cut ++ whole, into: %{}, do: {name, body.(bytes)}
+    # A late error after `[DONE]`: a client ends an event at its blank line.
+    late = "data: " <> JSON.encode!(%{"error" => %{"message" => "late"}}) <> "\n\r\n"
+
+    late =
+      for name <- ["late", "late-more"], do: {name, Enum.join([hi, stop, done], "\n\n") <> late}
+
+    all = cut ++ whole ++ late
+    answers = for {name, bytes} <- all, into: %{}, do: {name, body.(bytes)}
+    # Bytes past the end of the body break the connection; the body stays judged.
+    answers = Map.update!(answers, "late-more", &(&1 <> "x"))
     ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
     c = composition!(dir, ports, pki.ca_pem, 10_000)
 
     seen =
-      for {name, _} <- cut ++ whole do
+      for {name, _} <- all do
         ended = if chat!(c, name) == :aborted, do: "incomplete", else: "done"
         {id, bytes} = stream()
         assert receipt!(c, id)["observed_outcome"] == ended
@@ -362,7 +371,8 @@ defmodule RouteStore.UpstreamErrorTest do
 
     assert seen ==
              for({name, _} <- cut, do: {name, "incomplete", hi <> "\n\n"}) ++
-               for({name, bytes} <- whole, do: {name, "done", bytes})
+               for({name, bytes} <- whole, do: {name, "done", bytes}) ++
+               for({name, _} <- late, do: {name, "incomplete", hi <> "\n\n" <> stop <> "\n\n"})
 
     assert C.stop(c) == :ok
   end

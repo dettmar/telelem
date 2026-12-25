@@ -525,6 +525,48 @@ defmodule Telelem.WireUpstreamTest do
     end
   end
 
+  test "after [DONE] only blank lines and whole comment lines may be left when the body ends",
+       ctx do
+    late = "data: " <> JSON.encode!(%{"error" => %{"message" => "late"}})
+
+    # Bytes that never became an event here. A client may well read one in them.
+    refused =
+      for(end_ <- ["\n\r\n", "\n\r", "\r\n\r", "\n", "\r\n", "\r", ""], do: late <> end_) ++
+        [
+          String.trim(event(2)) <> "\n\r\n",
+          "data: [DONE]\n",
+          ": c\n" <> late <> "\n",
+          late <> "\n: c\n",
+          ": c\n\r\n" <> late <> "\n\r\n",
+          "event: x\n",
+          "id: 1\n",
+          "d",
+          " \n",
+          ": c",
+          ": c\n: d",
+          "\uFEFF",
+          <<0>>,
+          <<255, 10>>
+        ]
+
+    allowed =
+      ["", "\n", "\r\n", "\r", ":\n", ": c\n", ": c\r\n", ": c\r"] ++
+        ["\n: c\n", ": c\n: d\r", ": c\n\r\n: d\n", <<": ", 255, 10>>]
+
+    seen =
+      for tail <- refused ++ allowed do
+        # One write, so that nothing is left to send when the attempt ends.
+        r = run_script(ctx, [event(1), @stop, @done <> tail, :finish])
+        {tail, elem(r.outcome, 0), r.reason, r.data}
+      end
+
+    left = &{:protocol_violation, {:unparsed_after_done, byte_size(&1)}}
+
+    assert seen ==
+             for(t <- refused, do: {t, :incomplete, left.(t), [event(1), @stop]}) ++
+               for(t <- allowed, do: {t, :done, :finished, [event(1), @stop, @done]})
+  end
+
   test "after reasoning, an error or a cut ends as after text: incomplete, not failed", ctx do
     think = delta_ev(%{"reasoning_content" => "hm"})
     err = "data: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
