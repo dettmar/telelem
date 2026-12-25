@@ -508,6 +508,9 @@ defmodule Telelem.WireUpstreamTest do
              {:after_end, @done},
              :finish
            ], {:protocol_violation, {:unsupported, 19}}},
+          # In one write with the event before it, which the client still gets.
+          {[event(1) <> ~s(data: {"choices":[{"delta":1}]}\n\n), {:after_end, @done}, :finish],
+           {:protocol_violation, {:unsupported, 33}}},
           # A comment next to data is refused. Skipped, this one would join two events
           # of broken JSON into a valid `stop`.
           {[
@@ -520,6 +523,7 @@ defmodule Telelem.WireUpstreamTest do
       r = run_script(ctx, steps)
       assert {:incomplete, _} = r.outcome, inspect(steps)
       assert r.reason == reason
+      assert hd(r.data) == event(1)
       refute Enum.any?(r.data, &String.starts_with?(&1, "data: [DONE]")), inspect(steps)
       refute Enum.any?(r.data, &String.starts_with?(&1, "data:[DONE]"))
     end

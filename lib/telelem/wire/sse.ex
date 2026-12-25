@@ -37,8 +37,9 @@ defmodule Telelem.Wire.SSE do
       it under these names, and it is output like text.
     * `:preamble`: a JSON object with none of those (e.g. the role-only chunk).
     * `:unsupported`: anything else: non-data fields (`event:`, `id:`,
-      `retry:`), data that is not a JSON object, a mix of comment and data
-      lines, or a blank line between two lines. The splitter does not cut at a
+      `retry:`), data that is not a JSON object, a choice whose `delta` is
+      neither an object nor null, a mix of comment and data lines, or a blank
+      line between two lines. The splitter does not cut at a
       blank line made of mixed endings (`\\n\\r\\n`, `\\n\\r`, `\\r\\n\\r`), but a client
       ends an event there: read as one, two broken events could be a valid
       `stop`. This is outside the M1 grammar and is treated as a protocol
@@ -135,6 +136,7 @@ defmodule Telelem.Wire.SSE do
       {:ok, %{} = obj} ->
         cond do
           truthy?(obj["error"]) -> :error_event
+          bad_delta?(obj) -> :unsupported
           semantic?(obj) -> :semantic
           true -> :preamble
         end
@@ -162,6 +164,15 @@ defmodule Telelem.Wire.SSE do
       _ ->
         []
     end
+  end
+
+  # `semantic?/1` reads fields of every delta: on anything else it would raise, and the
+  # stack trace in the log could show the value.
+  defp bad_delta?(obj) do
+    Enum.any?(List.wrap(obj["choices"]), fn
+      %{"delta" => d} -> d != nil and not is_map(d)
+      _ -> false
+    end)
   end
 
   defp semantic?(obj) do

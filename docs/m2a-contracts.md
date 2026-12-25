@@ -55,6 +55,8 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 - *The backup* is not affected. It needs a proved refusal of the primary's connect, before anything is sent.
 - *The deadline* covers the whole answer, reasoning included. A model that reasons past it gives a cut stream where it gave a 504.
 
+**Comment lines.** A comment line (it starts with `:`) directly next to a `data:` line, with no blank line between them, is refused as a protocol violation; some proxies send their heartbeats this way.
+
 **Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
 
 - Each request is checked, authenticated and routed on its own, and has its own ID, receipt and authority. Nothing of an earlier request on the connection counts for it.
