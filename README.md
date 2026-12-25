@@ -83,6 +83,8 @@ If a stream breaks or times out after it has started, the client gets the part t
 
 An answer with `upstream_status` also passes on the upstream's `Retry-After`, but only if it is one whole number of seconds from 0 to 3600. Dates and larger values are dropped. The gateway itself never waits or retries because of it.
 
+By default the OpenAI SDKs can repeat a failed request. If the request may already have reached an upstream, the error answer has the header `x-should-retry: false`, and the SDK does not repeat it. An upstream's 429 does not have it: whether to repeat that one is up to the client. The header cannot help if the client gets no answer at all, for example because its own timeout ends first. To rule out every automatic repeat, set `max_retries=0`.
+
 A stream carries its request ID in the `x-telelem-rid` header. So does an error answer to a request that can have a receipt. A request refused earlier, for example for its key, has no receipt and no ID.
 
 Read a receipt at `GET /v1/receipts/ID` with the client key. It says whether its own evidence is complete, and never contains message content or keys. Receipts are kept in memory and are gone after a restart. When the store is full, it drops the oldest events, not whole receipts: the `completeness` of an old receipt first becomes `incomplete`, and the receipt is not found once all its events are gone.
