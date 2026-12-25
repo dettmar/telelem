@@ -59,6 +59,29 @@ defmodule Telelem.Receipts.EventTest do
       })
 
     assert byte_size(Event.encode(e)) <= 512
+
+    # `fits?/2` skips the encoding from this size on.
+    assert byte_size(Event.encode(e)) == 313
+    assert Event.fits?(e, 313)
+    refute Event.fits?(e, 312)
+
+    {:ok, small} = Event.new(@example)
+    size = byte_size(Event.encode(small))
+    assert Event.fits?(small, size)
+    refute Event.fits?(small, size - 1)
+  end
+
+  test "a struct with a field missing or added is refused like a map" do
+    {:ok, e} = Event.new(@example)
+
+    for bad <- [
+          Map.put(e, :message, @marker),
+          Map.delete(e, :kind),
+          e |> Map.delete(:kind) |> Map.put(:message, @marker)
+        ] do
+      assert Event.new(bad) == {:error, {:invalid, :shape}}
+      assert bad |> Map.delete(:__struct__) |> Event.new() == {:error, {:invalid, :shape}}
+    end
   end
 
   test "free-form or malformed fields are rejected without echoing the value" do
