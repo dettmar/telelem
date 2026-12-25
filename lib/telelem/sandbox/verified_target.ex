@@ -41,9 +41,13 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       was dropped is decoded on every check again: slower, same answer.
     * Every other rule, `ca_sha256` included, is applied on every call.
     * It is not a trust decision and holds none. `ssl` gets the CA from
-      `tls_opts/1` on every connection and verifies the peer's chain, dates and
+      the target on every connection and verifies the peer's chain, dates and
       name itself. Dates were never part of `check/2`: an expired CA is refused
       in the handshake, also when it expires while the VM runs.
+
+  **Decoded CAs.** `connect_opts/1` hands `ssl` the remembered certificates in
+  decoded form, which `ssl` and Mint otherwise make from the same bytes at every
+  connection. They are found by the complete DER too.
   """
 
   require Record
@@ -67,6 +71,8 @@ defmodule Telelem.Sandbox.VerifiedTarget do
   # `:persistent_term`: a list of accepted CA DERs, newest first. 16 targets of 8.
   @accepted {__MODULE__, :accepted_cas}
   @max_accepted 128
+  # `:persistent_term`: those CAs decoded, DER => {`:otp` form, `:plain` form}.
+  @decoded {__MODULE__, :decoded_cas}
 
   @enforce_keys [:deployment_id, :scheme, :host, :address, :port, :cacerts, :ca_sha256]
   defstruct @enforce_keys
@@ -137,6 +143,33 @@ defmodule Telelem.Sandbox.VerifiedTarget do
     ]
   end
 
+  @doc """
+  `tls_opts/1` for `Mint.HTTP.connect/4`, with the same meaning and less work per
+  connection: `cacerts` in decoded form.
+
+  Mint adds a `:partial_chain` function that knows the CAs by their public keys, in
+  the `:plain` form. Given `:otp` certificates it would never find one, and a pinned
+  intermediate CA would be refused. So the function Mint makes from the DER goes with
+  them. If any CA of the target is not remembered, this is `tls_opts/1`.
+  """
+  @spec connect_opts(t()) :: keyword()
+  def connect_opts(%__MODULE__{cacerts: ders} = t) do
+    known = :persistent_term.get(@decoded, %{})
+
+    if Enum.all?(ders, &is_map_key(known, &1)) do
+      plain = for der <- ders, do: known |> Map.fetch!(der) |> elem(1)
+
+      t
+      |> tls_opts()
+      |> Keyword.merge(
+        cacerts: for(der <- ders, do: {:cert, der, known |> Map.fetch!(der) |> elem(0)}),
+        partial_chain: &Mint.Core.Transport.SSL.partial_chain(plain, &1)
+      )
+    else
+      tls_opts(t)
+    end
+  end
+
   @doc false
   def loopback(host) when is_binary(host) and byte_size(host) in 1..45 do
     with true <- String.valid?(host),
@@ -172,10 +205,18 @@ defmodule Telelem.Sandbox.VerifiedTarget do
     known = :persistent_term.get(@accepted, [])
 
     case ders -- known do
-      [] -> :ok
-      new -> :persistent_term.put(@accepted, Enum.take(new ++ known, @max_accepted))
+      [] ->
+        :ok
+
+      new ->
+        all = Enum.take(new ++ known, @max_accepted)
+        :persistent_term.put(@decoded, Map.new(all, &{&1, decode(&1)}))
+        :persistent_term.put(@accepted, all)
     end
   end
+
+  defp decode(der),
+    do: {:public_key.pkix_decode_cert(der, :otp), :public_key.pkix_decode_cert(der, :plain)}
 
   @doc false
   def ca_cert?(der) when is_binary(der) do
