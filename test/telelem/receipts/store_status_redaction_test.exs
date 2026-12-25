@@ -8,9 +8,11 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
   formatted `"State"` and `"Logged events"`, and the `{gen_server,
   terminate}` error report (`state`, `last_message`, `reason`, `log`, and
   Elixir's translation of it) read raw from a test logger handler. Positive
-  controls show the marker really was in the state and the sys log.
+  controls show the marker really was in the store's private tables and the
+  sys log.
 
-  Pinned as raw, i.e. NOT covered: `:sys.get_state/1` and the outer `Debug`
+  `:sys.get_state/1` has no marker: the tables hold the records, and only the
+  store can read them. Pinned as raw, i.e. NOT covered: the outer `Debug`
   element of `:sys.get_status/1`.
 
   Listener-free, no sockets, no sleeps. `async: false` only because a logger
@@ -50,6 +52,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
              :system,
              :exit,
              :sweep,
+             :wake,
              :producer,
              :stats,
              :lookup,
@@ -96,7 +99,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
     :ok
   end
 
-  test ":sys.get_status shows mode and counts; raw state and sys log keep the marker" do
+  test ":sys.get_status shows mode and counts; private tables and sys log keep the marker" do
     store = start_supervised!({Store, mode: :sandbox})
     :ok = :sys.log(store, true)
     populate!(store)
@@ -108,7 +111,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
     :ok = :sys.suspend(store)
 
     # Positive controls.
-    assert raw?(:sys.get_state(store))
+    assert_private_marker!(store)
     {:ok, raw_log} = :sys.log(store, :get)
     assert raw?(raw_log)
 
@@ -137,7 +140,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
     :ok = :sys.log(store, true)
     populate!(store)
     assert {:ok, _} = Store.lookup(store, @reader, @mark)
-    assert raw?(:sys.get_state(store))
+    assert_private_marker!(store)
 
     # Elixir's default handle_cast/2 raises; the cast carries the marker.
     GenServer.cast(store, {:probe, @mark})
@@ -172,8 +175,10 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
   end
 
   test "same keys, no 'EXIT', only allowlisted values for odd inputs through gen's merge" do
+    by_key = marked_table()
+
     base = %{
-      state: %{retained: 1, by_key: %{{@tenant, @mark} => @mark}, mode: @mark, producer: @mark},
+      state: %{retained: 1, by_key: by_key, mode: @mark, producer: @mark},
       message: {:"$gen_call", {self(), make_ref()}, {:lookup, @reader, @mark}},
       reason: {:badmatch, @mark},
       log: [{:in, @mark}, {:out, @mark, self(), %{x: @mark}}, @mark],
@@ -190,10 +195,14 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
 
     inputs = [
       base,
-      %{base | state: %{retained: @mark, by_key: %{}}},
+      %{base | state: %{retained: @mark, by_key: by_key}},
+      # Not a table, and a table that is gone.
+      %{base | state: %{retained: 1, by_key: %{{@tenant, @mark} => @mark}}},
+      %{base | state: %{retained: 1, by_key: make_ref()}},
       %{base | state: @mark, log: @mark},
       %{base | log: [{:in, @mark} | @mark]},
       %{message: :sweep, reason: %ArgumentError{message: @mark}},
+      %{message: :wake},
       %{message: {:"$gen_call", {self(), make_ref()}, @mark}},
       %{}
     ]
@@ -211,12 +220,14 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
         )
       ])
 
+    table = marked_table()
+
     state =
       StreamData.one_of([
         val,
         StreamData.fixed_map(%{
           retained: StreamData.one_of([val, StreamData.integer()]),
-          by_key: StreamData.one_of([val, marked_map(val)]),
+          by_key: StreamData.one_of([val, marked_map(val), StreamData.constant(table)]),
           mode: val
         })
       ])
@@ -246,6 +257,32 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
     |> StreamData.map(fn vs ->
       vs |> Enum.with_index() |> Map.new(fn {v, i} -> {{@mark, i}, v} end)
     end)
+  end
+
+  # An index table with one marked row, as the store's own.
+  defp marked_table do
+    table = :ets.new(:marked, [:set, :private])
+    true = :ets.insert(table, {{@tenant, @mark}, [1], self(), false, false})
+    table
+  end
+
+  # The marker is in both of the store's tables, not in its state, and no other process can
+  # read the tables. The function runs in the store, also while that is suspended.
+  defp assert_private_marker!(store) do
+    test = self()
+
+    state =
+      :sys.replace_state(store, fn s ->
+        send(test, {:tables, for(t <- [s.records, s.by_key], do: :ets.tab2list(t))})
+        s
+      end)
+
+    assert_receive {:tables, [records, by_key]}
+    assert raw?(records) and raw?(by_key)
+    refute raw?(state)
+
+    for t <- [state.records, state.by_key],
+        do: assert_raise(ArgumentError, fn -> :ets.tab2list(t) end)
   end
 
   # One receipt (two records) under marker ids.
