@@ -6,9 +6,9 @@
 
 **Status: tested in parts.** No automated test follows this guide from start to finish.
 
-- `up` is tested only with a stand-in for Docker. No test starts the built gateway with it.
+- `integration/sdk/run` builds the gateway, starts it with `up`, sends requests and reads receipts with the OpenAI SDK, and stops it. CI runs it. The refusals of `up` are tested only with a stand-in for Docker.
 - The operator key, the route operations, the MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
-- No test uses an MCP client, or an SDK with this gateway. The `mcp` helper below is plain `curl`.
+- No test uses an MCP client. The `mcp` helper below is plain `curl`.
 - No test runs the web page's script or the browser command below.
 
 You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). The web page also needs `openssl` and a container image with Chromium. Run every command in one Bash shell, from a clean checkout.

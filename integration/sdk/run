@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""The real OpenAI SDK against the built gateway, from a clean checkout:
+
+  scripts/setup                              # once, online (runner image, dependencies)
+  (cd fixtures/wire && uv sync --locked)     # once, online (fixture and pinned SDK)
+  integration/sdk/run [cases.py options]     # offline from here on, a few minutes
+
+It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox`, and runs cases.py in a second
+container in the gateway's network, which is loopback only. Then it stops the gateway. Synthetic data and throwaway keys
+only. Commit first: the build takes the source from HEAD.
+
+Everything goes into a new private directory, which it prints and never removes. evidence/ in it is what to read.
+
+Exit 0: every check ran and passed, by the results themselves and not only by the exit status of cases.py. 1: a check
+failed or did not run. 2: the build failed. 3: the gateway did not start or did not stop in order, cases.py did not end in
+time, or a key is in the evidence. Anything else is the exit status of cases.py.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
+READY_S, CASES_S, STOP_S = 180, 660, 30
+CHECKS = 99  # in a full run; change it together with cases.py
+
+
+def text(*cmd, **kw):
+    return subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, **kw).stdout.strip()
+
+
+def events(path):
+    """The JSON lines of a file, complete ones only."""
+    return [json.loads(x) for x in path.read_bytes().split(b"\n")[:-1] if x.startswith(b"{")]
+
+
+def incomplete(results, full):
+    """Why these results of cases.py are not a pass, or None. A run with --only has no fixed number of checks."""
+    checks = [x for x in results if "check" in x]
+    bad = [x for x in checks if x.get("ok") is not True]
+    if bad:
+        return f"{len(bad)} checks failed"
+    if not checks or full and len(checks) != CHECKS:
+        return f"{len(checks)} checks ran, not {CHECKS if full else 'at least 1'}"
+    if results[-1] != {"event": "end", "checks": len(checks), "failed": []}:
+        return "the last line is not the summary of a pass"
+    return None
+
+
+def main():
+    os.umask(0o077)
+    work = Path(tempfile.mkdtemp(prefix="telelem-sdk-")).resolve()
+    artifact, sandbox, out = work / "artifact", work / "sandbox", work / "evidence"
+    out.mkdir()
+    print(f"==> run directory {work}", flush=True)
+    # Provider settings never reach a child, and the build refuses TELELEM_IMAGE: it takes a full image ID.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "ANTHROPIC_", "AZURE_OPENAI", "TELELEM_"))}
+
+    try:
+        image = text("docker", "image", "inspect", "--format", "{{.Id}}", os.environ.get("TELELEM_IMAGE", IMAGE), env=env)
+        commit = text("git", "-C", ROOT, "rev-parse", "HEAD", env=env)
+        with open(out / "build.log", "wb") as log:
+            subprocess.run([ROOT / "scripts/runtime/build", "--image-id", image, "--commit", commit, "--out", artifact],
+                           check=True, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except subprocess.CalledProcessError as e:
+        print(f"the build failed (exit {e.returncode})")
+        if (out / "build.log").exists():
+            print((out / "build.log").read_text()[-4000:])
+        return 2
+    identity = text("sha256sum", artifact / "MANIFEST.sha256").split()[0]
+    print(f"==> artifact {identity} of commit {commit}, image {image}", flush=True)
+
+    with open(out / "up.jsonl", "wb") as o, open(out / "up.err", "wb") as e:
+        up = subprocess.Popen([ROOT / "scripts/telelem", "up", "--sandbox", "--dir", sandbox, "--out", artifact,
+                               "--artifact-sha256", identity],
+                              cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
+    code = 3
+    try:
+        code = drive(up, sandbox, out, image, env)
+    finally:
+        if up.poll() is None:
+            up.terminate()
+        try:
+            up.wait(STOP_S)
+        except subprocess.TimeoutExpired:
+            print("the gateway did not stop: see \"manual recovery\" in scripts/route-store/launch")
+        last = (events(out / "up.jsonl") or [{}])[-1]
+        stopped = [up.returncode, last.get("event"), last.get("store")]
+        print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
+
+    # Nothing of the evidence is shown before this.
+    keys = [f.read_bytes() for f in (sandbox / "keys").glob("*-token")]
+    if any(k in f.read_bytes() for f in out.iterdir() for k in keys):
+        print("a key is in the evidence: do not pass it on")
+        return 3
+    results = events(out / "cases.jsonl") if (out / "cases.jsonl").exists() else []
+    for x in results:
+        print(json.dumps(x))
+    if why := incomplete(results, full=not sys.argv[1:]):
+        print(f"not a pass: {why}")
+        code = code or 1
+    if code or stopped != [0, "stopped", "closed"]:
+        for name in ("up.jsonl", "up.err", "cases.err"):
+            if (out / name).exists():
+                print(f"--- {name}\n{(out / name).read_text(errors='replace')[-4000:]}")
+        code = code or 3
+    print(f"==> exit {code}; evidence in {out}")
+    return code
+
+
+def drive(up, sandbox, out, image, env):
+    """cases.py in the gateway's network, once the gateway is ready."""
+    until = time.monotonic() + READY_S
+    while not (ready := next((x for x in events(out / "up.jsonl") if x.get("event") == "ready"), None)):
+        if up.poll() is not None or time.monotonic() > until:
+            print(f"the gateway did not get ready (exit {up.returncode})")
+            return 3
+        time.sleep(0.2)
+    run = Path(re.search(r"this run: +(/\S+)$", (out / "up.err").read_text(), re.M)[1])
+    name = re.search(r"^container (\S+)$", (run / "launch").read_text(), re.M)[1]
+    fixture = ROOT / "fixtures/wire"
+    mounts = {ROOT / "integration/sdk/cases.py": "/cases.py", fixture / "src": "/src",
+              (fixture / ".venv/bin/python").resolve().parents[1]: "/py",
+              fixture / ".venv/lib/python3.13/site-packages": "/site",
+              run / "boot/fixture-ca.pem": "/ca.pem", run / "peer": "/peer", sandbox / "keys/client-token": "/client-token"}
+    cmd = ["docker", "run", "--rm", "--pull", "never", "--log-driver", "none", "--name", f"{name}-sdk",
+           "--network", f"container:{name}", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/", "--no-healthcheck", "--ulimit", "nofile=4096:4096"]
+    for source, target in mounts.items():
+        cmd += ["--mount", f"type=bind,source={source},target={target},readonly"]
+    cmd += ["--entrypoint", "/py/bin/python3.13", image, "-I", "-B", "/cases.py", "--port", str(ready["listener_port"]),
+            "--ca", "/ca.pem", "--trust-dir", "/peer", "--token-file", "/client-token", *sys.argv[1:]]
+    with open(out / "cases.jsonl", "wb") as o, open(out / "cases.err", "wb") as e:
+        try:
+            return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=CASES_S).returncode
+        except subprocess.TimeoutExpired:
+            print("cases.py did not end in time")
+            return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

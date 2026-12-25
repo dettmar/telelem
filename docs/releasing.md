@@ -9,6 +9,7 @@ M1 is tagged `m1-experiment`. It is an experiment checkpoint, not a production r
 | Locked setup and compile | Repeatable inputs and compiler diagnostics treated as failures. |
 | Elixir formatting, compile graph and tests | Consistent formatting, inspectable compile dependencies, and ExUnit unit/property coverage. The compile graph is not a type checker. |
 | Python fixture tests and real-SDK launcher | TLS, independent lane counters, and the expected SDK outcomes; default ExUnit skips aren't wire passes. |
+| Real SDK against the built gateway | The artifact builds from the commit, starts, serves the pinned OpenAI SDK as `docs/m2a-contracts.md` says, and stops in order, on the runner image that the job built. |
 | Security workflow | Dependency and secret checks as configured. Read the job summary for tool coverage and distinguish a scanner failure from a clean report. |
 | Release rehearsal | The same tagged commit is used for checks and source packaging. A read-only verifier downloads the exact artifact by ID, checks the files and hashes, and confirms the tag has not moved at verification time. |
 

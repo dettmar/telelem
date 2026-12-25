@@ -18,9 +18,11 @@ MIX_ENV=test scripts/mix compile --force --warnings-as-errors
 scripts/mix test --seed 424242 --warnings-as-errors
 (cd fixtures/wire && uv run --locked --offline pytest -q)
 integration/m1/run
+git commit ...          # the next command builds HEAD, not the working tree
+integration/sdk/run
 ```
 
-The default ExUnit suite **skips** the real-SDK cases. Run the last command to exercise them: it uses loopback-only SDK and fixture endpoints plus the gateway's real HTTP/TLS stack. The evidence directory it prints is local and ignored by Git. Do not commit raw evidence, generated TLS material, provider credentials or customer payloads.
+The default ExUnit suite **skips** the real-SDK cases. Run `integration/m1/run` to exercise them: it uses loopback-only SDK and fixture endpoints plus the M1 test gateway's real HTTP/TLS stack. `integration/sdk/run` runs the same SDK against the built gateway, which is what `scripts/telelem up` starts. Each prints its evidence directory. Both are local; the first is ignored by Git, the second is outside the checkout. Do not commit raw evidence, generated TLS material, provider credentials or customer payloads.
 
 For smaller changes, run the relevant test file with `scripts/mix test PATH --seed 424242 --warnings-as-errors`. Use the [runner guide](docs/runner.md) to distinguish a failed dependency setup from a failed test.
 
