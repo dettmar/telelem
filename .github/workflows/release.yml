@@ -188,7 +188,7 @@ jobs:
             echo "built by:        $RUN_URL"
             echo "workflow:        $WORKFLOW_REF @ $WORKFLOW_SHA"
             echo "triggered by:    $ACTOR"
-            echo "gates passed:    ci.yml (shell, elixir, fixture, m1), security.yml, run on $SHA in this run"
+            echo "gates passed:    ci.yml (shell, elixir, fixture, m1, sdk), security.yml, run on $SHA in this run"
             echo "build host:      ${ImageOS:-unknown} ${ImageVersion:-unknown}, $(git --version)"
             echo "status:          dry run; not a GitHub release. Publication is a separate maintainer step."
           } > "$out/$name-provenance.txt"

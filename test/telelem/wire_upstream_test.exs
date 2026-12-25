@@ -226,12 +226,21 @@ defmodule Telelem.WireUpstreamTest do
     end
   end
 
-  defp data_bytes(h, acc \\ 0) do
+  defp data_bytes(h, acc) do
     receive do
       {@tag_h, ^h, {:data, c}} -> data_bytes(h, acc + byte_size(c))
     after
       100 -> acc
     end
+  end
+
+  # Waits until at least `least` bytes have arrived; returns how many.
+  defp await_data(h, least, acc \\ 0)
+  defp await_data(_h, least, acc) when acc >= least, do: acc
+
+  defp await_data(h, least, acc) do
+    assert_receive {@tag_h, ^h, {:data, c}}, 5_000
+    await_data(h, least, acc + byte_size(c))
   end
 
   defp sockets_to(port) do
@@ -255,14 +264,19 @@ defmodule Telelem.WireUpstreamTest do
     for i <- 1..20, do: push(up, event(i))
     ev_size = byte_size(event(1))
 
-    # No credit returned: what reached the requester is within the window.
-    Process.sleep(200)
-    got = data_bytes(a.h)
-    assert got <= a.limits.window and got >= a.limits.window - ev_size
+    # No credit returned: the window fills, then the attempt's own buffer, and it pauses.
+    got = await_data(a.h, a.limits.window - ev_size)
 
+    assert eventually(fn ->
+             s = probe(a.pid)
+             s.paused and s.retained >= a.limits.high_water
+           end)
+
+    # From here on nothing more is read or transferred.
     s1 = probe(a.pid)
     Process.sleep(200)
     s2 = probe(a.pid)
+    assert data_bytes(a.h, got) <= a.limits.window
     assert s1.paused and not s1.armed
     assert s1.retained >= a.limits.high_water and s1.retained <= a.limits.hard_cap
     assert s1.in_flight <= a.limits.window

@@ -147,7 +147,8 @@ defmodule Telelem.Wire.Holder do
   @doc """
   What two requests must share to use one connection: the tenant, the
   deployment, its address and port, and every option the connection was opened
-  with, the CA certificates included (as a digest).
+  with, the CA certificates included. These are the values themselves, compared as
+  they are, so there is nothing to compute or to remember per request.
 
   No upstream credential exists yet. Once one does, a reference to it (never
   the credential) belongs in this key.
@@ -155,8 +156,7 @@ defmodule Telelem.Wire.Holder do
   @spec key(String.t(), VerifiedTarget.t(), Limits.t()) :: key()
   def key(tenant_id, %VerifiedTarget{} = t, %Limits{} = l) do
     opened_with = {VerifiedTarget.tls_opts(t), l.upstream_recbuf, l.upstream_read_buffer}
-    digest = :crypto.hash(:sha256, :erlang.term_to_binary(opened_with, [:deterministic]))
-    {tenant_id, t.deployment_id, t.address, t.port, digest}
+    {tenant_id, t.deployment_id, t.address, t.port, opened_with}
   end
 
   @doc """
@@ -346,7 +346,7 @@ defmodule Telelem.Wire.Holder do
   # The newest match that has not expired. Expired ones on the way are closed.
   defp pick(s, key, until) do
     now = now()
-    e = if now < until, do: Enum.find(s.idle, &(&1.key == key))
+    e = if now < until, do: Enum.find(s.idle, &(&1.key === key))
 
     cond do
       e == nil -> {nil, s}
