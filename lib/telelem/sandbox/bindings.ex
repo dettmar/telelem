@@ -6,6 +6,12 @@ defmodule Telelem.Sandbox.Bindings do
   every target included, on each resolve. `check/1` is pure: it repeats the
   string policy but not the filesystem checks Bootstrap made.
 
+  Its answer depends on the value alone, so `remember/1`, called by Bootstrap,
+  keeps the last accepted `Bindings`, and `check/1` answers `:ok` at once for a
+  value that is identical (`===`, every field of every target). Any other value
+  gets the full check. This is not an authorization: the principal, its tenant and
+  its permission are checked by `Telelem.Sandbox.resolve/3` on every call.
+
   * `tenant_id` scopes the bindings: `Telelem.Sandbox.resolve/3` resolves
     only for a principal of this tenant. Another tenant's principal sees
     `:no_binding`, indistinguishable from a deployment that is not bound.
@@ -25,6 +31,9 @@ defmodule Telelem.Sandbox.Bindings do
   defstruct @enforce_keys
   @all_keys Enum.sort([:__struct__ | @enforce_keys])
 
+  # `:persistent_term`: the last accepted `Bindings`.
+  @accepted {__MODULE__, :accepted}
+
   @type t :: %__MODULE__{
           tenant_id: String.t(),
           mode: :sandbox,
@@ -35,6 +44,23 @@ defmodule Telelem.Sandbox.Bindings do
 
   @spec check(term()) :: :ok | {:error, atom()}
   def check(%__MODULE__{} = b) do
+    if :persistent_term.get(@accepted, nil) === b, do: :ok, else: check_all(b)
+  end
+
+  def check(_), do: {:error, :invalid_bindings}
+
+  @doc """
+  `check/1`, and remembers `b` and its targets if they are accepted. For setup only:
+  replacing what is remembered makes the VM scan every process.
+  """
+  @spec remember(term()) :: :ok | {:error, atom()}
+  def remember(b) do
+    with :ok <- check(b),
+         :ok <- VerifiedTarget.remember_targets(b.fixture_targets),
+         do: :persistent_term.put(@accepted, b)
+  end
+
+  defp check_all(b) do
     cond do
       Enum.sort(Map.keys(b)) != @all_keys ->
         {:error, :invalid_bindings}
@@ -58,8 +84,6 @@ defmodule Telelem.Sandbox.Bindings do
         :ok
     end
   end
-
-  def check(_), do: {:error, :invalid_bindings}
 
   @doc false
   def targets_ok?(ts) when is_map(ts) and map_size(ts) in 1..16 do

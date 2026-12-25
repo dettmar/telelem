@@ -73,14 +73,16 @@ defmodule Telelem.Sandbox.Bootstrap do
          {:ok, b} <- build(doc, pol) do
       if PathPolicy.under?(path, b.sandbox_store_root),
         do: {:error, :bootstrap_path_inside_store_root},
-        else: {:ok, b}
+        else: accepted(b)
     end
   end
 
   @spec from_map(map(), keyword()) :: {:ok, Bindings.t()} | {:error, error()}
   def from_map(doc, opts) do
-    with {:ok, pol} <- policy(opts), do: build(doc, pol)
+    with {:ok, pol} <- policy(opts), {:ok, b} <- build(doc, pol), do: accepted(b)
   end
+
+  defp accepted(b), do: with(:ok <- Bindings.remember(b), do: {:ok, b})
 
   # ── policy ────────────────────────────────────────────────────────────────
 
