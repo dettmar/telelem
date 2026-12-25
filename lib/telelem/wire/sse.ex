@@ -84,6 +84,17 @@ defmodule Telelem.Wire.SSE do
     end
   end
 
+  @doc """
+  Whether `rest` holds nothing but blank lines and whole comment lines. Anything else
+  at the end of a body, an unended line included, is an event cut short, or one that a
+  client reads and this splitter did not cut (a blank line of mixed endings).
+  """
+  @spec nothing_left?(binary()) :: boolean()
+  def nothing_left?(rest) do
+    {unended, lines} = rest |> String.split(["\r\n", "\n", "\r"]) |> List.pop_at(-1)
+    unended == "" and Enum.all?(lines, &(&1 == "" or String.starts_with?(&1, ":")))
+  end
+
   @doc "Classifies one complete event (see the moduledoc grammar)."
   @spec classify(binary()) :: kind()
   def classify(ev) do

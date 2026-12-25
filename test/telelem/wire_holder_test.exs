@@ -162,7 +162,10 @@ defmodule Telelem.WireHolderTest do
     {"a whole second answer after the last chunk", :finished,
      [@head, :all, @last <> @head <> @last]},
     {"extra bytes after the trailers", :finished, [@head, :all, "0\r\nx-a: b\r\n\r\nHTTP/1.1"]},
-    {"a partial event after [DONE]", :finished, [@head, :all, :partial, @last]},
+    {"a partial event after [DONE]", {:protocol_violation, :unparsed_after_done},
+     [@head, :all, :partial, @last]},
+    {"a comment line without a blank line after [DONE]", :finished,
+     [@head, :all, :comment, @last]},
     {"a 500 with a complete body", {:upstream_status, 500},
      ["HTTP/1.1 500 No\r\ncontent-length: 2\r\n\r\nno"]},
     {"a 429 with a chunked body", {:upstream_status, 429},
@@ -976,6 +979,7 @@ defmodule Telelem.WireHolderTest do
   defp bytes(:all), do: chunk(all("x"))
   defp bytes(:event), do: chunk(event("x"))
   defp bytes(:partial), do: chunk("data: {\"cho")
+  defp bytes(:comment), do: chunk(": heartbeat\n")
   defp bytes(:answer), do: Enum.join(ok("smuggled"))
   defp bytes(step), do: step
 
