@@ -45,6 +45,13 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       name itself. Dates were never part of `check/2`: an expired CA is refused
       in the handshake, also when it expires while the VM runs.
 
+  **Remembered targets.** The whole answer of `check/2` depends on its two
+  arguments alone. So `Telelem.Sandbox.Bindings.remember/1`, called once by
+  `Telelem.Sandbox.Bootstrap`, also remembers the targets it accepted, and
+  `check/2` answers `:ok` at once for a target that is identical (`===`, every
+  field) to the one remembered under the same ID. Any other value gets the full
+  check. The next accepted `Bindings` replace them.
+
   **Decoded CAs.** `connect_opts/1` hands `ssl` the remembered certificates in
   decoded form, which `ssl` and Mint otherwise make from the same bytes at every
   connection. They are found by the complete DER too.
@@ -73,6 +80,8 @@ defmodule Telelem.Sandbox.VerifiedTarget do
   @max_accepted 128
   # `:persistent_term`: those CAs decoded, DER => {`:otp` form, `:plain` form}.
   @decoded {__MODULE__, :decoded_cas}
+  # `:persistent_term`: the targets of the last accepted `Bindings`, by ID.
+  @targets {__MODULE__, :accepted_targets}
 
   @enforce_keys [:deployment_id, :scheme, :host, :address, :port, :cacerts, :ca_sha256]
   defstruct @enforce_keys
@@ -115,6 +124,23 @@ defmodule Telelem.Sandbox.VerifiedTarget do
   """
   @spec check(term(), String.t()) :: :ok | {:error, atom()}
   def check(%__MODULE__{} = t, id) do
+    case :persistent_term.get(@targets, nil) do
+      %{^id => known} when known === t -> :ok
+      _ -> check_all(t, id)
+    end
+  end
+
+  def check(_, _), do: {:error, :target_unverified}
+
+  @doc false
+  # For `Telelem.Sandbox.Bindings.remember/1`, at setup. Remembers all or none.
+  def remember_targets(%{} = targets) do
+    if Enum.all?(targets, fn {id, t} -> check(t, id) == :ok end),
+      do: :persistent_term.put(@targets, targets),
+      else: {:error, :target_unverified}
+  end
+
+  defp check_all(t, id) do
     cond do
       Enum.sort(Map.keys(t)) != @all_keys -> {:error, :target_unverified}
       not Id.valid?(id) or t.deployment_id != id -> {:error, :target_id_mismatch}
@@ -126,8 +152,6 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       true -> :ok
     end
   end
-
-  def check(_, _), do: {:error, :target_unverified}
 
   @doc """
   TLS options for Mint/`:ssl`: fixture CA only, peer verification on,
