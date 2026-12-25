@@ -16,7 +16,7 @@ The PM may choose either "proven passive handoff" or "proven credit-driven reade
 
 - **Ownership.** One `Telelem.Wire.Upstream` process owns one Mint connection and its TLS socket for the socket's whole life. (This is the M1 test gateway. In the ordinary composition an attempt is the only owner while its request runs, but it may take over a connection that an earlier one left after a complete exchange, and leave its own: `docs/m2a-contracts.md` §2, "Upstream connections".) Mint runs in `:passive` mode, so `Mint.HTTP.stream/2` never re-arms the socket. The attempt arms it itself with `:ssl.setopts(sock, active: :once)` from its `receive` loop. It is never blocked in I/O, and it sees cancel, credit and the coordinator's `:DOWN` immediately. When the owner is killed, the socket is closed. This is tested by `wire_upstream_test`'s "killing the attempt" case.
 - **Read side.** The attempt arms only while its *retained* bytes are below `high_water`. Retained bytes are Mint's undecoded buffer plus the partial SSE frame plus complete events not yet transferred plus a held `[DONE]`. Arming is the only *preventive* control. At most one TLS delivery is in flight to its mailbox. When it stops arming, it stops reading, and TCP flow control then reaches the fixture.
-- **Write side.** `Handoff.transfer/2` (one whole SSE event) runs only while the attempt holds byte credit. The initial credit is `window`. The Bandit handler returns `n` bytes of credit only after `Plug.Conn.chunk/2` returned `:ok` for those bytes. So bytes accepted by the coordinator but not yet written downstream are always ≤ `window`.
+- **Write side.** `Handoff.transfer/2` (whole SSE events, one or several: see "Events in one write") runs only while the attempt holds byte credit. The initial credit is `window`. The Bandit handler returns `n` bytes of credit only after `Plug.Conn.chunk/2` returned `:ok` for those bytes. So bytes accepted by the coordinator but not yet written downstream are always ≤ `window`.
 - **Overflow.** `max_event` and `hard_cap` are **abort thresholds checked after** a delivery has been appended and parsed. They are not a memory ceiling. Before the check, the attempt already holds its previous retained bytes (< `high_water`) plus that delivery, plus transient parse copies. The gateway does not control the size of one delivery. Crossing either threshold causes an **abort**. Before commit the result is `failed` (502); after commit it is `incomplete`. Nothing is dropped silently and nothing resumes.
 
 ### Declared budget (`Telelem.Wire.Limits.new/0`, written to `slow_consumer.declared.json` before the run starts)
@@ -35,6 +35,17 @@ The PM may choose either "proven passive handoff" or "proven credit-driven reade
 | `response_timeout_ms` | 30,000 | upstream idle timeout while armed, and downstream `send_timeout` |
 
 `Limits.new/1` rejects inconsistent budgets, for example `max_event > window` or `max_event ≥ high_water` (a split event would deadlock).
+
+### Events in one write
+
+This was added after the M1 runs below, in which each event was its own transfer and its own downstream chunk. Now events that are **already complete and waiting** go out in one transfer, so in one downstream chunk and one TLS write.
+
+- **Nothing waits.** The attempt takes what is in its queue at that moment. There is no timer and no minimum size. An event that arrives alone goes out alone and at once, as before, so evenly paced streams are not delayed.
+- **Bytes and order are the same.** Only the chunk borders differ. A write holds whole events only, never part of one. HTTP chunk borders carry no meaning in SSE; a client that takes one chunk for one event was never safe.
+- **Bounds.** One write holds at most what the credit allows, so bytes in flight are still ≤ `window`. It also holds at most 16,384 B, one TLS record, unless a single event is larger; that event then goes alone. Two reasons for this second limit: a blocked write is cut off after 30 s, so a larger write would drop slow clients that kept up with single events, and it caps the extra copy. While a joined write is built and handed over, its bytes count as retained and are also in the copy, so a stream can hold at most 16,384 B above the declared bounds for that moment.
+- **`[DONE]` is never joined.** It is not in the queue. It is still held until the body is complete and then goes out in a write of its own.
+- **Counting.** `events_forwarded` counts events. The requester's `chunks` counts writes, so it can be lower.
+- **Why.** Each write costs a call to the coordinator, a TLS record, a system call and a credit message. In a benchmark whose upstream sends its events in a burst, the highest request rate rose by 20.6% (99% interval 18.4 to 22.9). For paced streams it saves almost nothing, and the delay of later tokens was no worse (p99 +0.08 ms, −0.06 to +0.22). Those figures are from one machine over loopback, 5 paired starts, and from a trial without the 16,384 B limit.
 
 ## Truthful termination rules (narrow M1 grammar)
 
@@ -127,7 +138,7 @@ The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Band
 
 - If the downstream client disconnects while the upstream is silent, the gateway notices only on its **next write**, or after the upstream idle timeout (30 s) or the send timeout. Bandit's HTTP/1 handler does not read the socket during a plug call. The tested disconnect happens during a blocked write.
 - A downstream abort is Bandit's normal TLS close (close_notify + FIN), not an RST. Truncation is detected by HTTP/1.1 chunked framing (h11 "incomplete chunked read"). An HTTP/1.0 or close-delimited client could not tell the difference. Only chunked HTTP/1.1 is supported.
-- Each SSE event is one downstream chunk, with no coalescing. Credit is bytes per event, so `max_event ≤ window` is required.
+- One downstream chunk can hold several SSE events, but only events that were already waiting ("Events in one write"). An event is never split over transfers, so `max_event ≤ window` is required.
 - The reference reset case orders the RST after the gateway forwarded the fragment (fixture `hold`). The immediate-RST variant passed via commit in 5/5 runs, but the race is not eliminated.
 - No authority/admission is wired in (`authority: nil`). Spend settlement, two-instance fencing and the admission model are TEL-002/003/006.
 - Cross-process timings use wall clocks and are approximate. In-gateway timings use BEAM monotonic µs.

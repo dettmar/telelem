@@ -170,12 +170,12 @@ defmodule Telelem.Serve.FallbackTest do
       go(r, run(cfg))
       assert_receive {:result, ^r, {:complete, ev, pv}}, @io
 
-      assert %{chunks: 21, credit: ^total, elected: true, cancel: :not_submitted} = ev
+      assert %{credit: ^total, elected: true, cancel: :not_submitted} = ev
       assert %{elected: :backup, outcome: {:done, _}} = pv
       # One request, only at the backup, with the one prepared body.
       assert_received {:upstream_request, ^port, @body}
       refute_received {:upstream_request, _, _}
-      assert written() == events ++ [@marker]
+      assert written_events(ev) == events ++ [@marker]
 
       # The deployment in the evidence is the one that was dialed.
       assert [
@@ -507,8 +507,8 @@ defmodule Telelem.Serve.FallbackTest do
 
     # The client's whole stream, its end and the receipt all precede the kill.
     assert_receive {:result, ^r, {:complete, ev, pv}}, @io
-    assert %{chunks: 2, terminal: :written, outcome: :done, cancel: :not_submitted} = ev
-    assert written() == [event(1), stop(), @marker]
+    assert %{terminal: :written, outcome: :done, cancel: :not_submitted} = ev
+    assert written_events(ev) == [event(1), stop(), @marker]
     before = receipt!(ctx, ev.request_id)
     assert %{observed_outcome: :done, exposure: :possible} = before
 
@@ -634,6 +634,20 @@ defmodule Telelem.Serve.FallbackTest do
     after
       0 -> Enum.reverse(acc)
     end
+  end
+
+  # What a completed answer wrote, event by event. One write may carry several, but
+  # only whole ones, and the marker goes alone, last. `chunks` counts the others.
+  defp written_events(ev) do
+    writes = written()
+    assert {data, [@marker]} = Enum.split(writes, -1)
+    assert ev.chunks == length(data) and ev.chunks > 0
+    assert ev.credit == data |> Enum.map(&byte_size/1) |> Enum.sum()
+
+    Enum.flat_map(writes, fn w ->
+      {events, [""]} = w |> String.split("\n\n") |> Enum.split(-1)
+      Enum.map(events, &(&1 <> "\n\n"))
+    end)
   end
 
   # ── tracing (the requester's own calls) ─────────────────────────────────

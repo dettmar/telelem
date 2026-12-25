@@ -338,7 +338,7 @@ defmodule Telelem.WireHolderTest do
       :ok = :sys.resume(r.h)
       r = await!(r)
       assert {:ended, :dispatch_error, %{claim: :possible}} = r.result
-      assert r.chunks == []
+      assert r.events == []
       possible_and_final!(r)
       assert_receive {:closed, 1}, @soon
       refute_received {:request, _, _, _}
@@ -364,7 +364,7 @@ defmodule Telelem.WireHolderTest do
       finished(run!(c))
       r = run!(c, backup: true)
       assert {:ended, :upstream_broken, %{claim: :possible}} = r.result
-      refute @done in r.chunks
+      refute @done in r.events
       possible_and_final!(r)
       assert_received {:request, 1, 1, _}
       assert_received {:request, 1, 2, _}
@@ -816,17 +816,23 @@ defmodule Telelem.WireHolderTest do
   defp await!(%{h: h, owner: o} = r) do
     assert_receive {:telelem_wire, ^o, :primary, result}, @t
     gone!(r)
-    Map.merge(r, %{result: result, chunks: chunks(h, [])})
+    Map.merge(r, %{result: result, events: events(h, [])})
   end
 
   defp gone!(%{owner: o, ref: ref}),
     do: assert_receive({:telelem_owner_witness, ^ref, :owner_down, ^o}, @t)
 
-  defp chunks(h, acc) do
+  # The events the requester got, in order. One transfer may carry several, but
+  # only whole ones, and [DONE] never with others.
+  defp events(h, acc) do
     receive do
-      {:telelem_handoff, ^h, {:data, b}} -> chunks(h, [b | acc])
+      {:telelem_handoff, ^h, {:data, b}} ->
+        {events, [rest]} = b |> String.split("\n\n") |> Enum.split(-1)
+        assert rest == "" and events != [], "not whole events: #{inspect(b)}"
+        if String.contains?(b, "[DONE]"), do: assert(b == @done)
+        events(h, acc ++ Enum.map(events, &(&1 <> "\n\n")))
     after
-      0 -> Enum.reverse(acc)
+      0 -> acc
     end
   end
 
@@ -834,7 +840,7 @@ defmodule Telelem.WireHolderTest do
   defp finished(%{h: h} = r) do
     assert {:ended, :finished, %{claim: :possible, cleaned_ack: :ok}} = r.result
     assert_receive {:telelem_handoff, ^h, {:done, _}}, @t
-    r.chunks
+    r.events
   end
 
   defp refused_with_backup!(%{h: h} = r) do
