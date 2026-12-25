@@ -392,10 +392,10 @@ defmodule Telelem.Serve.HTTP do
     * **No automatic retry**: an answer to a request that may have been sent
       upstream also has `x-should-retry: false`, which the OpenAI SDKs obey. That is
       every error answer after `run/5` was called, but for two: an upstream's 429,
-      and an answer with proof that nothing was sent. The proof is Requester's
-      `exposure: :none`; for a failed start, that no GO was sent; or that Requester
-      refused its arguments. Missing evidence is no proof, so the fixed `:internal`
-      response after an unknown result has the header too.
+      whose retry is left to the client, and an answer with proof that nothing was
+      sent. The proof is Requester's `exposure: :none`; for a failed start, that no GO
+      was sent; or that Requester refused its arguments. Missing evidence is no proof,
+      so the fixed `:internal` response after an unknown result has the header too.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
       does not compress it) and exactly one
@@ -598,7 +598,7 @@ defmodule Telelem.Serve.HTTP do
     {"cache-control", "no-cache, no-transform"}
   ]
 
-  # Read by the OpenAI SDKs before the status. See "No automatic retry".
+  # The OpenAI SDKs obey it whatever the status. See "No automatic retry".
   @no_retry [{"x-should-retry", "false"}]
 
   @forbidden [:permission_denied, :mode_mismatch, :target_denied]
