@@ -34,7 +34,7 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": 
 SLOTS, CLIENTS = 128, 512
 DEADLINE_S, IDLE_S = 5, 15  # the route's deadline in the sandbox; the gateway's limit for an idle client connection
 TRIES = 3
-CHECKS = 98  # in a full run, so that a case that silently checks less is a failure
+CHECKS = 99  # in a full run, so that a case that silently checks less is a failure
 LIMIT_S = 600
 
 failed, total, current = [], 0, ""
@@ -106,7 +106,8 @@ class Seen:
         if isinstance(e, openai.APIStatusError):
             self.head(e.response)
             self.error |= {"status": e.status_code, "code": e.code, "body": e.body, "message": str(e),
-                           "retry_after": e.response.headers.get("retry-after")}
+                           "retry_after": e.response.headers.get("retry-after"),
+                           "should_retry": e.response.headers.get("x-should-retry")}
 
     def right(self, lane="a"):
         return (self.error, self.text, self.finish) == (None, f"{self.prompt} from {lane}", "stop")
@@ -319,14 +320,15 @@ class Check:
 
     def upstream_errors(self):
         kinds = ("ingress", "dispatch", "terminal")
-        for status, want in ((429, ["RateLimitError", 429, "upstream_rate_limited", 429, "1"]),
-                             (500, ["InternalServerError", 502, "upstream_error", 500, None])):
+        for status, want in ((429, ["RateLimitError", 429, "upstream_rate_limited", 429, "1", None]),
+                             (500, ["InternalServerError", 502, "upstream_error", 500, None, "false"])):
             self.up.set_fault("a", "status", code=status, message="upstream text")
             mark = self.mark()
             s = call(self.sync, f"status-{status}")
             e = s.error or {}
-            check(f"{status}: type, status, code, upstream_status, Retry-After", want,
-                  [e.get("type"), e.get("status"), e.get("code"), (e.get("body") or {}).get("upstream_status"), e.get("retry_after")])
+            check(f"{status}: type, status, code, upstream_status, Retry-After, x-should-retry", want,
+                  [e.get("type"), e.get("status"), e.get("code"), (e.get("body") or {}).get("upstream_status"), e.get("retry_after"),
+                   e.get("should_retry")])
             check(f"{status}: sent once, not to b, no upstream text", [1, 0, False],
                   [len(self.since(mark)), len(self.since(mark, "b")), "upstream text" in json.dumps(e)])
             say(note=f"{status}: message the user sees", got=e.get("message"))
@@ -335,7 +337,7 @@ class Check:
         check("the next call works", True, call(self.sync, "after errors").right())
 
     def default_retries(self):
-        """The SDK's default is 2 retries. Recorded: how often one call then reaches the upstream."""
+        """The SDK's default is 2 retries. It repeats a 429, but not an answer to a request that may have been sent."""
         with self.client(retries=openai.DEFAULT_MAX_RETRIES) as c:
             self.up.queue_faults("a", [{"kind": "status", "code": 429}])
             mark, start = self.mark(), time.monotonic()
@@ -345,7 +347,7 @@ class Check:
             self.up.set_fault("a", "status", code=500)
             mark = self.mark()
             s = call(c, "retry-500")
-            say(note="one call with SDK defaults while the upstream answers 500: upstream requests", got=len(self.since(mark)), error=s.error["type"])
+            check("500: the error at once, 1 send", ["InternalServerError", 1], [(s.error or {}).get("type"), len(self.since(mark))])
 
     def cut_stream(self):
         """The upstream breaks off once the SDK has the fragment. Any sooner, and a reset could overtake it."""
@@ -456,7 +458,8 @@ class Check:
                 return mark, held, extra, await acall(c, "after")
         mark, held, extra, after = asyncio.run(run())
         e = extra.error or {}
-        check("call 129: type, status, code", ["InternalServerError", 503, "unavailable"], [e.get("type"), e.get("status"), e.get("code")])
+        check("call 129: type, status, code, x-should-retry", ["InternalServerError", 503, "unavailable", None],
+              [e.get("type"), e.get("status"), e.get("code"), e.get("should_retry")])
         say(note="call 129: message the user sees", got=e.get("message"))
         check("the 128 end right, and so does the next call", [SLOTS, True], [sum(s.right() for s in held), after.right()])
         check("the upstream never got call 129", SLOTS + 1, len(self.since(mark)))
