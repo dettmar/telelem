@@ -359,11 +359,17 @@ defmodule Telelem.Serve.TreeTest do
     await_reserve!(ctx.auth, h, o)
 
     # End it without a dial: the requester's loss reaches both the guard
-    # (trigger) and the coordinator (which cancels the attach); either may
-    # end the owner first, so only the confirmed end is asserted here.
+    # (trigger) and the coordinator (which cancels the attach and, once the
+    # attempt is closed, stops). The guard names the first :DOWN it handles:
+    # the requester's, the owner's or the coordinator's. Different processes'
+    # :DOWNs have no order, so any of the three can be first. The coordinator
+    # must have ended by itself, on that loss (:normal).
+    hm = Process.monitor(h)
+    assert %{outcome: nil} = :sys.get_state(h)
     Process.exit(r.req, :kill)
     assert_receive {:telelem_owner_guard, ^gref, :owner_down, cause, _how}, @t
-    assert cause in [:requester_down, :owner_exited]
+    assert cause in [:requester_down, :owner_exited, :handoff_down]
+    assert_receive {:DOWN, ^hm, :process, ^h, :normal}, @t
     assert_receive {:telelem_owner_witness, ^gref, :owner_down, ^o}, @t
     refute Process.alive?(o)
     :ok = :sys.resume(ctx.auth)
