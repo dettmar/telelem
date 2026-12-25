@@ -1135,7 +1135,7 @@ defmodule Telelem.Wire.Upstream do
   # stream is damaged; it is passed on unchanged.
   @supported_finish ["stop", "length", "tool_calls", "content_filter", "function_call"]
 
-  defp enqueue({kind, ev}, s) do
+  defp enqueue({kind, ev, finish}, s) do
     s = %{s | stats: %{s.stats | events_in: s.stats.events_in + 1}}
 
     cond do
@@ -1162,7 +1162,7 @@ defmodule Telelem.Wire.Upstream do
         %{push(s, kind, ev) | ended: {:error_event, error_message(ev)}}
 
       kind == :semantic ->
-        s |> track_finish(SSE.finish_reasons(ev)) |> push(kind, ev)
+        s |> track_finish(finish) |> push(kind, ev)
 
       true ->
         push(s, kind, ev)

@@ -51,6 +51,7 @@ Supplying a different identity or a different commit fails before any boot or sc
 - **Telemetry producer patch:** right after the unpack and before `mix deps.compile`, `telemetry-patch fresh` (below) patches the two emitters. After `deps.compile`, and again on the assembled `rt/`, `telemetry-patch check-ebin` must pass.
 - **Boot hook app `telelem_runtime`:** built from `telelem_runtime.app` and `telelem_runtime_app.erl`. It depends on `kernel`, `stdlib`, `ssl` and `telelem`, so it can start only when every application in the closure is running, and it is started last.
 - **Closure:** resolved from the `.app` files, starting at `telelem_runtime`. It must equal `app-closure`: 21 apps, plus `castore` recorded as absent. Each app's `ebin/` gets exactly `APP.app` plus its declared `.beam` files, which leaves out, for example, the undeclared ASN.1 compiler modules in OTP's asn1 `ebin/`. `priv/` is copied as is.
+- **Protocols:** `mix compile` consolidates the protocols of the build, the ones of Elixir and the dependencies included, into `_build/prod/lib/telelem/consolidated`. The artifact gets those beams in place of the ones in each app's `ebin/`. A consolidated protocol knows its implementations and does not search for them on every call.
 - **Release files:** `systools:make_script` with `no_dot_erlang` and `warnings_as_errors`, with every path under `$TELELEM`. `sys.config` is copied byte for byte (SHA-256 `b622309e…8dc3`, the Sol treatment file).
 
 ## Telemetry producer patch (`telemetry-patch`)
@@ -90,24 +91,25 @@ Full digests are in the tool. The metadata file is the tarball's own `metadata.c
 
 ## Static check (`telelem_rt_build:check/1`)
 
-`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It is unchanged from the reviewed historical candidate. Beside it, the same container now runs `telemetry-patch check-ebin` on `rt/lib/bandit-1.14.1/ebin` and `rt/lib/thousand_island-1.6.0/ebin` (above). It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
+`build` runs it at the end of the build, and `verify` runs it again, in a container, on `rt/` mounted read-only. It is unchanged from the reviewed historical candidate, except for the protocol check. Beside it, the same container now runs `telemetry-patch check-ebin` on `rt/lib/bandit-1.14.1/ebin` and `rt/lib/thousand_island-1.6.0/ebin` (above). It makes **selected structural checks** of staged bytes that are already trusted. Its inputs are `rt/` and the tool files `app-closure` and `sys.config`. It checks:
 
 - The `rt/`, `lib/` and `releases/0.1.0` listings against `app-closure`. Each app directory holds `ebin/`, and optionally `priv/`. Each `ebin/` listing is exactly `APP.app` plus one `.beam` per module that `.app` declares, and the `.app` `vsn` is the closure's.
 - The hook's `.app` term is exact.
 - The hook's decision functions, on synthetic inputs (see "The hook" below).
 - The `.rel` term is exact, and `.boot` decodes to the `.script` term.
 - Every script `path` entry begins with the literal string `$TELELEM/lib/`. This is a string-prefix test: the path is not normalized, and `..` segments are not rejected. Only two app-load instructions are recognized: the `application_controller` kernel process that loads kernel, and `{apply,{application,load,[{application,A,_}]}}` for every other app. The check requires exactly one kernel load of that form, and other loads that name exactly the closure minus kernel. Other instruction shapes are not interpreted as loads. The `start_boot` set is the closure, all permanent. The last two instructions are the `start_boot` of `telelem_runtime` and `{progress,started}`. Every apply calls module `application` (which function is not checked), there is no `c:erlangrc`, only known instruction kinds occur, and the kernel processes are exactly `application_controller`, `heart` and `logger`.
+- Every protocol, a module that exports `__protocol__/1`, says that it is consolidated.
 - The `sys.config` digest and term are exact.
 - No entry is a symlink or anything other than a regular file or a directory, and no file has a denied source or script suffix.
 
 It does **not** check:
 
-- `.beam` contents or digests (the manifest pins those);
+- other `.beam` contents, or digests (the manifest pins those);
 - any `.app` term other than the hook's, beyond `vsn` and `modules`;
 - `priv/` contents;
 - the order of the other instructions, `primLoad` lists or the ERTS in the image.
 
-It is not a defence against an adversarial artifact. It loads the artifact's compiled hook beam into the checker VM and calls it, so a hostile `rt/` would run its own code there. Run it only on an artifact whose identity has already been checked as above.
+It is not a defence against an adversarial artifact. It loads the artifact's compiled hook and protocol beams into the checker VM and calls them, so a hostile `rt/` would run its own code there. Run it only on an artifact whose identity has already been checked as above.
 
 ## The containment step (`Telelem.Serve.LoggerContainment`, serving-owned)
 
@@ -251,6 +253,6 @@ The reviewed historical README, with the full two-pin procedure and the caveats 
 - **Output comparison exercised offline only:** the byte-exact comparison and the no-replay diagnostics are exercised by `test/runtime/verify_output_test.exs` with a stand-in `identity` and `docker` on synthetic captures. No real artifact VM has been run with this `verify` yet (a new artifact from this commit is needed).
 - **Stable staging:** a read-only bind does not freeze host bytes. The tools checkout and `OUT` must be trusted and unchanging while `build` and `verify` run (their live `/tools` and `/rt` mounts), and OUT and BOOT_DIR must be trusted, stable staging until the VM exits. The two `identity` passes and the in-VM byte recheck are checks at single moments, the latter corroboration after load.
 - **Not reproducible byte for byte:** see "Identity and reproducibility" above.
-- **Protocols and ERTS:** protocols are not consolidated. ERTS comes from the image, not the artifact.
+- **ERTS:** ERTS comes from the image, not the artifact.
 - **Trust:** the Docker daemon and the image are trusted.
 - **Not covered:** any real run of `launch boot-artifact` (ordinary tests check only its argv and host-directory refusals with a fake docker and its mounts, pre-BEAM list and environment statically, `test/route_store/launch_test.exs`), any run of the foreground entry, startup authorization, and the v2 or v3 rehearsal as a whole: its parts are tested in ordinary test VMs, with `Diagnostics.check/0` in place of the full gate and without the container's network. `test/route_store/foreground_stop_test.exs` runs the entry's decision functions and its production close against a real `FileStore` in a separate, non-distributed test VM, once healthy and once held at the store's existing `:cas_synced` barrier. That test VM is not the artifact VM. The test does not exercise `main/1`, `real_io/4`, the signal handler or the halt. The stderr sink is tested only offline: `rs_stderr_sink` with the image's `/bin/sh` on real device nodes, ordinary files and paths (an open that fails after the check is reached through a test seam that replaces only the stat check, `rs_null_dev`), and `stderr_sink/2` on real stat results and in child VMs whose fd 2 is `/dev/null`, a file or `/dev/zero` (`test/route_store/artifact_entry_test.exs`, `stderr_sink_test.exs`). The stdout sink and the event channel are tested the same way (also `test/route_store/event_channel_test.exs`: real pipes, delivery, a reader that does not read, a reader that is gone). None of these tests runs in the artifact container or VM. Earlier v2 rehearsals of built artifacts did pass both sinks and deliver events there, which says nothing about the refusal and failure cases.

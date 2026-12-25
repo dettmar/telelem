@@ -48,10 +48,11 @@ defmodule Telelem.Wire.SSE do
 
   @type kind ::
           :comment | :done | :bad_sentinel | :error_event | :semantic | :preamble | :unsupported
-  @type event :: {kind(), binary()}
+  @typedoc "Kind, bytes as received, and the non-empty `finish_reason` values it carries."
+  @type event :: {kind(), binary(), [term()]}
 
   @doc """
-  Appends `data` to `rest` and splits off complete events.
+  Appends `data` to `rest` and splits off complete events. Each is decoded once.
 
   Returns `{:ok, [event], rest}` or `{:overflow, bytes}`.
   """
@@ -73,7 +74,8 @@ defmodule Telelem.Wire.SSE do
 
       pos ->
         <<ev::binary-size(^pos), more::binary>> = buf
-        split(more, [{classify(ev), ev} | acc], max_event)
+        {kind, finish} = verdict(ev)
+        split(more, [{kind, ev, finish} | acc], max_event)
     end
   end
 
@@ -98,13 +100,31 @@ defmodule Telelem.Wire.SSE do
 
   @doc "Classifies one complete event (see the moduledoc grammar)."
   @spec classify(binary()) :: kind()
-  def classify(ev) do
+  def classify(ev), do: ev |> verdict() |> elem(0)
+
+  # The usual event, one `data: ` line and one empty line with LF, needs no line
+  # splitting. `general/1` gives the same answer for it.
+  defp verdict("data: " <> tail = ev) do
+    size = byte_size(tail) - 2
+
+    case :binary.match(tail, ["\n", "\r"]) do
+      {^size, 1} when binary_part(tail, size, 2) == "\n\n" ->
+        classify_data(binary_part(tail, 0, size))
+
+      _ ->
+        general(ev)
+    end
+  end
+
+  defp verdict(ev), do: general(ev)
+
+  defp general(ev) do
     # Runs of lines without a blank one between them.
     runs = ev |> String.split(["\r\n", "\n", "\r"]) |> Enum.chunk_by(&(&1 == ""))
 
     case Enum.reject(runs, &(hd(&1) == "")) do
       [lines] -> classify_lines(lines)
-      _ -> :unsupported
+      _ -> {:unsupported, []}
     end
   end
 
@@ -113,9 +133,9 @@ defmodule Telelem.Wire.SSE do
     parsed = Enum.map(fields, &field/1)
 
     cond do
-      fields == [] -> :comment
-      comments != [] -> :unsupported
-      Enum.any?(parsed, fn {name, _} -> name != "data" end) -> :unsupported
+      fields == [] -> {:comment, []}
+      comments != [] -> {:unsupported, []}
+      Enum.any?(parsed, fn {name, _} -> name != "data" end) -> {:unsupported, []}
       true -> classify_data(Enum.map_join(parsed, "\n", &elem(&1, 1)))
     end
   end
@@ -128,43 +148,29 @@ defmodule Telelem.Wire.SSE do
     end
   end
 
-  defp classify_data("[DONE]"), do: :done
-  defp classify_data("[DONE]" <> _), do: :bad_sentinel
+  defp classify_data("[DONE]"), do: {:done, []}
+  defp classify_data("[DONE]" <> _), do: {:bad_sentinel, []}
 
   defp classify_data(payload) do
     case JSON.decode(payload) do
       {:ok, %{} = obj} ->
         cond do
-          truthy?(obj["error"]) -> :error_event
-          bad_delta?(obj) -> :unsupported
-          semantic?(obj) -> :semantic
-          true -> :preamble
+          truthy?(obj["error"]) -> {:error_event, []}
+          bad_delta?(obj) -> {:unsupported, []}
+          semantic?(obj) -> {:semantic, finish_reasons(obj)}
+          true -> {:preamble, []}
         end
 
       _ ->
-        :unsupported
+        {:unsupported, []}
     end
   end
 
-  @doc """
-  The `finish_reason` values carried by a data event (empty if none or if it
-  is not a JSON object). Used to check the terminal grammar.
-  """
-  @spec finish_reasons(binary()) :: [term()]
-  def finish_reasons(ev) do
-    payload =
-      ev
-      |> String.split(["\r\n", "\n", "\r"], trim: true)
-      |> Enum.map_join("\n", &(&1 |> field() |> elem(1)))
+  # Used to check the terminal grammar.
+  defp finish_reasons(%{"choices" => choices}) when is_list(choices),
+    do: for(%{} = ch <- choices, present?(ch["finish_reason"]), do: ch["finish_reason"])
 
-    case JSON.decode(payload) do
-      {:ok, %{"choices" => choices}} when is_list(choices) ->
-        for %{} = ch <- choices, present?(ch["finish_reason"]), do: ch["finish_reason"]
-
-      _ ->
-        []
-    end
-  end
+  defp finish_reasons(_), do: []
 
   # `semantic?/1` reads fields of every delta: on anything else it would raise, and the
   # stack trace in the log could show the value.

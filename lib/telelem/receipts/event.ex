@@ -47,6 +47,9 @@ defmodule Telelem.Receipts.Event do
   @exposures [:none, :possible, :unknown]
   @int64_min -0x8000000000000000
   @int64_max 0x7FFFFFFFFFFFFFFF
+  # The encoding of the largest valid event: 64-byte ids and the longest of every other
+  # field (a test builds it).
+  @max_encoded 313
 
   @enforce_keys @fields
   defstruct @fields
@@ -91,7 +94,7 @@ defmodule Telelem.Receipts.Event do
   Validate input into an `%Event{}`. Never raises.
   """
   @spec new(term()) :: {:ok, t()} | {:error, reason()}
-  def new(%__MODULE__{} = event), do: event |> Map.from_struct() |> new()
+  def new(%__MODULE__{} = event) when map_size(event) == length(@fields) + 1, do: validate(event)
 
   def new(input) when is_list(input) do
     if Keyword.keyword?(input) and length(input) == length(Enum.uniq_by(input, &elem(&1, 0))),
@@ -99,19 +102,26 @@ defmodule Telelem.Receipts.Event do
       else: {:error, {:invalid, :shape}}
   end
 
-  def new(input) when is_map(input) and not is_struct(input) do
-    cond do
-      map_size(input) != length(@fields) or not Enum.all?(@fields, &Map.has_key?(input, &1)) ->
-        {:error, {:invalid, :shape}}
-
-      true ->
-        validate(input)
-    end
-  end
+  def new(input)
+      when is_map(input) and not is_struct(input) and map_size(input) == length(@fields),
+      do: validate(input)
 
   def new(_), do: {:error, {:invalid, :shape}}
 
-  defp validate(m) do
+  # `new/1` checked the size, so a map with all fields has no other.
+  defp validate(
+         %{
+           tenant_id: _,
+           request_id: _,
+           route_rev: _,
+           attempt: _,
+           deployment_id: _,
+           at_ms: _,
+           kind: _,
+           outcome: _,
+           exposure: _
+         } = m
+       ) do
     with :ok <- check(:tenant_id, valid_id?(m.tenant_id)),
          :ok <- check(:request_id, valid_id?(m.request_id)),
          :ok <-
@@ -127,9 +137,11 @@ defmodule Telelem.Receipts.Event do
          :ok <- check(:outcome, m.outcome in @outcomes),
          :ok <- check(:exposure, m.exposure in @exposures),
          :ok <- check(:outcome, m.kind != :terminal or m.outcome != :none) do
-      {:ok, struct!(__MODULE__, m)}
+      {:ok, Map.put(m, :__struct__, __MODULE__)}
     end
   end
+
+  defp validate(_), do: {:error, {:invalid, :shape}}
 
   defp check(_field, true), do: :ok
   defp check(field, _), do: {:error, {:invalid, field}}
@@ -155,6 +167,10 @@ defmodule Telelem.Receipts.Event do
 
     if valid_id?(t) and valid_id?(r), do: {t, r}, else: :unattributed
   end
+
+  @doc "Whether the canonical encoding of a valid event has at most `max` bytes."
+  @spec fits?(t(), pos_integer()) :: boolean()
+  def fits?(%__MODULE__{} = e, max), do: max >= @max_encoded or byte_size(encode(e)) <= max
 
   @doc "Canonical compact JSON encoding (see moduledoc)."
   @spec encode(t()) :: binary()

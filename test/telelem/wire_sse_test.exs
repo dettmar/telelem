@@ -30,7 +30,7 @@ defmodule Telelem.WireSSETest do
   test "accepts LF, CRLF and CR terminators byte for byte" do
     for sep <- ["\n\n", "\r\n\r\n", "\r\r"] do
       e = "data: [DONE]" <> sep
-      assert {:ok, [{:done, ^e}], ""} = SSE.feed("", e, 100)
+      assert {:ok, [{:done, ^e, []}], ""} = SSE.feed("", e, 100)
     end
   end
 
@@ -75,7 +75,9 @@ defmodule Telelem.WireSSETest do
             %{"choices" => %{"delta" => d}}
           ] do
         bad = ev(obj)
-        assert SSE.feed("", ok <> bad, 4096) == {:ok, [{:semantic, ok}, {:unsupported, bad}], ""}
+
+        assert SSE.feed("", ok <> bad, 4096) ==
+                 {:ok, [{:semantic, ok, []}, {:unsupported, bad, []}], ""}
       end
 
       # The SDK raises on the error, whatever is next to it.
@@ -96,7 +98,7 @@ defmodule Telelem.WireSSETest do
     # skipped, two events of broken JSON would read as one valid `stop`.
     [head, tail] = String.split(chunk, ~s("finish_reason"), parts: 2)
     split = head <> "\n\r\n: c\ndata: " <> ~s("finish_reason") <> tail
-    assert {:ok, [{:unsupported, ^split}], ""} = SSE.feed("", split, 4096)
+    assert {:ok, [{:unsupported, ^split, []}], ""} = SSE.feed("", split, 4096)
   end
 
   test "an event with a blank line inside is refused; blank lines before it are not" do
@@ -130,9 +132,41 @@ defmodule Telelem.WireSSETest do
     assert SSE.classify(ev(%{"error" => "x"})) == :error_event
     assert SSE.classify(ev(Map.put(delta(%{"content" => "a"}), "error", nil))) == :semantic
     assert SSE.classify(ev(Map.put(delta(%{"content" => "a"}), "error", %{}))) == :semantic
-    assert SSE.finish_reasons(ev(delta(%{}, "stop"))) == ["stop"]
-    assert SSE.finish_reasons(ev(delta(%{"content" => "a"}))) == []
-    assert SSE.finish_reasons("data: [DONE]\n\n") == []
+  end
+
+  test "a semantic event carries its non-empty finish reasons, whatever their type" do
+    two = %{"choices" => [%{"finish_reason" => "stop"}, 1, %{"finish_reason" => 7}]}
+
+    for {obj, reasons} <- [
+          {delta(%{}, "stop"), ["stop"]},
+          {delta(%{"content" => "a"}), []},
+          {delta(%{"content" => "a"}, ""), []},
+          {two, ["stop", 7]}
+        ] do
+      e = ev(obj)
+      assert SSE.feed("", e, 4096) == {:ok, [{:semantic, e, reasons}], ""}
+    end
+  end
+
+  test "the short path for one `data: ` line answers as the general one" do
+    # A blank line in front changes nothing for a client, and rules the short path out.
+    payloads =
+      ["", " ", "{", "[DONE]", "[DONE]x", " [DONE]", ":", ": c", "data: {}", "1", "[]", "\xFF"] ++
+        for obj <- [
+              delta(%{"content" => "a\r\nb"}),
+              delta(%{}, "stop"),
+              delta(1),
+              %{"error" => 1},
+              %{}
+            ],
+            do: JSON.encode!(obj)
+
+    for payload <- payloads do
+      short = "data: " <> payload <> "\n\n"
+      long = "\n" <> short
+      assert {:ok, [{kind, ^short, finish}], ""} = SSE.feed("", short, 4096)
+      assert SSE.feed("", long, 4096) == {:ok, [{kind, long, finish}], ""}
+    end
   end
 
   test "an event or partial frame over max_event overflows instead of growing" do
