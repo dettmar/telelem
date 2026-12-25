@@ -155,7 +155,7 @@ defmodule Telelem.Wire.Upstream do
       `VerifiedTarget.check(t, t.deployment_id)` accepts **and** whose
       `address` is IPv4 (`::1` is refused in this slice). The attempt dials
       `t.host` (proved equal to the canonical text of `t.address`, so no
-      name resolution) on `t.port`, with `VerifiedTarget.tls_opts(t)` only
+      name resolution) on `t.port`, with `VerifiedTarget.connect_opts(t)` only
       (fixture CA, `verify_peer`, `ssl` `log_level: :none`; no OS trust
       store fallback).
     * `d` is the coordinator's absolute `:terminal_deadline`
@@ -807,8 +807,9 @@ defmodule Telelem.Wire.Upstream do
         mode: :passive,
         protocols: [:http1],
         transport_opts:
-          VerifiedTarget.tls_opts(t) ++
+          VerifiedTarget.connect_opts(t) ++
             [
+              ciphers: ciphers(VerifiedTarget.tls_opts(t)[:versions]),
               timeout: timeout,
               nodelay: true,
               recbuf: s.limits.upstream_recbuf,
@@ -870,6 +871,20 @@ defmodule Telelem.Wire.Upstream do
 
       {:error, other} ->
         connect_failed(s, other)
+    end
+  end
+
+  @doc false
+  # The list that Mint would build for `versions` at every connection, built by Mint
+  # from the running OTP, once per VM. It depends on the loaded code and on what
+  # `crypto` supports, which only the FIPS mode can change in a running VM.
+  def ciphers(versions) do
+    key = {__MODULE__, :ciphers, versions, :crypto.info_fips()}
+
+    with nil <- :persistent_term.get(key, nil) do
+      list = Mint.Core.Transport.SSL.get_ciphers_for_versions(versions)
+      :persistent_term.put(key, list)
+      list
     end
   end
 

@@ -238,12 +238,7 @@ defmodule Telelem.Integration.FaultNode do
       for {_slot, stamp, key, _owner, _seq, _dropped, _event} <- :ets.tab2list(p.table),
           do: {stamp, key}
 
-    retained =
-      for {key, entry} <- :sys.get_state(comp.receipts).by_key,
-          stamp <- Map.keys(entry.records),
-          do: {stamp, key}
-
-    keys = (waiting ++ retained) |> Enum.sort() |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+    keys = (waiting ++ retained(comp.receipts)) |> Enum.sort() |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
     {%{receipts: for({tenant, id} <- keys, do: %{tenant: tenant, request_id: id})}, node}
   end
 
@@ -331,6 +326,20 @@ defmodule Telelem.Integration.FaultNode do
   defp connections(node) do
     {:ok, pids} = ThousandIsland.connection_pids(node.listener.server)
     pids
+  end
+
+  # {stamp, key} of every retained record. Only the store can read its tables, so the read
+  # runs there; `:sys.replace_state/2` also answers while the store is paused.
+  defp retained(store) do
+    node = self()
+    ref = make_ref()
+
+    :sys.replace_state(store, fn s ->
+      send(node, {ref, :ets.select(s.records, [{{:"$1", :_}, [], [:"$1"]}])})
+      s
+    end)
+
+    receive do: ({^ref, retained} -> retained)
   end
 
   # The reason in the exact DOWN: `:noproc` if it was already gone.

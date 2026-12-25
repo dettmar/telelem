@@ -414,7 +414,7 @@ defmodule Telelem.HandoffReceiptsTest do
   test "dispatch is published right after the permission reply, which follows the deadline check directly",
        ctx do
     r = start_h!(ctx, "order-dispatch")
-    %{h: h, fake: fake} = r
+    %{h: h, fake: fake, store: store} = r
     assert {:ok, _} = step!(fake, :attach)
     assert {:ok, :simulated} = step!(fake, :connect)
 
@@ -427,13 +427,15 @@ defmodule Telelem.HandoffReceiptsTest do
     insert = index!(seq, &match?({:insert, :dispatch}, &1))
     # Nothing (no clock read, send or publication) between the last deadline
     # check and the permission; the dispatch record follows it, before any
-    # other send (trace, observer).
+    # other send (trace, observer) than the publication's own `:wake`, which
+    # only a sleeping store gets.
     assert Enum.at(seq, reply - 1) == :clock
     assert reply < insert
     refute Enum.any?(Enum.slice(seq, (reply + 1)..(insert - 1)//1), &match?({:send, _, _}, &1))
 
-    assert [{:send, {:telelem_handoff_trace, ^h, {:receipt, :dispatch, :ok}}, _} | _] =
-             for({:send, _, _} = e <- Enum.drop(seq, insert + 1), do: e)
+    sends = for {:send, _, _} = e <- Enum.drop(seq, insert + 1), do: e
+    sends = if match?([{:send, :wake, ^store} | _], sends), do: tl(sends), else: sends
+    assert [{:send, {:telelem_handoff_trace, ^h, {:receipt, :dispatch, :ok}}, _} | _] = sends
 
     # Then the requester learns of it, once.
     req = r.req
