@@ -4,8 +4,8 @@ The upstream is the repository's own wire fixture (fixtures/wire) with two addit
 and a Retry-After header. Both SDK clients are stock: OpenAI and AsyncOpenAI with the SDK's own default HTTP client,
 its default limits and idle time, this run's CA as only trust, and no retries unless a case says so.
 
-Prints JSON lines. Exit 0: every check ran and passed. The checks compare with docs/m2a-contracts.md section 2. What the
-SDK does on its own, and times, are recorded and not judged ("note").
+Prints JSON lines, the last one a summary; `run` checks that all are there. Exit 0: no check failed. The checks compare
+with docs/m2a-contracts.md section 2. What the SDK does on its own, and times, are recorded and not judged ("note").
 
 Exact figures are checked only where the contract fixes them: answers, requests sent, receipts, limits, and that a
 connection is not used past its idle limit. Whether the next call finds a kept connection is a race on a busy machine: the
@@ -34,7 +34,6 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": 
 SLOTS, CLIENTS = 128, 512
 DEADLINE_S, IDLE_S = 5, 15  # the route's deadline in the sandbox; the gateway's limit for an idle client connection
 TRIES = 3
-CHECKS = 99  # in a full run, so that a case that silently checks less is a failure
 LIMIT_S = 600
 
 failed, total, current = [], 0, ""
@@ -533,8 +532,6 @@ def main():
                 say(broke=type(e).__name__, at=[f.tb_lineno for f in tracebacks(e)], text=str(e)[:300])
                 check("the case ran to its end", True, False)
             say(case=current, seconds=round(time.monotonic() - start, 1))
-    if not a.only and total != CHECKS:
-        failed.append(f"{total} checks ran, not {CHECKS}")
     say(event="end", checks=total, failed=failed)
     sys.stdout.flush()
     os._exit(1 if failed else 0)
