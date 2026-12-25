@@ -31,8 +31,10 @@ defmodule Telelem.Receipts.Store do
   The defaults are small. Serving accepts a store with larger limits, up to
   the contract ceilings (`Telelem.Receipts.Producer.within_ceilings?/1`).
 
-  These bound event storage, not VM or process memory (records, the per-
-  request index and the receipt built for a reply are ordinary heap data).
+  These bound event storage, not VM or process memory. Retained records and
+  the per-request index are in two private ETS tables of this process, so its
+  garbage collections do not copy them; the rows of a sweep and the receipt
+  built for a reply are ordinary heap data.
 
   The required option `mode: :sandbox | :serving` is the store's binding
   mode; readers must have the same mode.
@@ -53,8 +55,8 @@ defmodule Telelem.Receipts.Store do
 
   ## Not durable
 
-  Pending and retained evidence live in this process (its ETS table and
-  state) and are lost when it exits. After that, writers get
+  Pending and retained evidence live in ETS tables that this process owns,
+  without an heir, and are lost when it exits. After that, writers get
   `{:dropped, :store_down}` and the loss counters in the shared `:atomics`
   array remain readable through `Producer.stats/1`. A restarted store is a new
   store with new handles and no memory of earlier receipts.
@@ -165,11 +167,11 @@ defmodule Telelem.Receipts.Store do
        sweep_ms: opts[:sweep_ms],
        max_retained: opts[:max_retained],
        retained: 0,
-       # {stamp, key} per retained record, oldest published first
-       order: :gb_sets.new(),
-       # key => %{records: %{stamp => {seq, dropped_before, event}},
-       #          owner: pid, writer_conflict?: boolean, evicted?: boolean}
-       by_key: %{}
+       # Private tables, not heap data: garbage collection would copy up to 32,768 records.
+       # {{stamp, key}, {seq, dropped_before, event}}, oldest published first
+       records: :ets.new(__MODULE__.Records, [:ordered_set, :private]),
+       # {key, stamps of its retained records, owner, writer_conflict?, evicted?}
+       by_key: :ets.new(__MODULE__.ByKey, [:set, :private])
      }}
   end
 
@@ -186,7 +188,7 @@ defmodule Telelem.Receipts.Store do
       |> Map.merge(%{
         pending: :ets.info(p.table, :size),
         retained: s.retained,
-        receipts: map_size(s.by_key),
+        receipts: :ets.info(s.by_key, :size),
         limits: %{
           max_pending: p.max_pending,
           max_retained: s.max_retained,
@@ -260,12 +262,19 @@ defmodule Telelem.Receipts.Store do
   def format_status(_status), do: %{}
 
   defp status_view(:state, %{retained: n, by_key: m} = s)
-       when is_integer(n) and n >= 0 and is_map(m),
-       do: %{
-         mode: if(Map.get(s, :mode) in @modes, do: s.mode, else: :other),
-         retained: n,
-         receipts: map_size(m)
-       }
+       when is_integer(n) and n >= 0 and is_reference(m) do
+    case :ets.info(m, :size) do
+      :undefined ->
+        :redacted
+
+      receipts ->
+        %{
+          mode: if(Map.get(s, :mode) in @modes, do: s.mode, else: :other),
+          retained: n,
+          receipts: receipts
+        }
+    end
+  end
 
   defp status_view(:state, _), do: :redacted
   defp status_view(:message, m), do: message_view(m)
@@ -345,7 +354,7 @@ defmodule Telelem.Receipts.Store do
               is_integer(dropped) and dropped >= 0 do
     case Event.new(event) do
       {:ok, %Event{tenant_id: t, request_id: r} = e} when {t, r} == key ->
-        if :gb_sets.is_member({stamp, key}, s.order),
+        if :ets.member(s.records, {stamp, key}),
           do: discard(s, key),
           else: retain(s, stamp, key, owner, {seq, dropped, e})
 
@@ -370,57 +379,52 @@ defmodule Telelem.Receipts.Store do
 
   defp retain(s, stamp, key, owner, record) do
     entry =
-      case Map.fetch(s.by_key, key) do
-        {:ok, entry} ->
-          %{entry | writer_conflict?: entry.writer_conflict? or entry.owner != owner}
+      case :ets.lookup(s.by_key, key) do
+        [{_, stamps, first, conflict?, evicted?}] ->
+          {key, [stamp | stamps], first, conflict? or first != owner, evicted?}
 
-        :error ->
-          %{records: %{}, owner: owner, writer_conflict?: false, evicted?: false}
+        [] ->
+          {key, [stamp], owner, false, false}
       end
 
-    entry = %{entry | records: Map.put(entry.records, stamp, record)}
-
-    %{
-      s
-      | by_key: Map.put(s.by_key, key, entry),
-        order: :gb_sets.add({stamp, key}, s.order),
-        retained: s.retained + 1
-    }
+    true = :ets.insert(s.by_key, entry)
+    true = :ets.insert(s.records, {{stamp, key}, record})
+    %{s | retained: s.retained + 1}
   end
 
   defp evict(%{retained: n, max_retained: max} = s) when n <= max, do: s
 
   defp evict(%{producer: p} = s) do
-    {{stamp, key}, order} = :gb_sets.take_smallest(s.order)
-    entry = Map.fetch!(s.by_key, key)
-    records = Map.delete(entry.records, stamp)
+    {stamp, key} = oldest = :ets.first(s.records)
+    true = :ets.delete(s.records, oldest)
+    [{_, stamps, owner, conflict?, _}] = :ets.lookup(s.by_key, key)
 
     # Counted, but no shared loss slot (see moduledoc): entry-local only.
     Producer.count(p, :evicted)
 
-    by_key =
-      if records == %{},
-        do: Map.delete(s.by_key, key),
-        else: Map.put(s.by_key, key, %{entry | records: records, evicted?: true})
+    case List.delete(stamps, stamp) do
+      [] -> :ets.delete(s.by_key, key)
+      left -> :ets.insert(s.by_key, {key, left, owner, conflict?, true})
+    end
 
-    evict(%{s | order: order, by_key: by_key, retained: s.retained - 1})
+    evict(%{s | retained: s.retained - 1})
   end
 
   defp read(s, key) do
-    case Map.fetch(s.by_key, key) do
-      {:ok, entry} ->
+    case :ets.lookup(s.by_key, key) do
+      [{_, stamps, _owner, conflict?, evicted?}] ->
         ctx = %{
           lost?: Producer.lost?(s.producer, key),
-          evicted?: entry.evicted?,
-          writer_conflict?: entry.writer_conflict?
+          evicted?: evicted?,
+          writer_conflict?: conflict?
         }
 
         # Publication-stamp order first, so equal sequence numbers keep a
         # deterministic order; `derive/3` then orders by sequence.
-        records = entry.records |> Enum.sort() |> Enum.map(&elem(&1, 1))
+        records = for i <- Enum.sort(stamps), do: :ets.lookup_element(s.records, {i, key}, 2)
         {:ok, Receipt.derive(key, records, ctx)}
 
-      :error ->
+      [] ->
         {:error, :not_found}
     end
   end

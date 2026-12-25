@@ -698,6 +698,22 @@ defmodule Telelem.Receipts.StoreTest do
       assert {:ok, %{completeness: :complete, gaps: []}} = lookup(store, "new")
     end
 
+    test "eviction frees the evicted rows: the store's tables hold what stats count" do
+      {store, p} = start(max_retained: 4)
+      %{records: records, by_key: by_key} = :sys.get_state(store)
+      sizes = fn -> {:ets.info(records, :size), :ets.info(by_key, :size)} end
+
+      for {n, retained, receipts} <- [{1, 3, 1}, {2, 4, 2}, {3, 4, 2}, {4, 4, 2}, {5, 4, 2}] do
+        _ = open(p, "t#{n}") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
+        assert %{retained: ^retained, receipts: ^receipts} = Store.stats(store)
+        assert sizes.() == {retained, receipts}
+      end
+
+      # They end with the store: no heir keeps evidence.
+      :ok = stop_supervised(Store)
+      assert sizes.() == {:undefined, :undefined}
+    end
+
     test "actual overflow still marks a colliding receipt (shared-slot limitation)" do
       {store, p} = start(max_pending: 1, loss_slots: 1)
       w = open(p, "victim") |> ok(:ingress)
