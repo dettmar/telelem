@@ -1104,7 +1104,7 @@ defmodule Telelem.Wire.Upstream do
   defp response(_other, s), do: s
 
   # Every value OpenAI documents. Each says why the model stopped, not that the
-  # stream is damaged; the client gets it unchanged.
+  # stream is damaged; it is passed on unchanged.
   @supported_finish ["stop", "length", "tool_calls", "content_filter", "function_call"]
 
   defp enqueue({kind, ev}, s) do
@@ -1167,7 +1167,11 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp error_message(ev) do
-    case JSON.decode(SSE.data(ev)) do
+    ev
+    |> String.replace_prefix("data: ", "")
+    |> String.trim()
+    |> JSON.decode()
+    |> case do
       {:ok, %{"error" => %{"message" => m}}} when is_binary(m) -> String.slice(m, 0, 200)
       _ -> :unparsed
     end

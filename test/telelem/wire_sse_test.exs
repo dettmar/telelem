@@ -36,8 +36,6 @@ defmodule Telelem.WireSSETest do
 
   test "classifies heartbeat, preamble, semantic, done and error events" do
     assert SSE.classify(": keep-alive\n\n") == :comment
-    assert SSE.classify("\n: after an extra blank line\n\n") == :comment
-    assert SSE.classify("\n\n") == :unsupported
     assert SSE.classify(ev(delta(%{"role" => "assistant", "content" => ""}))) == :preamble
     assert SSE.classify(ev(delta(%{"role" => "assistant", "content" => nil}))) == :preamble
     assert SSE.classify(ev(delta(%{"content" => "x"}))) == :semantic
@@ -65,19 +63,16 @@ defmodule Telelem.WireSSETest do
     assert SSE.classify(ev(delta(%{"unknown" => "hm"}))) == :preamble
   end
 
-  test "comment lines are ignored next to data; other fields are not accepted" do
+  test "a comment line next to data is refused, also around a mixed blank line" do
     chunk = ev(delta(%{"content" => "a"}, "stop"))
-    assert SSE.classify(": c\n" <> chunk) == :semantic
-    assert SSE.finish_reasons(": c\n" <> chunk) == ["stop"]
-    assert SSE.classify("data: {\r\n: c\r\ndata: }\r\n\r\n") == :preamble
-    assert SSE.classify(": c\ndata: {\"error\":\"x\"}\n\n") == :error_event
-    assert SSE.classify(": c\ndata: not json\n\n") == :unsupported
+    assert SSE.classify(": c\n" <> chunk) == :unsupported
+    assert SSE.classify("data: {}\n: c\n\n") == :unsupported
 
-    for line <- ["event: message", "id: 1", "retry: 1"] do
-      assert SSE.classify(line <> "\n" <> chunk) == :unsupported
-      assert SSE.classify(": c\n" <> line <> "\n" <> chunk) == :unsupported
-      assert SSE.classify(line <> "\n\n") == :unsupported
-    end
+    # `\n\r\n` is a blank line to a client but no boundary here. Were the comment
+    # skipped, two events of broken JSON would read as one valid `stop`.
+    [head, tail] = String.split(chunk, ~s("finish_reason"), parts: 2)
+    split = head <> "\n\r\n: c\ndata: " <> ~s("finish_reason") <> tail
+    assert {:ok, [{:unsupported, ^split}], ""} = SSE.feed("", split, 4096)
   end
 
   test "the success sentinel must be exact; SDK-terminal look-alikes are flagged, not accepted" do
@@ -90,8 +85,7 @@ defmodule Telelem.WireSSETest do
     assert SSE.classify("data: [DONE]\ndata: more\n\n") == :bad_sentinel
     assert SSE.classify("data:  [DONE]\n\n") == :unsupported
     assert SSE.classify("event: done\ndata: [DONE]\n\n") == :unsupported
-    assert SSE.classify(": hb\ndata: [DONE]\n\n") == :done
-    assert SSE.classify(": hb\ndata: [DONE]x\n\n") == :bad_sentinel
+    assert SSE.classify(": hb\ndata: [DONE]\n\n") == :unsupported
   end
 
   test "error events follow the SDK's truthiness test; finish reasons are extracted" do

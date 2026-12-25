@@ -508,13 +508,14 @@ defmodule Telelem.WireUpstreamTest do
              {:after_end, @done},
              :finish
            ], {:protocol_violation, {:unsupported, 19}}},
-          # A comment line hides nothing: these are judged by their data.
-          {[event(1), @stop, ": c\ndata: [DONE]x\n\n", :finish],
-           {:protocol_violation, {:bad_sentinel, 19}}},
-          {[event(1), @stop, @done, ": c\n" <> event(2), :finish],
-           {:protocol_violation, {:event_after_done, :semantic}}},
-          {[event(1), ": c\n" <> finish_ev("other"), @done, :finish],
-           {:unsupported_finish_reason, "other"}}
+          # A comment next to data is refused. Skipped, this one would join two events
+          # of broken JSON into a valid `stop`.
+          {[
+             event(1),
+             "data: {\n\r\n: c\ndata: " <> String.replace_prefix(@stop, "data: {", ""),
+             {:after_end, @done},
+             :finish
+           ], {:protocol_violation, {:unsupported, byte_size(@stop) + 13}}}
         ] do
       r = run_script(ctx, steps)
       assert {:incomplete, _} = r.outcome, inspect(steps)
@@ -522,19 +523,6 @@ defmodule Telelem.WireUpstreamTest do
       refute Enum.any?(r.data, &String.starts_with?(&1, "data: [DONE]")), inspect(steps)
       refute Enum.any?(r.data, &String.starts_with?(&1, "data:[DONE]"))
     end
-  end
-
-  test "comment lines inside an event are passed on with it and change nothing", ctx do
-    steps = [": c\n" <> event(1), ": c\n: d\n" <> @stop, "data: [DONE]\n: c\n\n"]
-    r = run_script(ctx, steps ++ [:finish])
-    assert r.outcome == {:done, {:upstream_done, "stop"}}
-    assert r.data == steps
-
-    err = ": c\ndata: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
-    r = run_script(ctx, [err, {:after_end, @done}, :finish])
-    assert {:failed, _} = r.outcome
-    assert r.reason == {:upstream_error_event, "boom"}
-    assert r.data == []
   end
 
   test "after reasoning, an error or a cut ends as after text: incomplete, not failed", ctx do
