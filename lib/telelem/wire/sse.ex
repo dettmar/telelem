@@ -37,8 +37,11 @@ defmodule Telelem.Wire.SSE do
       it under these names, and it is output like text.
     * `:preamble`: a JSON object with none of those (e.g. the role-only chunk).
     * `:unsupported`: anything else: non-data fields (`event:`, `id:`,
-      `retry:`), data that is not a JSON object, or a mix of comment and data
-      lines. This is outside the M1 grammar and is treated as a protocol
+      `retry:`), data that is not a JSON object, a mix of comment and data
+      lines, or a blank line between two lines. The splitter does not cut at a
+      blank line made of mixed endings (`\\n\\r\\n`, `\\n\\r`, `\\r\\n\\r`), but a client
+      ends an event there: read as one, two broken events could be a valid
+      `stop`. This is outside the M1 grammar and is treated as a protocol
       violation, not forwarded.
   """
 
@@ -84,13 +87,21 @@ defmodule Telelem.Wire.SSE do
   @doc "Classifies one complete event (see the moduledoc grammar)."
   @spec classify(binary()) :: kind()
   def classify(ev) do
-    lines = String.split(ev, ["\r\n", "\n", "\r"], trim: true)
+    # Runs of lines without a blank one between them.
+    runs = ev |> String.split(["\r\n", "\n", "\r"]) |> Enum.chunk_by(&(&1 == ""))
+
+    case Enum.reject(runs, &(hd(&1) == "")) do
+      [lines] -> classify_lines(lines)
+      _ -> :unsupported
+    end
+  end
+
+  defp classify_lines(lines) do
     {comments, fields} = Enum.split_with(lines, &String.starts_with?(&1, ":"))
     parsed = Enum.map(fields, &field/1)
 
     cond do
-      fields == [] and comments != [] -> :comment
-      fields == [] -> :unsupported
+      fields == [] -> :comment
       comments != [] -> :unsupported
       Enum.any?(parsed, fn {name, _} -> name != "data" end) -> :unsupported
       true -> classify_data(Enum.map_join(parsed, "\n", &elem(&1, 1)))

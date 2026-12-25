@@ -75,6 +75,19 @@ defmodule Telelem.WireSSETest do
     assert {:ok, [{:unsupported, ^split}], ""} = SSE.feed("", split, 4096)
   end
 
+  test "an event with a blank line inside is refused; blank lines before it are not" do
+    for blank <- ["\n\r\n", "\n\r", "\r\n\r"] do
+      assert SSE.classify("data: {" <> blank <> "data: }\n\n") == :unsupported
+      assert SSE.classify(": c" <> blank <> ": d\n\n") == :unsupported
+    end
+
+    for eol <- ["\n", "\r\n", "\r"] do
+      assert SSE.classify("data: {" <> eol <> "data: }" <> eol <> eol) == :preamble
+      assert SSE.classify(eol <> "data: {}" <> eol <> eol) == :preamble
+      assert SSE.classify(eol <> eol) == :unsupported
+    end
+  end
+
   test "the success sentinel must be exact; SDK-terminal look-alikes are flagged, not accepted" do
     # The pinned SDK stops cleanly on any data that *starts with* [DONE].
     assert SSE.classify("data: [DONE]\n\n") == :done
