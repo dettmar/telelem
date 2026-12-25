@@ -11,6 +11,9 @@ defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
   #     foreign, replaced or expired CA, an expired leaf and a wrong name are
   #     refused in every handshake.
   #
+  # Every handshake here is made twice, with the CA as DER (`tls_opts/1`) and in the
+  # remembered decoded form (`connect_opts/1`), and must end the same way.
+  #
   # Synchronous: the memory and the call counter belong to the whole VM.
   use ExUnit.Case, async: false
 
@@ -30,14 +33,22 @@ defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
   )
 
   @key {VerifiedTarget, :accepted_cas}
+  @decoded {VerifiedTarget, :decoded_cas}
   @ca_cert {VerifiedTarget, :ca_cert?, 1}
   @io_ms 5_000
   @ec [digest: :sha256, key: {:namedCurve, :secp256r1}]
 
   setup do
     before = :persistent_term.get(@key, [])
+    decoded = :persistent_term.get(@decoded, %{})
     :persistent_term.put(@key, [])
-    on_exit(fn -> :persistent_term.put(@key, before) end)
+    :persistent_term.put(@decoded, %{})
+
+    on_exit(fn ->
+      :persistent_term.put(@key, before)
+      :persistent_term.put(@decoded, decoded)
+    end)
+
     %{cert: der, key: key} = root()
     %{der: der, ca_key: key}
   end
@@ -185,6 +196,43 @@ defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
              VerifiedTarget.check(%{first | ca_sha256: [sha256("other")]}, "a")
   end
 
+  # ── the decoded form ────────────────────────────────────────────────────
+
+  test "connect_opts: the decoded form of exactly these bytes, nothing else differs", ctx do
+    {:ok, t} = VerifiedTarget.build("a", "127.0.0.1", 1, [ctx.der])
+    plain = VerifiedTarget.tls_opts(t)
+    opts = VerifiedTarget.connect_opts(t)
+    assert opts[:cacerts] == [{:cert, ctx.der, :public_key.pkix_decode_cert(ctx.der, :otp)}]
+    assert is_function(opts[:partial_chain], 1)
+
+    assert Enum.sort(Keyword.drop(opts, [:partial_chain, :cacerts])) ==
+             Enum.sort(plain -- [cacerts: [ctx.der]])
+
+    # Any other certificate, alone or among known ones, goes to `ssl` as it is.
+    for cas <- [[flip(ctx.der, 100)], [ctx.der, flip(ctx.der, 100)], [ctx.der <> <<0>>]] do
+      other = %{t | cacerts: cas}
+      assert VerifiedTarget.connect_opts(other) == VerifiedTarget.tls_opts(other)
+      assert VerifiedTarget.tls_opts(other)[:cacerts] == cas
+    end
+  end
+
+  test "only accepted certificates are kept decoded, and no more than are remembered", ctx do
+    leaf = leaf(ctx.der, ctx.ca_key, [])[:cert]
+    assert {:error, _} = VerifiedTarget.build("a", "127.0.0.1", 1, [leaf])
+    assert {:error, _} = VerifiedTarget.build("a", "127.0.0.1", 0, [ctx.der])
+    assert :persistent_term.get(@decoded) == %{}
+
+    n = byte_size(ctx.der) - 1
+
+    for x <- 1..130 do
+      ca = binary_part(ctx.der, 0, n) <> <<bxor(:binary.last(ctx.der), x)>>
+      assert {:ok, _} = VerifiedTarget.build("a", "127.0.0.1", 1, [ca])
+    end
+
+    kept = Map.keys(:persistent_term.get(@decoded))
+    assert length(kept) == 128 and Enum.sort(kept) == Enum.sort(:persistent_term.get(@key))
+  end
+
   # ── every handshake still verifies ──────────────────────────────────────
 
   test "a remembered CA is still what each handshake verifies the peer against", ctx do
@@ -242,19 +290,57 @@ defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
     end
   end
 
+  test "a pinned intermediate CA is accepted, another one refused" do
+    chain = fn ->
+      %{server_config: server} =
+        :public_key.pkix_test_data(%{
+          server_chain: %{
+            root: @ec,
+            intermediates: [@ec],
+            peer: [{:extensions, [san(<<127, 0, 0, 1>>)]} | @ec]
+          },
+          client_chain: %{root: @ec, peer: @ec}
+        })
+
+      [ca] = Enum.filter(server[:cacerts], &:public_key.pkix_is_issuer(server[:cert], &1))
+      refute :public_key.pkix_is_self_signed(ca)
+      {server, ca}
+    end
+
+    {server, ca} = chain.()
+    {_, other} = chain.()
+    port = serve(server)
+    assert :ok = handshake(remembered(port, [ca]))
+    assert {:error, {:tls_alert, {:unknown_ca, _}}} = handshake(remembered(port, [other]))
+  end
+
+  test "a server that sends its CA reissued with the same key is accepted as before", ctx do
+    server = leaf(ctx.der, ctx.ca_key, [])
+    reissued = redate(ctx.der, ctx.ca_key, ~c"200101000000Z", ~c"491231000000Z")
+    stale = redate(ctx.der, ctx.ca_key, ~c"200101000000Z", ~c"210101000000Z")
+    %{cert: foreign} = root()
+
+    new = serve(Keyword.put(server, :cert, [server[:cert], reissued]))
+    assert :ok = handshake(remembered(new, [ctx.der]))
+    assert {:error, {:tls_alert, _}} = handshake(remembered(new, [foreign]))
+
+    old = serve(Keyword.put(server, :cert, [server[:cert], stale]))
+    assert {:error, {:tls_alert, _}} = handshake(remembered(old, [stale]))
+  end
+
   # ── helpers ─────────────────────────────────────────────────────────────
+
+  defp san(ip), do: {:Extension, {2, 5, 29, 17}, false, [iPAddress: ip]}
 
   defp root, do: :public_key.pkix_test_root_cert(~c"telelem ca check test CA", @ec)
 
   # The server side of a chain under the given CA.
   defp leaf(ca, ca_key, opts, ip \\ <<127, 0, 0, 1>>) do
-    san = {:Extension, {2, 5, 29, 17}, false, [iPAddress: ip]}
-
     %{server_config: server} =
       :public_key.pkix_test_data(%{
         server_chain: %{
           root: %{cert: ca, key: ca_key},
-          peer: [{:extensions, [san]} | opts] ++ @ec
+          peer: [{:extensions, [san(ip)]} | opts] ++ @ec
         },
         client_chain: %{root: @ec, peer: @ec}
       })
@@ -283,12 +369,21 @@ defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
     t
   end
 
+  # The answer to both forms of the CA, which must be one.
   defp handshake(t) do
-    opts = [
-      mode: :passive,
-      protocols: [:http1],
-      transport_opts: VerifiedTarget.tls_opts(t) ++ [timeout: @io_ms]
-    ]
+    decoded = VerifiedTarget.connect_opts(t)
+    assert Enum.all?(decoded[:cacerts], &match?({:cert, _, _}, &1))
+    as_der = handshake(t, VerifiedTarget.tls_opts(t))
+    assert class(as_der) == class(handshake(t, decoded))
+    as_der
+  end
+
+  # Without the text, which names the process state.
+  defp class({:error, {:tls_alert, {alert, _}}}), do: alert
+  defp class(:ok), do: :ok
+
+  defp handshake(t, tls) do
+    opts = [mode: :passive, protocols: [:http1], transport_opts: tls ++ [timeout: @io_ms]]
 
     case Mint.HTTP.connect(:https, t.host, t.port, opts) do
       {:ok, conn} ->
