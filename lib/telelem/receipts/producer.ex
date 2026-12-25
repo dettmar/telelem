@@ -30,6 +30,23 @@ defmodule Telelem.Receipts.Producer do
   retained evidence lives in the store process's memory and is lost with it;
   this is not a durable receipt log.
 
+  ## Waking a sleeping store
+
+  The store has no sweep timer while nothing is pending. It then sets a flag in
+  the shared array below, and only the store clears it. A producer that sees
+  the flag **after** its insert sends the store the bare atom `:wake`. Either
+  the producer sees the flag, or `sleep/1` sees the row and the store stays
+  awake, so a published record is swept without a read.
+
+  The message carries no evidence and decides nothing: publication succeeded
+  before it. A producer killed between the two leaves its record in the table;
+  every read sees it, and the next accepted record wakes the store. (Only if
+  producers died there with every slot, one after another, would records
+  overflow, as counted loss, until the next read.) Records that are not
+  accepted send nothing, and the first message that the store handles clears
+  the flag, so even a store that hangs gets at most `max_pending` of them,
+  plus one for each producer that saw the flag just before.
+
   ## Fixed-size loss indicator
 
   Counters and per-receipt loss flags live in one fixed-size `:atomics`
@@ -71,7 +88,9 @@ defmodule Telelem.Receipts.Producer do
   @store_down 4
   @rejected 5
   @evicted 6
-  @slot0 7
+  # 1 while the store sleeps, without a sweep timer. Only the store writes it.
+  @asleep 7
+  @slot0 8
 
   @doc false
   def counters_size(loss_slots), do: @slot0 + loss_slots - 1
@@ -85,6 +104,23 @@ defmodule Telelem.Receipts.Producer do
   @doc false
   def slot_ix(%__MODULE__{loss_slots: n}, {tenant, request}),
     do: @slot0 + :erlang.phash2({tenant, request}, n)
+
+  @doc false
+  # For the store, when it has seen an empty table: whether it may sleep. A producer that
+  # published just before the flag was set sent no wake, so the table is read once more.
+  def sleep(%__MODULE__{ref: ref, table: table} = p) do
+    :atomics.put(ref, @asleep, 1)
+    empty? = :ets.info(table, :size) == 0
+    unless empty?, do: awaken(p)
+    empty?
+  end
+
+  @doc false
+  # For the store.
+  def awaken(%__MODULE__{ref: ref}), do: :atomics.put(ref, @asleep, 0)
+
+  @doc false
+  def asleep?(%__MODULE__{ref: ref}), do: :atomics.get(ref, @asleep) == 1
 
   @doc false
   def mark_lost(%__MODULE__{ref: ref} = p, key), do: :atomics.put(ref, slot_ix(p, key), 1)
@@ -120,9 +156,21 @@ defmodule Telelem.Receipts.Producer do
   defp probe(%{max_pending: max} = p, start, i, row) do
     slot = rem(start + i, max) + 1
 
-    if :ets.insert_new(p.table, Tuple.insert_at(row, 0, slot)),
-      do: :ok,
-      else: probe(p, start, i + 1, row)
+    if :ets.insert_new(p.table, Tuple.insert_at(row, 0, slot)) do
+      # Only after the insert: see "Waking a sleeping store".
+      if asleep?(p), do: wake(p)
+      :ok
+    else
+      probe(p, start, i + 1, row)
+    end
+  end
+
+  # Never raises: the record is published. Without a table the store is gone.
+  defp wake(p) do
+    case :ets.info(p.table, :owner) do
+      store when is_pid(store) -> send(store, :wake)
+      :undefined -> :ok
+    end
   end
 
   @doc false

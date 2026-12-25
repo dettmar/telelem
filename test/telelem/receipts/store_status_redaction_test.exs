@@ -52,6 +52,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
              :system,
              :exit,
              :sweep,
+             :wake,
              :producer,
              :stats,
              :lookup,
@@ -201,6 +202,7 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
       %{base | state: @mark, log: @mark},
       %{base | log: [{:in, @mark} | @mark]},
       %{message: :sweep, reason: %ArgumentError{message: @mark}},
+      %{message: :wake},
       %{message: {:"$gen_call", {self(), make_ref()}, @mark}},
       %{}
     ]

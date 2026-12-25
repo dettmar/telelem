@@ -11,6 +11,11 @@ defmodule Telelem.Receipts.Store do
   every `lookup/3` and `stats/1`, so a read sees every record whose
   publication completed before the read was issued.
 
+  A sweep that finds nothing pending is the last one: the store then sleeps,
+  without a timer, until the next record's producer sends it `:wake`. That
+  message has no evidence in it (`Telelem.Receipts.Producer`, "Waking a
+  sleeping store").
+
   ## Limits (options and their defaults)
 
     * `max_pending: 256` – pending slots (hard bound on unswept records)
@@ -26,7 +31,7 @@ defmodule Telelem.Receipts.Store do
       detected (the earlier owner is forgotten with the entry).
     * `max_event_bytes: 512` – canonical encoding per event
     * `loss_slots: 1024` – fixed number of per-receipt loss flags
-    * `sweep_ms: 10` – pending sweep interval
+    * `sweep_ms: 10` – pending sweep interval while the store is awake
 
   The defaults are small. Serving accepts a store with larger limits, up to
   the contract ceilings (`Telelem.Receipts.Producer.within_ceilings?/1`).
@@ -212,9 +217,18 @@ defmodule Telelem.Receipts.Store do
   end
 
   @impl true
-  def handle_info(:sweep, s) do
-    schedule(s.sweep_ms)
-    {:noreply, sweep(s)}
+  def handle_info(:sweep, %{producer: p} = s) do
+    if :ets.info(p.table, :size) == 0 and Producer.sleep(p) do
+      {:noreply, s}
+    else
+      schedule(s.sweep_ms)
+      {:noreply, sweep(s)}
+    end
+  end
+
+  def handle_info(:wake, s) do
+    wake(s)
+    {:noreply, s}
   end
 
   def handle_info(_msg, s), do: {:noreply, s}
@@ -290,7 +304,7 @@ defmodule Telelem.Receipts.Store do
   defp message_view({:"$gen_cast", _}), do: {:cast, :other}
   defp message_view({:system, _from, _req}), do: :system
   defp message_view({:EXIT, _, _}), do: :exit
-  defp message_view(:sweep), do: :sweep
+  defp message_view(m) when m in [:sweep, :wake], do: m
   defp message_view(_), do: :other
 
   defp reason_view(r) when r in @reason_atoms, do: r
@@ -309,6 +323,16 @@ defmodule Telelem.Receipts.Store do
   # -- Internals -------------------------------------------------------------
 
   defp schedule(ms), do: Process.send_after(self(), :sweep, ms)
+
+  # The timer runs again, if the store slept; a later `:wake` for the same sleep is ignored.
+  defp wake(%{producer: p} = s) do
+    if Producer.asleep?(p) do
+      Producer.awaken(p)
+      schedule(s.sweep_ms)
+    end
+
+    :ok
+  end
 
   defp authorize(
          %{tenant_id: tenant, subject_id: subject, mode: mode, permissions: perms},
@@ -341,6 +365,10 @@ defmodule Telelem.Receipts.Store do
     if :ets.info(p.table, :size) == 0 do
       s
     else
+      # A read can get here before the producers' `:wake`. Slots are freed only awake, which
+      # bounds those messages.
+      wake(s)
+
       1..p.max_pending
       |> Enum.flat_map(&:ets.take(p.table, &1))
       |> Enum.sort_by(&elem(&1, 1))
