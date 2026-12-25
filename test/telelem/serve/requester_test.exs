@@ -87,6 +87,7 @@ defmodule Telelem.Serve.RequesterTest do
   """
   use ExUnit.Case, async: true
 
+  alias Telelem.Admission.Authority
   alias Telelem.{Handoff, Instance}
   alias Telelem.Ops.{Context, MemoryStore}
   alias Telelem.Receipts.Store
@@ -681,8 +682,10 @@ defmodule Telelem.Serve.RequesterTest do
 
       assert_receive {:result, _, {:no_write, _, ev, _}}, @t
       assert {name, ev.exposure} == {name, want}
-      # Frees its slot and unit.
+      # The authority frees its slot (and unit, if never dispatched) when it
+      # handles this death; the next case reserves from the same authority.
       Process.exit(c.att, :kill)
+      await_no_live_grant!(ctx.auth)
     end
   end
 
@@ -1267,6 +1270,17 @@ defmodule Telelem.Serve.RequesterTest do
       not Enum.any?(mailbox(pid), pred) -> :ok
       now() >= until -> flunk("message never consumed by #{inspect(pid)}")
       true -> await_consumed!(pid, pred, until)
+    end
+  end
+
+  defp await_no_live_grant!(auth, until \\ nil) do
+    until = until || now() + @t
+    snap = Authority.snapshot(auth)
+
+    cond do
+      snap.active == 0 -> :ok
+      now() >= until -> flunk("grant never freed: #{inspect(snap.grants)}")
+      true -> await_no_live_grant!(auth, until)
     end
   end
 

@@ -308,7 +308,7 @@ defmodule Telelem.HandoffActivationTest do
 
   test "requester exit while inactive: the coordinator stops :normal, silently", ctx do
     r = start_inactive!(ctx, "req-exit")
-    hmon = Process.monitor(r.h)
+    hmon = monitor_inactive!(r.h)
     Process.exit(r.req, :kill)
 
     assert_receive {:DOWN, ^hmon, :process, _, :normal}, @t
@@ -319,7 +319,7 @@ defmodule Telelem.HandoffActivationTest do
 
   test "authority exit while inactive: the coordinator stops :normal, silently", ctx do
     r = start_inactive!(ctx, "auth-exit")
-    hmon = Process.monitor(r.h)
+    hmon = monitor_inactive!(r.h)
     Process.exit(ctx.auth, :kill)
 
     assert_receive {:DOWN, ^hmon, :process, _, :normal}, @t
@@ -342,7 +342,7 @@ defmodule Telelem.HandoffActivationTest do
     assert_receive {:started, {:ok, h}}, @t
     on_exit(fn -> Process.exit(h, :kill) end)
     r = Map.put(r, :h, h)
-    hmon = Process.monitor(h)
+    hmon = monitor_inactive!(h)
     Process.exit(parent, :boom)
 
     assert_receive {:DOWN, ^hmon, :process, _, :boom}, @t
@@ -811,6 +811,15 @@ defmodule Telelem.HandoffActivationTest do
   defp forbidden_send?(msg, to, r) do
     to in [r.req, r.col, r.auth, r.store] or match?({:telelem_handoff, _, _}, msg) or
       match?({:telelem_handoff_trace, _, _}, msg) or match?({:"$gen_call", _, _}, msg)
+  end
+
+  # Monitors `h` and returns once the monitor is in place: signals are ordered
+  # per sender only, so without the round trip `h` can stop on another process'
+  # exit first and the test gets `:noproc` instead of the stop reason.
+  defp monitor_inactive!(h) do
+    hmon = Process.monitor(h)
+    assert %{activation: :inactive} = Handoff.status(h)
+    hmon
   end
 
   # The pids the coordinator monitors.
