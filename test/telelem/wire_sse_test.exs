@@ -63,6 +63,30 @@ defmodule Telelem.WireSSETest do
     assert SSE.classify(ev(delta(%{"unknown" => "hm"}))) == :preamble
   end
 
+  test "a delta that is neither an object nor null is unsupported, and events before it are kept" do
+    ok = ev(delta(%{"content" => "a"}))
+
+    for d <- [1, 0, 1.5, true, false, "x", "", [], [1], [%{"content" => "x"}]] do
+      for obj <- [
+            delta(d),
+            delta(d, "stop"),
+            Map.put(delta(d), "usage", %{}),
+            %{"choices" => [%{"delta" => %{"content" => "x"}}, %{"delta" => d}]},
+            %{"choices" => %{"delta" => d}}
+          ] do
+        bad = ev(obj)
+        assert SSE.feed("", ok <> bad, 4096) == {:ok, [{:semantic, ok}, {:unsupported, bad}], ""}
+      end
+
+      # The SDK raises on the error, whatever is next to it.
+      assert SSE.classify(ev(Map.put(delta(d), "error", "x"))) == :error_event
+    end
+
+    for obj <- [delta(nil), delta(%{}), %{"choices" => [%{}]}, %{"choices" => nil}] do
+      assert SSE.classify(ev(obj)) == :preamble
+    end
+  end
+
   test "a comment line next to data is refused, also around a mixed blank line" do
     chunk = ev(delta(%{"content" => "a"}, "stop"))
     assert SSE.classify(": c\n" <> chunk) == :unsupported

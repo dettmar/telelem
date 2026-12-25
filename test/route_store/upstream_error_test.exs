@@ -377,6 +377,50 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "a delta that is no object: the events before it, then a cut, and no content in the log",
+       %{tmp_dir: dir} do
+    pki = pki()
+
+    head =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    event = &("data: " <> JSON.encode!(%{"choices" => [%{"delta" => &1}]}) <> "\n\n")
+    hi = event.(%{"content" => "MARKER-before"})
+
+    # All of it in one chunk, sent at once.
+    answers =
+      for {name, delta} <- [{"text", "MARKER-delta"}, {"list", ["MARKER-delta"]}, {"number", 1}],
+          {when_, before} <- [{"after", hi}, {"first", ""}],
+          into: %{} do
+        body = before <> event.(delta) <> "data: [DONE]\n\n"
+        size = Integer.to_string(byte_size(body), 16)
+        {"MARKER-#{when_}-#{name}", head <> "#{size}\r\n#{body}\r\n0\r\n\r\n"}
+      end
+
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        for name <- Map.keys(answers) do
+          if name =~ "after" do
+            assert chat!(c, name) == :aborted
+            assert {id, ^hi} = stream()
+            assert "commit" in kinds!(c, id, "possible", "incomplete")
+          else
+            {id, _} = refused!(c, name, 502)
+            assert kinds!(c, id, "possible") == @dispatched
+          end
+
+          assert arrivals() == [{:arrival, "a", name}]
+        end
+
+        assert C.stop(c) == :ok
+      end)
+
+    refute log =~ "MARKER"
+  end
+
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
