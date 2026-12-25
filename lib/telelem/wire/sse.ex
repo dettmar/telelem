@@ -31,11 +31,18 @@ defmodule Telelem.Wire.SSE do
       SDK would treat it as a success marker, so it must never be forwarded.
     * `:error_event`: a JSON object with a truthy top-level `"error"`.
     * `:semantic`: a `chat.completion.chunk`-shaped object carrying content,
-      tool calls, refusal, a finish reason or usage.
+      reasoning, tool calls (or the older `function_call`), refusal, a finish
+      reason or usage. Reasoning is a non-empty string or list in a delta's
+      `reasoning`, `reasoning_content` or `reasoning_details`: providers send
+      it under these names, and it is output like text.
     * `:preamble`: a JSON object with none of those (e.g. the role-only chunk).
     * `:unsupported`: anything else: non-data fields (`event:`, `id:`,
-      `retry:`), data that is not a JSON object, or a mix of comment and data
-      lines. This is outside the M1 grammar and is treated as a protocol
+      `retry:`), data that is not a JSON object, a choice whose `delta` is
+      neither an object nor null, a mix of comment and data lines, or a blank
+      line between two lines. The splitter does not cut at a
+      blank line made of mixed endings (`\\n\\r\\n`, `\\n\\r`, `\\r\\n\\r`), but a client
+      ends an event there: read as one, two broken events could be a valid
+      `stop`. This is outside the M1 grammar and is treated as a protocol
       violation, not forwarded.
   """
 
@@ -78,16 +85,35 @@ defmodule Telelem.Wire.SSE do
     end
   end
 
+  @doc """
+  Whether `rest` holds nothing but blank lines and whole comment lines. Anything else
+  at the end of a body, an unended line included, is an event cut short, or one that a
+  client reads and this splitter did not cut (a blank line of mixed endings).
+  """
+  @spec nothing_left?(binary()) :: boolean()
+  def nothing_left?(rest) do
+    {unended, lines} = rest |> String.split(["\r\n", "\n", "\r"]) |> List.pop_at(-1)
+    unended == "" and Enum.all?(lines, &(&1 == "" or String.starts_with?(&1, ":")))
+  end
+
   @doc "Classifies one complete event (see the moduledoc grammar)."
   @spec classify(binary()) :: kind()
   def classify(ev) do
-    lines = String.split(ev, ["\r\n", "\n", "\r"], trim: true)
+    # Runs of lines without a blank one between them.
+    runs = ev |> String.split(["\r\n", "\n", "\r"]) |> Enum.chunk_by(&(&1 == ""))
+
+    case Enum.reject(runs, &(hd(&1) == "")) do
+      [lines] -> classify_lines(lines)
+      _ -> :unsupported
+    end
+  end
+
+  defp classify_lines(lines) do
     {comments, fields} = Enum.split_with(lines, &String.starts_with?(&1, ":"))
     parsed = Enum.map(fields, &field/1)
 
     cond do
-      fields == [] and comments != [] -> :comment
-      fields == [] -> :unsupported
+      fields == [] -> :comment
       comments != [] -> :unsupported
       Enum.any?(parsed, fn {name, _} -> name != "data" end) -> :unsupported
       true -> classify_data(Enum.map_join(parsed, "\n", &elem(&1, 1)))
@@ -110,6 +136,7 @@ defmodule Telelem.Wire.SSE do
       {:ok, %{} = obj} ->
         cond do
           truthy?(obj["error"]) -> :error_event
+          bad_delta?(obj) -> :unsupported
           semantic?(obj) -> :semantic
           true -> :preamble
         end
@@ -139,6 +166,15 @@ defmodule Telelem.Wire.SSE do
     end
   end
 
+  # `semantic?/1` reads fields of every delta: on anything else it would raise, and the
+  # stack trace in the log could show the value.
+  defp bad_delta?(obj) do
+    Enum.any?(List.wrap(obj["choices"]), fn
+      %{"delta" => d} -> d != nil and not is_map(d)
+      _ -> false
+    end)
+  end
+
   defp semantic?(obj) do
     usage? = is_map(obj["usage"])
 
@@ -147,7 +183,8 @@ defmodule Telelem.Wire.SSE do
         %{} = ch ->
           d = ch["delta"] || %{}
 
-          present?(d["content"]) or present?(d["tool_calls"]) or present?(d["refusal"]) or
+          present?(d["content"]) or reasoning?(d) or present?(d["tool_calls"]) or
+            present?(d["function_call"]) or present?(d["refusal"]) or
             present?(ch["finish_reason"])
 
         _ ->
@@ -155,6 +192,13 @@ defmodule Telelem.Wire.SSE do
       end)
 
     usage? or choices?
+  end
+
+  defp reasoning?(d) do
+    Enum.any?(["reasoning", "reasoning_content", "reasoning_details"], fn name ->
+      v = d[name]
+      (is_binary(v) or is_list(v)) and present?(v)
+    end)
   end
 
   # Python truthiness, as the SDK's `data.get("error")` test.

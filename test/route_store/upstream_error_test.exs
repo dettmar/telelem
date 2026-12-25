@@ -87,8 +87,9 @@ defmodule RouteStore.UpstreamErrorTest do
   An upstream that never completes its response ends at the deadline. Which process sees
   that first is not ordered, so those answers may be a 504 or a 502.
 
-  A stream that ends with `finish_reason` `length` is a completed answer only with its
-  `[DONE]` and its whole body, as with `stop`. Any other reason is not one.
+  A stream that ends with `finish_reason` `length`, `content_filter` or `function_call` is
+  a completed answer only with its `[DONE]` and its whole body, as with `stop`. An unknown
+  reason is not one. Reasoning starts the response, as text does.
 
   Not covered: the real SDK, a client socket.
 
@@ -240,7 +241,7 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
-  test "a stream ending with `length` is done; without [DONE] or its whole body, or with another reason, it is cut off",
+  test "a stream ending with a documented reason is done; without [DONE] or its whole body, or with an unknown one, it is cut off",
        %{tmp_dir: dir} do
     pki = pki()
 
@@ -255,7 +256,14 @@ defmodule RouteStore.UpstreamErrorTest do
     end
 
     hi = event.(%{"content" => "hi"}, nil)
-    [length, filter, unknown] = for r <- ~w(length content_filter other), do: event.(%{}, r)
+    think = &event.(%{"reasoning_content" => String.duplicate(&1, 16_000)}, nil)
+    # Twice `high_water`, and all of it before the first text.
+    long = Enum.map_join(1..17, fn _ -> think.("r") end)
+
+    [length, filter, call, unknown] =
+      for r <- ~w(length content_filter function_call other), do: event.(%{}, r)
+
+    error = "data: " <> JSON.encode!(%{"error" => %{"message" => "boom"}}) <> "\n\n"
     done = "data: [DONE]\n\n"
     body = &(head <> Enum.map_join(&1, chunk))
 
@@ -264,35 +272,153 @@ defmodule RouteStore.UpstreamErrorTest do
       "no-done" => body.([hi, length]) <> "0\r\n\r\n",
       "cut" => {:close, body.([hi, length, done])},
       "filter" => body.([hi, filter, done]) <> "0\r\n\r\n",
+      "call" => body.([hi, call, done]) <> "0\r\n\r\n",
+      "reasoning" => body.([long, hi, length, done]) <> "0\r\n\r\n",
+      "reasoning-cut" => {:close, body.([think.("r")])},
+      "reasoning-error" => body.([think.("r"), error, done]) <> "0\r\n\r\n",
       "unknown" => body.([hi, unknown, done]) <> "0\r\n\r\n"
     }
 
     ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
     c = composition!(dir, ports, pki.ca_pem, 10_000)
 
-    conn = chat!(c, "whole")
-    assert {conn.status, conn.resp_body} == {200, hi <> length <> done}
-    assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
-    assert stream() == {id, conn.resp_body}
-    assert kinds!(c, id, "possible", "done") == ~w(ingress dispatch commit terminal)
-    assert arrivals() == [{:arrival, "a", "whole"}]
+    for {name, sent} <- [
+          {"reasoning", long <> hi <> length},
+          {"whole", hi <> length},
+          {"filter", hi <> filter},
+          {"call", hi <> call}
+        ] do
+      conn = chat!(c, name)
+      assert conn != :aborted, name
+      assert {name, conn.status, conn.resp_body} == {name, 200, sent <> done}
+      assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
+      assert stream() == {id, conn.resp_body}
+      assert kinds!(c, id, "possible", "done") == ~w(ingress dispatch commit terminal)
+      assert arrivals() == [{:arrival, "a", name}]
+    end
 
     # The client has every event but no `[DONE]`, also when the upstream had sent one.
-    for {name, last} <- [
-          {"no-done", length},
-          {"cut", length},
-          {"filter", filter},
-          {"unknown", unknown}
+    for {name, sent} <- [
+          {"no-done", hi <> length},
+          {"cut", hi <> length},
+          {"unknown", hi <> unknown},
+          {"reasoning-cut", think.("r")},
+          {"reasoning-error", think.("r") <> error}
         ] do
       assert {name, chat!(c, name)} == {name, :aborted}
       assert {id, bytes} = stream()
-      assert {name, bytes} == {name, hi <> last}
+      assert {name, bytes} == {name, sent}
       assert kinds!(c, id, "possible", "incomplete") == ~w(ingress dispatch commit terminal)
       assert arrivals() == [{:arrival, "a", name}]
     end
 
-    assert %{encumbered_units: 5, spent_units: 0} = snapshot(c)
+    assert %{encumbered_units: 9, spent_units: 0} = snapshot(c)
     assert C.stop(c) == :ok
+  end
+
+  test "a blank line inside an event is never read past, whatever its line endings", %{
+    tmp_dir: dir
+  } do
+    pki = pki()
+
+    head =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    body = &(head <> "#{Integer.to_string(byte_size(&1), 16)}\r\n#{&1}\r\n0\r\n\r\n")
+    data = &("data: " <> JSON.encode!(%{"choices" => [&1]}))
+    hi = data.(%{"index" => 0, "delta" => %{"content" => "hi"}})
+    "data: {" <> tail = stop = data.(%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"})
+    done = "data: [DONE]\n\n"
+
+    # A client ends an event at each of these: it has two events of broken JSON, which
+    # joined would be a valid `stop`.
+    cut =
+      for {name, blank} <- [{"lf-crlf", "\n\r\n"}, {"lf-cr", "\n\r"}, {"crlf-cr", "\r\n\r"}],
+          do: {name, hi <> "\n\ndata: {" <> blank <> "data: " <> tail <> "\n\n" <> done}
+
+    # Whole streams: one kind of line ending, and more than one blank line between events.
+    whole =
+      for {name, sep} <- [
+            {"lf", "\n\n"},
+            {"crlf", "\r\n\r\n"},
+            {"cr", "\r\r"},
+            {"lf-more", "\n\n\n"},
+            {"crlf-more", "\r\n\r\n\r\n"}
+          ],
+          do: {name, hi <> sep <> stop <> sep <> done}
+
+    # A late error after `[DONE]`: a client ends an event at its blank line.
+    late = "data: " <> JSON.encode!(%{"error" => %{"message" => "late"}}) <> "\n\r\n"
+
+    late =
+      for name <- ["late", "late-more"], do: {name, Enum.join([hi, stop, done], "\n\n") <> late}
+
+    all = cut ++ whole ++ late
+    answers = for {name, bytes} <- all, into: %{}, do: {name, body.(bytes)}
+    # Bytes past the end of the body break the connection; the body stays judged.
+    answers = Map.update!(answers, "late-more", &(&1 <> "x"))
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    seen =
+      for {name, _} <- all do
+        ended = if chat!(c, name) == :aborted, do: "incomplete", else: "done"
+        {id, bytes} = stream()
+        assert receipt!(c, id)["observed_outcome"] == ended
+        assert arrivals() == [{:arrival, "a", name}]
+        {name, ended, bytes}
+      end
+
+    assert seen ==
+             for({name, _} <- cut, do: {name, "incomplete", hi <> "\n\n"}) ++
+               for({name, bytes} <- whole, do: {name, "done", bytes}) ++
+               for({name, _} <- late, do: {name, "incomplete", hi <> "\n\n" <> stop <> "\n\n"})
+
+    assert C.stop(c) == :ok
+  end
+
+  test "a delta that is no object: the events before it, then a cut, and no content in the log",
+       %{tmp_dir: dir} do
+    pki = pki()
+
+    head =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    event = &("data: " <> JSON.encode!(%{"choices" => [%{"delta" => &1}]}) <> "\n\n")
+    hi = event.(%{"content" => "MARKER-before"})
+
+    # All of it in one chunk, sent at once.
+    answers =
+      for {name, delta} <- [{"text", "MARKER-delta"}, {"list", ["MARKER-delta"]}, {"number", 1}],
+          {when_, before} <- [{"after", hi}, {"first", ""}],
+          into: %{} do
+        body = before <> event.(delta) <> "data: [DONE]\n\n"
+        size = Integer.to_string(byte_size(body), 16)
+        {"MARKER-#{when_}-#{name}", head <> "#{size}\r\n#{body}\r\n0\r\n\r\n"}
+      end
+
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        for name <- Map.keys(answers) do
+          if name =~ "after" do
+            assert chat!(c, name) == :aborted
+            assert {id, ^hi} = stream()
+            assert "commit" in kinds!(c, id, "possible", "incomplete")
+          else
+            {id, _} = refused!(c, name, 502)
+            assert kinds!(c, id, "possible") == @dispatched
+          end
+
+          assert arrivals() == [{:arrival, "a", name}]
+        end
+
+        assert C.stop(c) == :ok
+      end)
+
+    refute log =~ "MARKER"
   end
 
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do

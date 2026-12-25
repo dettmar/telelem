@@ -62,19 +62,27 @@ defmodule Telelem.Wire.Upstream do
       `{:error, :unconfirmed}` the attempt ends `:finish_unconfirmed` and
       never retries), and only if:
       the attempt was released, every earlier event was transferred, a
-      `finish_reason` in `#{inspect(["stop", "tool_calls", "length"])}` was seen (and no other), no
+      `finish_reason` that OpenAI documents for chat completions (`stop`, `length`,
+      `tool_calls`, `content_filter`, `function_call`) was seen (and no other), no
       error event and no protocol violation. Otherwise the held `[DONE]` is
       dropped and the attempt ends without `finish`: the coordinator reports
       `incomplete` (after commit) or `failed`. The upstream's own finish
       chunk is forwarded unchanged when it arrives. The gateway never
       synthesizes or rewrites a terminal.
     * A `[DONE]`-prefixed but non-exact sentinel, any event outside the M1
-      grammar, or any non-comment event after `[DONE]` is a protocol
+      grammar, any non-comment event after `[DONE]`, or anything but blank
+      lines and whole comment lines left there when the body ends is a protocol
       violation. It is not forwarded, reading stops, and earlier complete
       events are still flushed.
+    * **The first output starts the response**: text, reasoning, a tool call, a
+      refusal, a finish reason or usage (`:semantic`). The attempt then becomes
+      `ready` and forwards what it holds. Reasoning must count: a model can send
+      more of it before its text than `high_water`, and a reader that holds all
+      of that stops reading for good. It opens no way to a second request: a
+      backup is decided by a refused connect, before the request is sent.
     * A top-level error event stops reading. If the attempt already holds
-      content it is released and the error event is forwarded (the SDK raises
-      `APIError`), then it ends `incomplete`. An error before any content
+      output it is released and the error event is forwarded (the SDK raises
+      `APIError`), then it ends `incomplete`. An error before any output
       fails the attempt before commit and nothing is forwarded.
     * A clean HTTP end without `[DONE]`, a reset or an overflow ends the
       attempt without `finish`.
@@ -1092,11 +1100,19 @@ defmodule Telelem.Wire.Upstream do
     %{s | err_body: s.err_body <> keep}
   end
 
-  # A violation or error event already ended the read side; keep that reason.
-  defp response({:done, ref}, %{ref: ref, ended: nil} = s), do: %{s | ended: :done}
+  # A violation or error event already ended the read side; keep that reason. What is
+  # left after a held [DONE] is judged here, once: `broken/2` clears `rest`.
+  defp response({:done, ref}, %{ref: ref, ended: nil} = s) do
+    if s.held_done == nil or SSE.nothing_left?(s.rest),
+      do: %{s | ended: :done},
+      else: violation(s, {:unparsed_after_done, byte_size(s.rest)})
+  end
+
   defp response(_other, s), do: s
 
-  @supported_finish ["stop", "tool_calls", "length"]
+  # Every value OpenAI documents. Each says why the model stopped, not that the
+  # stream is damaged; it is passed on unchanged.
+  @supported_finish ["stop", "length", "tool_calls", "content_filter", "function_call"]
 
   defp enqueue({kind, ev}, s) do
     s = %{s | stats: %{s.stats | events_in: s.stats.events_in + 1}}
@@ -1601,7 +1617,13 @@ defmodule Telelem.Wire.Upstream do
     :transfer_refused
   ]
 
-  @violations [:unsupported_framing, :event_after_done, :bad_sentinel, :unsupported]
+  @violations [
+    :unsupported_framing,
+    :event_after_done,
+    :unparsed_after_done,
+    :bad_sentinel,
+    :unsupported
+  ]
   @stages [:after_attach, :after_connect, :before_request]
 
   @doc false

@@ -42,11 +42,74 @@ defmodule Telelem.WireSSETest do
 
     tool = %{"tool_calls" => [%{"index" => 0, "function" => %{"arguments" => "{\"ci"}}]}
     assert SSE.classify(ev(delta(tool))) == :semantic
+    assert SSE.classify(ev(delta(%{"function_call" => %{"arguments" => "{"}}))) == :semantic
     assert SSE.classify(ev(delta(%{}, "stop"))) == :semantic
     assert SSE.classify(ev(%{"choices" => [], "usage" => %{"total_tokens" => 1}})) == :semantic
     assert SSE.classify(ev(%{"error" => %{"message" => "boom"}})) == :error_event
     assert SSE.classify("data: [DONE]\n\n") == :done
     assert SSE.classify("data: not json\n\n") == :unsupported
+  end
+
+  test "reasoning counts as output only as a non-empty string or list" do
+    for field <- ~w(reasoning reasoning_content reasoning_details) do
+      assert SSE.classify(ev(delta(%{field => "hm"}))) == :semantic
+      assert SSE.classify(ev(delta(%{field => [%{"text" => "hm"}]}))) == :semantic
+
+      for v <- [nil, "", [], %{}, false, true, 0] do
+        assert SSE.classify(ev(delta(%{"role" => "assistant", field => v}))) == :preamble
+      end
+    end
+
+    assert SSE.classify(ev(delta(%{"unknown" => "hm"}))) == :preamble
+  end
+
+  test "a delta that is neither an object nor null is unsupported, and events before it are kept" do
+    ok = ev(delta(%{"content" => "a"}))
+
+    for d <- [1, 0, 1.5, true, false, "x", "", [], [1], [%{"content" => "x"}]] do
+      for obj <- [
+            delta(d),
+            delta(d, "stop"),
+            Map.put(delta(d), "usage", %{}),
+            %{"choices" => [%{"delta" => %{"content" => "x"}}, %{"delta" => d}]},
+            %{"choices" => %{"delta" => d}}
+          ] do
+        bad = ev(obj)
+        assert SSE.feed("", ok <> bad, 4096) == {:ok, [{:semantic, ok}, {:unsupported, bad}], ""}
+      end
+
+      # The SDK raises on the error, whatever is next to it.
+      assert SSE.classify(ev(Map.put(delta(d), "error", "x"))) == :error_event
+    end
+
+    for obj <- [delta(nil), delta(%{}), %{"choices" => [%{}]}, %{"choices" => nil}] do
+      assert SSE.classify(ev(obj)) == :preamble
+    end
+  end
+
+  test "a comment line next to data is refused, also around a mixed blank line" do
+    chunk = ev(delta(%{"content" => "a"}, "stop"))
+    assert SSE.classify(": c\n" <> chunk) == :unsupported
+    assert SSE.classify("data: {}\n: c\n\n") == :unsupported
+
+    # `\n\r\n` is a blank line to a client but no boundary here. Were the comment
+    # skipped, two events of broken JSON would read as one valid `stop`.
+    [head, tail] = String.split(chunk, ~s("finish_reason"), parts: 2)
+    split = head <> "\n\r\n: c\ndata: " <> ~s("finish_reason") <> tail
+    assert {:ok, [{:unsupported, ^split}], ""} = SSE.feed("", split, 4096)
+  end
+
+  test "an event with a blank line inside is refused; blank lines before it are not" do
+    for blank <- ["\n\r\n", "\n\r", "\r\n\r"] do
+      assert SSE.classify("data: {" <> blank <> "data: }\n\n") == :unsupported
+      assert SSE.classify(": c" <> blank <> ": d\n\n") == :unsupported
+    end
+
+    for eol <- ["\n", "\r\n", "\r"] do
+      assert SSE.classify("data: {" <> eol <> "data: }" <> eol <> eol) == :preamble
+      assert SSE.classify(eol <> "data: {}" <> eol <> eol) == :preamble
+      assert SSE.classify(eol <> eol) == :unsupported
+    end
   end
 
   test "the success sentinel must be exact; SDK-terminal look-alikes are flagged, not accepted" do
