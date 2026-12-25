@@ -196,6 +196,36 @@ defmodule Telelem.WireUpstreamTest do
     snap
   end
 
+  # The events of one transfer: whole ones only, and [DONE] never with others. One
+  # transfer may carry several; how many depends on what was waiting.
+  defp events_in(transfer) do
+    {events, [rest]} = transfer |> String.split("\n\n") |> Enum.split(-1)
+    assert rest == "" and events != [], "not whole events: #{inspect(transfer)}"
+    if String.contains?(transfer, "[DONE]"), do: assert(transfer == @done)
+    Enum.map(events, &(&1 <> "\n\n"))
+  end
+
+  # Exactly these events come next, in this order, in however many transfers.
+  defp assert_events(_h, []), do: :ok
+
+  defp assert_events(h, events) do
+    assert_receive {@tag_h, ^h, {:data, transfer}}, 2_000
+    got = events_in(transfer)
+    assert got == Enum.take(events, length(got))
+    assert_events(h, Enum.drop(events, length(got)))
+  end
+
+  # Every transfer until the attempt has ended, as it was made.
+  defp transfers(h, acc \\ []) do
+    receive do
+      {@tag_h, ^h, {:closed, _}} -> Enum.reverse(acc)
+      {@tag_h, ^h, {:data, t}} -> transfers(h, [t | acc])
+      {@tag_h, ^h, _} -> transfers(h, acc)
+    after
+      3_000 -> flunk("no close; got #{inspect(Enum.reverse(acc))}")
+    end
+  end
+
   defp data_bytes(h, acc \\ 0) do
     receive do
       {@tag_h, ^h, {:data, c}} -> data_bytes(h, acc + byte_size(c))
@@ -284,13 +314,110 @@ defmodule Telelem.WireUpstreamTest do
 
       # With credit: all of it, in order, still before any text.
       send(a.pid, {:telelem_wire_credit, h, 1_000_000})
-      for e <- rest, do: assert_receive({@tag_h, ^h, {:data, ^e}}, 2_000, field)
+      assert_events(h, rest)
 
       for e <- [event(1), @stop, @done], do: push(up, e)
       send(up, :finish)
       {msgs, _} = collect(h)
       assert {:done, {:upstream_done, "stop"}} in msgs
     end
+  end
+
+  # ── events in one write ──
+
+  test "events that already wait go out in one transfer, and [DONE] in its own", ctx do
+    a = start(ctx)
+    up = upstream!()
+    events = [event(1), ": c\n\n", event(2), @stop]
+    # Room for all of them, so credit does not split them.
+    send(a.pid, {:telelem_wire_credit, a.h, 1_000_000})
+    push(up, Enum.join(events) <> @done)
+    send(up, :finish)
+
+    # The comment came before the response had started, so it is dropped.
+    assert transfers(a.h) == [Enum.join(events -- [": c\n\n"]), @done]
+    assert_receive {:telelem_wire, _, :primary, {:ended, :finished, stats}}, 2_000
+    assert stats.events_forwarded == 4
+  end
+
+  test "an event with nothing behind it goes out at once, alone", ctx do
+    a = start(ctx)
+    h = a.h
+    up = upstream!()
+    send(a.pid, {:telelem_wire_credit, h, 1_000_000})
+
+    # The upstream sends the next one only after this one has arrived.
+    for i <- 1..5 do
+      ev = event(i)
+      push(up, ev)
+      assert_receive {@tag_h, ^h, {:data, ^ev}}, 2_000
+    end
+  end
+
+  test "one transfer holds the whole events that fit the credit, and no more", ctx do
+    a = start(ctx)
+    h = a.h
+    up = upstream!()
+    [e1, e2, e3, e4, e5] = events = for i <- 1..5, do: event(i)
+    size = byte_size(e1)
+    assert div(a.limits.window, size) == 2
+    push(up, Enum.join(events))
+
+    first = e1 <> e2
+    assert_receive {@tag_h, ^h, {:data, ^first}}, 2_000
+    s = probe(a.pid)
+    assert s.credit == a.limits.window - 2 * size and s.pending == 3 * size
+    refute_received {@tag_h, ^h, {:data, _}}
+
+    # One byte short of two events: one goes out.
+    send(a.pid, {:telelem_wire_credit, h, 2 * size - s.credit - 1})
+    assert_receive {@tag_h, ^h, {:data, ^e3}}, 2_000
+    assert probe(a.pid).credit == size - 1
+    refute_received {@tag_h, ^h, {:data, _}}
+
+    send(a.pid, {:telelem_wire_credit, h, size + 1})
+    last = e4 <> e5
+    assert_receive {@tag_h, ^h, {:data, ^last}}, 2_000
+    assert %{credit: 0, pending: 0} = probe(a.pid)
+  end
+
+  test "however much waits, a transfer stays within the write limit; a larger event goes alone",
+       ctx do
+    limit = Upstream.write_limit()
+
+    a =
+      start(ctx,
+        window: 32_768,
+        max_event: 32_768,
+        high_water: 200_000,
+        hard_cap: 400_000,
+        cleanup_timeout_ms: 300
+      )
+
+    up = upstream!()
+    # The first one uses up the credit; everything else then waits.
+    first = event(0, 32_768 - byte_size(event(0, 0)))
+    assert byte_size(first) == a.limits.window
+    big = event(100, limit)
+    small = for i <- 1..120, do: event(i)
+    events = [first] ++ small ++ [big] ++ small ++ [@stop]
+    for e <- Enum.chunk_every(events, 20), do: push(up, Enum.join(e))
+    waiting = events |> tl() |> Enum.map(&byte_size/1) |> Enum.sum()
+    assert waiting > 4 * limit
+    assert eventually(fn -> probe(a.pid).pending == waiting end)
+
+    send(a.pid, {:telelem_wire_credit, a.h, 1_000_000})
+    push(up, @done)
+    send(up, :finish)
+    [^first | rest] = all = transfers(a.h)
+    assert Enum.flat_map(all, &events_in/1) == events ++ [@done]
+    assert big in rest
+
+    for t <- rest -- [big], do: assert(byte_size(t) <= limit)
+
+    # And each as full as that allows: the next event would not have fitted.
+    for [t, next] <- Enum.chunk_every(rest -- [@done], 2, 1, :discard),
+        do: assert(byte_size(t) + byte_size(hd(events_in(next))) > limit)
   end
 
   test "cancel while paused for credit closes the TLS socket within the cleanup timeout", ctx do
@@ -417,11 +544,18 @@ defmodule Telelem.WireUpstreamTest do
 
   # ── terminal grammar (offline; the M1 file repeats these through the real SDK) ──
 
-  # Collects everything the requester receives until {:closed, _}.
+  # Collects everything the requester receives until {:closed, _}, with one
+  # {:data, event} for each event of a transfer.
   defp collect(h, acc \\ []) do
     receive do
-      {@tag_h, ^h, {:closed, report}} -> {Enum.reverse(acc), report}
-      {@tag_h, ^h, msg} -> collect(h, [msg | acc])
+      {@tag_h, ^h, {:closed, report}} ->
+        {Enum.reverse(acc), report}
+
+      {@tag_h, ^h, {:data, t}} ->
+        collect(h, Enum.reverse(for(e <- events_in(t), do: {:data, e}), acc))
+
+      {@tag_h, ^h, msg} ->
+        collect(h, [msg | acc])
     after
       3_000 -> flunk("no close; got #{inspect(Enum.reverse(acc))}")
     end
@@ -670,8 +804,7 @@ defmodule Telelem.WireUpstreamTest do
     push(up, @stop)
     h = a.h
     assert_receive {@tag_h, ^h, {:elected, :primary}}, 2_000
-    assert_receive {@tag_h, ^h, {:data, ^ev}}, 2_000
-    assert_receive {@tag_h, ^h, {:data, @stop}}, 2_000
+    assert_events(h, [ev, @stop])
     Map.merge(a, %{auth: auth, up: up})
   end
 

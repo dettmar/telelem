@@ -24,10 +24,16 @@ defmodule Telelem.Wire.Upstream do
     * when it stops arming, it stops reading. TCP flow control then holds
       the upstream sender (outside the gateway's measurement).
 
-  Downstream, it calls `Handoff.transfer/2` (one whole SSE event at a time)
-  only while it holds byte credit. It starts with `Limits.window` and the
-  requester returns credit with `{:telelem_wire_credit, handoff, n}` after a
-  downstream write of `n` bytes succeeded.
+  Downstream, it calls `Handoff.transfer/2` only while it holds byte credit. It
+  starts with `Limits.window` and the requester returns credit with
+  `{:telelem_wire_credit, handoff, n}` after a downstream write of `n` bytes
+  succeeded.
+
+  One transfer is one downstream write. It carries the first pending event and
+  the ones behind it that are already complete, as they are and in order, up to
+  the credit and `write_limit/0` bytes. Always whole events; one that is larger
+  than `write_limit/0` goes alone. It never waits for another event: one that
+  finds nothing behind it goes out at once.
 
   ## Dispatch boundary
 
@@ -1227,31 +1233,38 @@ defmodule Telelem.Wire.Upstream do
 
   # ── downstream transfer (credit) ────────────────────────────────────────
 
+  # One TLS record. A downstream write has 30 s to drain (`send_timeout`), so a
+  # larger one would cut off slow clients that kept up with single events. It is
+  # also the most that joining copies at a time.
+  @write_limit 16_384
+
+  @doc false
+  def write_limit, do: @write_limit
+
   defp forward(%{role: :winner} = s) do
     if expired?(s), do: stop(s, :deadline)
 
-    case :queue.peek(s.pending) do
-      {:value, {_kind, ev}} when byte_size(ev) <= s.credit ->
+    case next_write(s.pending, s.credit) do
+      {bin, count, rest} ->
         # Guarded owners: a scoped stop already delivered prevents this
         # transfer (legacy: never matches, no receive). One arriving after
         # this check is seen only at the next checkpoint.
         if guard_stop?(s), do: stop(s, :guard_stop)
 
-        case Handoff.transfer(s.h, ev) do
+        case Handoff.transfer(s.h, bin) do
           :ok ->
-            {_, q} = :queue.out(s.pending)
             st = s.stats
 
             s = %{
               s
-              | pending: q,
-                pending_bytes: s.pending_bytes - byte_size(ev),
-                credit: s.credit - byte_size(ev),
+              | pending: rest,
+                pending_bytes: s.pending_bytes - byte_size(bin),
+                credit: s.credit - byte_size(bin),
                 starved: false,
                 stats: %{
                   st
-                  | events_forwarded: st.events_forwarded + 1,
-                    bytes_forwarded: st.bytes_forwarded + byte_size(ev)
+                  | events_forwarded: st.events_forwarded + count,
+                    bytes_forwarded: st.bytes_forwarded + byte_size(bin)
                 }
             }
 
@@ -1261,11 +1274,11 @@ defmodule Telelem.Wire.Upstream do
             stop(s, {:transfer_refused, reason})
         end
 
-      {:value, {_, ev}} ->
+      {:no_credit, head} ->
         if s.starved do
           s
         else
-          note(s, {:credit_wait, %{credit: s.credit, head: byte_size(ev), retained: retained(s)}})
+          note(s, {:credit_wait, %{credit: s.credit, head: head, retained: retained(s)}})
           %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
         end
 
@@ -1275,6 +1288,35 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp forward(s), do: s
+
+  # The bytes of the next downstream write, the number of events in it and the
+  # queue without them. Only from what is queued now.
+  defp next_write(q, credit) do
+    case :queue.out(q) do
+      {{:value, {_kind, ev}}, rest} when byte_size(ev) <= credit ->
+        join(rest, min(credit, @write_limit), [ev], byte_size(ev), 1)
+
+      {{:value, {_kind, ev}}, _} ->
+        {:no_credit, byte_size(ev)}
+
+      {:empty, _} ->
+        :empty
+    end
+  end
+
+  # `evs` is newest first.
+  defp join(q, limit, evs, size, count) do
+    case :queue.peek(q) do
+      {:value, {_kind, ev}} when size + byte_size(ev) <= limit ->
+        join(:queue.drop(q), limit, [ev | evs], size + byte_size(ev), count + 1)
+
+      _ ->
+        {joined(evs), count, q}
+    end
+  end
+
+  defp joined([ev]), do: ev
+  defp joined(evs), do: evs |> Enum.reverse() |> IO.iodata_to_binary()
 
   defp maybe_end(%{ended: nil} = s), do: s
 
