@@ -316,6 +316,57 @@ defmodule RouteStore.UpstreamErrorTest do
     assert C.stop(c) == :ok
   end
 
+  test "a blank line inside an event is never read past, whatever its line endings", %{
+    tmp_dir: dir
+  } do
+    pki = pki()
+
+    head =
+      "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    body = &(head <> "#{Integer.to_string(byte_size(&1), 16)}\r\n#{&1}\r\n0\r\n\r\n")
+    data = &("data: " <> JSON.encode!(%{"choices" => [&1]}))
+    hi = data.(%{"index" => 0, "delta" => %{"content" => "hi"}})
+    "data: {" <> tail = stop = data.(%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"})
+    done = "data: [DONE]\n\n"
+
+    # A client ends an event at each of these: it has two events of broken JSON, which
+    # joined would be a valid `stop`.
+    cut =
+      for {name, blank} <- [{"lf-crlf", "\n\r\n"}, {"lf-cr", "\n\r"}, {"crlf-cr", "\r\n\r"}],
+          do: {name, hi <> "\n\ndata: {" <> blank <> "data: " <> tail <> "\n\n" <> done}
+
+    # Whole streams: one kind of line ending, and more than one blank line between events.
+    whole =
+      for {name, sep} <- [
+            {"lf", "\n\n"},
+            {"crlf", "\r\n\r\n"},
+            {"cr", "\r\r"},
+            {"lf-more", "\n\n\n"},
+            {"crlf-more", "\r\n\r\n\r\n"}
+          ],
+          do: {name, hi <> sep <> stop <> sep <> done}
+
+    answers = for {name, bytes} <- cut ++ whole, into: %{}, do: {name, body.(bytes)}
+    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    c = composition!(dir, ports, pki.ca_pem, 10_000)
+
+    seen =
+      for {name, _} <- cut ++ whole do
+        ended = if chat!(c, name) == :aborted, do: "incomplete", else: "done"
+        {id, bytes} = stream()
+        assert receipt!(c, id)["observed_outcome"] == ended
+        assert arrivals() == [{:arrival, "a", name}]
+        {name, ended, bytes}
+      end
+
+    assert seen ==
+             for({name, _} <- cut, do: {name, "incomplete", hi <> "\n\n"}) ++
+               for({name, bytes} <- whole, do: {name, "done", bytes})
+
+    assert C.stop(c) == :ok
+  end
+
   test "the status is the backup's own after a proved refusal of the primary", %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => refusing_port(), "b" => upstream_port!(pki, "b")}
