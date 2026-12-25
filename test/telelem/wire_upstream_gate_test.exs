@@ -537,6 +537,21 @@ defmodule Telelem.WireUpstreamGateTest do
     assert Upstream.wait_clamp(100, 0, 5) == 0
   end
 
+  test "the cipher list is Mint's own for these versions, kept per version list and FIPS mode",
+       ctx do
+    mint = &Mint.Core.Transport.SSL.get_ciphers_for_versions/1
+    both = VerifiedTarget.tls_opts(ctx.target)[:versions]
+
+    for versions <- [both, [:"tlsv1.2"], both, [:"tlsv1.2"]] do
+      assert [_ | _] = list = Upstream.ciphers(versions)
+      assert list == mint.(versions)
+      key = {Upstream, :ciphers, versions, :crypto.info_fips()}
+      assert :persistent_term.get(key) == list
+    end
+
+    assert Upstream.ciphers(both) != Upstream.ciphers([:"tlsv1.2"])
+  end
+
   test "Retry-After: one whole number of seconds up to an hour, else nothing" do
     for {value, want} <- [{"0", 0}, {"7", 7}, {"0060", 60}, {"3600", 3600}] do
       headers = [{"x-retry-after", "9"}, {"retry-after", value}, {"retry-after-ms", "9"}]
