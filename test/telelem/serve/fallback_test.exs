@@ -234,7 +234,7 @@ defmodule Telelem.Serve.FallbackTest do
     go(r, run(cfg))
 
     assert_receive {:result, ^r, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @io
-    assert ev.cancel == :not_submitted
+    assert ev.cancel == :not_submitted and ev.exposure == :none
 
     assert [
              {:ingress, 0, :none, :none, :none},
@@ -290,7 +290,7 @@ defmodule Telelem.Serve.FallbackTest do
     send(c.r, :serve)
 
     assert_receive {:result, r, {:no_write, {:outcome, {:failed, :authority_down}}, ev, _}}, @t
-    assert r == c.r and ev.cancel == :not_submitted
+    assert r == c.r and ev.cancel == :not_submitted and ev.exposure == :none
     # Only the primary's launch; no cancel.
     assert [{OwnerGuard, :start}] = calls(c.tr, c.r)
 
@@ -327,7 +327,7 @@ defmodule Telelem.Serve.FallbackTest do
     send(c.r, :serve)
 
     assert_receive {:result, r, {:no_write, {:fallback, why}, ev, _} = res}, @t
-    assert r == c.r and ev.cancel == :submitted
+    assert r == c.r and ev.cancel == :submitted and ev.exposure == :none
     # The backup's body, target and the auth input end with the requester's call.
     for x <- [@auth, @body, "127.0.0.1"], do: refute(contains?(res, x))
     # The launcher and the witness both act at the limit.
@@ -367,8 +367,15 @@ defmodule Telelem.Serve.FallbackTest do
     c = opened!(ctx, [], &%{&1 | backup: nil})
     send(c.r, :serve)
     assert_receive {:result, r, {:no_write, {:fallback, :not_prepared}, ev, _}}, @t
-    assert r == c.r and ev.cancel == :submitted
+    assert r == c.r and ev.cancel == :submitted and ev.exposure == :none
     assert [{OwnerGuard, :start}, {Handoff, :submit_cancel}] = calls(c.tr, c.r)
+  end
+
+  test "a launch that does not say whether its GO was sent is no proof that nothing was", ctx do
+    c = opened!(ctx, [], &put_in(&1.backup.guard_opts, :not_options))
+    send(c.r, :serve)
+    assert_receive {:result, r, {:no_write, {:fallback, :unconfirmed}, ev, _}}, @t
+    assert r == c.r and ev.cancel == :submitted and ev.exposure == :possible
   end
 
   # ── authority successor ─────────────────────────────────────────────────

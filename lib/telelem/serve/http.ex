@@ -389,6 +389,13 @@ defmodule Telelem.Serve.HTTP do
       upstream sent exactly one that is a whole number of seconds, `0..3600`; it is
       written from the integer. Nothing else of the upstream's answer is kept or
       sent: no body, other header or reason phrase.
+    * **No automatic retry**: an answer to a request that may have been sent
+      upstream also has `x-should-retry: false`, which the OpenAI SDKs obey. That is
+      every error answer after `run/5` was called, but for two: an upstream's 429,
+      whose retry is left to the client, and an answer with proof that nothing was
+      sent. The proof is Requester's `exposure: :none`; for a failed start, that no GO
+      was sent; or that Requester refused its arguments. Missing evidence is no proof,
+      so the fixed `:internal` response after an unknown result has the header too.
     * **Stream**: status 200, `content-type: text/event-stream;
       charset=utf-8`, `cache-control: no-cache, no-transform` (so the server
       does not compress it) and exactly one
@@ -590,6 +597,9 @@ defmodule Telelem.Serve.HTTP do
     {"content-type", "text/event-stream; charset=utf-8"},
     {"cache-control", "no-cache, no-transform"}
   ]
+
+  # The OpenAI SDKs obey it whatever the status. See "No automatic retry".
+  @no_retry [{"x-should-retry", "false"}]
 
   @forbidden [:permission_denied, :mode_mismatch, :target_denied]
   @timeouts [:terminal_deadline, :dispatch_deadline, :receive_timeout, :deadline]
@@ -1137,7 +1147,10 @@ defmodule Telelem.Serve.HTTP do
   defp finish({:returned, {:no_write, {:invalid, _}}}, %{calls: 0} = slot),
     do: respond(slot.conn, :internal)
 
-  defp finish(_other, %{calls: 0} = slot), do: respond(slot.conn, :internal)
+  # Unknown, so the request may have been sent.
+  defp finish(_other, %{calls: 0} = slot),
+    do: respond(slot.conn, :internal, :primary, @no_retry)
+
   defp finish(_other, _slot), do: abort!()
 
   defp complete?(%{header: :ok, terminal: :written, chunks: c}, slot)
@@ -1167,16 +1180,22 @@ defmodule Telelem.Serve.HTTP do
   defp failed(conn, why, ev) do
     upstream = if is_map(ev), do: Map.get(ev, :upstream)
     code = code(why, upstream)
+    no_retry = if code == :upstream_rate_limited or unsent?(why, ev), do: [], else: @no_retry
 
     with id when is_binary(id) <- failed_id(why, ev),
          {:ok, message} <- Map.fetch(@failed_messages, code) do
       {status, _} = Map.fetch!(@responses, code)
       headers = fixed_headers(code) ++ [{"x-telelem-rid", id}] ++ retry_after(upstream, ev)
-      send_fixed(conn, status, headers, failed_json(code, message, upstream))
+      send_fixed(conn, status, headers ++ no_retry, failed_json(code, message, upstream))
     else
-      _ -> respond(conn, code)
+      _ -> respond(conn, code, :primary, no_retry)
     end
   end
+
+  # Proof that nothing was sent upstream ("No automatic retry" in the moduledoc).
+  # Only an attempt that got its GO can send.
+  defp unsent?({:start, _}, %{} = ev), do: Map.get(ev, :go, :not_sent) == :not_sent
+  defp unsent?(_why, ev), do: match?(%{exposure: :none}, ev)
 
   defp retry_after({:status, _}, %{retry_after: n}) when n in 0..3600,
     do: [{"retry-after", Integer.to_string(n)}]
@@ -1351,9 +1370,9 @@ defmodule Telelem.Serve.HTTP do
 
   # ── Endings ─────────────────────────────────────────────────────────────
 
-  defp respond(conn, code, route \\ :primary) do
+  defp respond(conn, code, route \\ :primary, extra \\ []) do
     {status, body} = Map.fetch!(@responses, code)
-    send_fixed(conn, status, fixed_headers(code, route), body)
+    send_fixed(conn, status, fixed_headers(code, route) ++ extra, body)
   end
 
   defp send_fixed(conn, status, headers, body) do

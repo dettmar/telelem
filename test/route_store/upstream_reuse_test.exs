@@ -17,6 +17,9 @@ defmodule RouteStore.UpstreamReuseTest do
   A dead kept connection must never be taken for a refusal, and no request may be sent
   twice. So every failure here has fallback switched on and a "b" that would answer.
 
+  For the same reason, each way to fail before a response starts, on a new connection too,
+  is checked for `x-should-retry: false`: there if the request may have been sent, else not.
+
   Not covered: the fixed limits and the ownership steps (`wire_holder_test.exs`), many
   clients at once (`fault_node_test.exs`, `request_limits_test.exs`) and the entry's bind
   step.
@@ -26,6 +29,7 @@ defmodule RouteStore.UpstreamReuseTest do
   use ExUnit.Case, async: false
 
   alias RouteStore.Foreground.Composition, as: C
+  alias Telelem.Admission.Authority
   alias Telelem.Instance
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
@@ -249,6 +253,7 @@ defmodule RouteStore.UpstreamReuseTest do
         :error ->
           assert {:ok, %{status: 502} = response} = RawClient.parse(raw)
           assert %{"error" => %{"upstream_status" => 408}} = JSON.decode!(response.body)
+          assert no_retry(response) == ["false"]
           assert receipt!(g, id!(response)) == {"failed", @failed_events}
       end
 
@@ -322,6 +327,149 @@ defmodule RouteStore.UpstreamReuseTest do
     assert requests(:a) == [{1, 1, "one"}, {1, 2, "two"}, {2, 1, "three"}]
     untouched!(:b)
     stopped!(g)
+  end
+
+  # ── x-should-retry: false ───────────────────────────────────────────────
+
+  @error "content-length: 2\r\n\r\n{}"
+
+  for {name, steps, status} <- [
+        {"a 500", ["HTTP/1.1 500 Oops\r\n" <> @error], 502},
+        {"a 503 with Retry-After", ["HTTP/1.1 503 Busy\r\nretry-after: 1\r\n" <> @error], 502},
+        {"a 401", ["HTTP/1.1 401 No\r\n" <> @error], 502},
+        {"a 200 that is no stream", ["HTTP/1.1 200 OK\r\n" <> @error], 502},
+        {"a close and no answer", [:close], 502},
+        {"a 429 that breaks off", ["HTTP/1.1 429 Slow\r\ncontent-length: 9\r\n\r\n{", :close],
+         502},
+        {"silence until the deadline", [], :timeout}
+      ] do
+    @steps steps
+    @status status
+    test "may have been sent, #{name}: the client is told not to retry", ctx do
+      g = gateway!(ctx, [a: fn _ -> @steps end], if(@status == :timeout, do: 1_500, else: 30_000))
+      raw = chat(g, "one")
+      statuses = if @status == :timeout, do: [502, 504], else: [@status]
+      assert {:ok, %{status: status} = response} = RawClient.parse(raw)
+      assert status in statuses
+      assert no_retry(response) == ["false"]
+      assert receipt!(g, id!(response)) == {"failed", @failed_events}
+      assert requests(:a) == [{1, 1, "one"}]
+      untouched!(:b)
+      stopped!(g)
+    end
+  end
+
+  @limited "HTTP/1.1 429 Slow\r\nretry-after: 1\r\n" <> @error
+
+  test "an upstream's 429 stays retryable, with its Retry-After", ctx do
+    g = gateway!(ctx, a: fn _ -> [@limited] end)
+    assert {:ok, %{status: 429} = response} = RawClient.parse(chat(g, "one"))
+    assert {no_retry(response), RawClient.values(response, "retry-after")} == {[], ["1"]}
+    assert receipt!(g, id!(response)) == {"failed", @failed_events}
+    untouched!(:b)
+    stopped!(g)
+  end
+
+  # The backup runs only because nothing was sent to the primary. So its answer is about the
+  # only request that was sent.
+  test "the backup's 429 stays retryable, its 500 does not", ctx do
+    failed = "HTTP/1.1 500 Oops\r\n" <> @error
+    script = fn {n, _} -> if n == 1, do: [@limited], else: [failed] end
+    g = gateway!(ctx, a: :refusing, b: script)
+
+    for {n, status, want} <- [{1, 429, []}, {2, 502, ["false"]}] do
+      assert {:ok, %{status: ^status} = response} = RawClient.parse(chat(g, "one"))
+      assert no_retry(response) == want
+      assert {"failed", events} = receipt!(g, id!(response))
+      assert for(e <- events, do: elem(e, 0)) == ~w(ingress connect_refused dispatch terminal)
+      assert requests(:b) == [{n, 1, "one"}]
+    end
+
+    stopped!(g)
+  end
+
+  for {name, lanes, deadline_ms} <- [
+        {"both lanes refuse", [a: :refusing, b: :refusing], 30_000},
+        {"the upstream's certificate is not trusted", [a: :untrusted], 30_000},
+        {"the upstream's handshake never ends", [a: :mute], 1_500}
+      ] do
+    @lanes lanes
+    @deadline_ms deadline_ms
+    test "nothing was sent, #{name}: still retryable", ctx do
+      g = gateway!(ctx, @lanes, @deadline_ms)
+      unsent!(g, chat(g, "one"), [502, 504])
+      assert requests(:a) == []
+      untouched!(:b)
+      stopped!(g)
+    end
+  end
+
+  test "nothing was sent, a kept connection was dead and then both lanes refuse: still retryable",
+       ctx do
+    g = gateway!(ctx, a: fn _ -> ok("from a") end, b: :refusing)
+    served!(g, "one", "from a")
+    kept!(g, 1)
+    Peer.stop(g.a)
+    Peer.tell(peers(), 1, [:close])
+    kept!(g, 0)
+    unsent!(g, chat(g, "two"), [502])
+    assert requests(:a) == [{1, 1, "one"}]
+    stopped!(g)
+  end
+
+  test "nothing was sent, a wrong key or no free slot: still retryable by the client's own rules",
+       ctx do
+    g = gateway!(ctx, [])
+    wrong = RawClient.post("/v1/chat/completions", "Bearer wrong", "x")
+    assert {:ok, %{status: 401} = response} = RawClient.parse(ask(g, wrong))
+    assert no_retry(response) == []
+
+    authority = Instance.authority(g.c.http.primary.authority)
+    for n <- 1..128, do: assert({:ok, _} = Authority.reserve(authority, {:held, n}, self(), 1))
+    unsent!(g, chat(g, "one"), [503])
+    untouched!(:a)
+    untouched!(:b)
+    stopped!(g)
+  end
+
+  for permitted? <- [false, true] do
+    @permitted permitted?
+    says = if permitted?, do: "after the permission: no retry", else: "before it: still retryable"
+
+    test "authority loss #{says}", ctx do
+      g = gateway!(ctx, a: fn _ -> [:hold] end)
+      inst = g.c.http.primary.authority
+      authority = Instance.authority(inst)
+      :ok = Instance.subscribe(inst)
+
+      ask =
+        if @permitted do
+          ask = Task.async(fn -> chat(g, "one") end)
+          assert_receive {:a, {:holding, 1}}, @t
+          ask
+        else
+          # With the coordinator active and the attempt's reservation unanswered.
+          :ok = :sys.suspend(authority)
+          ask = Task.async(fn -> chat(g, "one") end)
+          await_mail!(authority, &match?({:"$gen_call", _, {:reserve, _, _, _}}, &1))
+          ask
+        end
+
+      Process.exit(authority, :kill)
+      raw = Task.await(ask, @t)
+      assert_receive {:telelem_admission, _, {:authority_up, _, 2}}, @t
+
+      if @permitted do
+        refused!(raw)
+        assert requests(:a) == [{1, 1, "one"}]
+      else
+        unsent!(g, raw, [502])
+        untouched!(:a)
+      end
+
+      untouched!(:b)
+      stopped!(g)
+    end
   end
 
   # ── the holder's own life ───────────────────────────────────────────────
@@ -410,7 +558,8 @@ defmodule RouteStore.UpstreamReuseTest do
     id!(response)
   end
 
-  # The plain 502, which names no refusal and no upstream status.
+  # The plain 502, which names no refusal and no upstream status. The request may have been
+  # sent.
   defp refused!(raw) do
     assert {:ok, %{status: 502, rest: ""} = response} = RawClient.parse(raw)
 
@@ -418,8 +567,20 @@ defmodule RouteStore.UpstreamReuseTest do
              ~s({"error":{"message":"The request failed before a response started.",) <>
                ~s("type":"gateway_error","param":null,"code":"bad_gateway"}})
 
+    assert no_retry(response) == ["false"]
     id!(response)
   end
+
+  # An error answer to a request that was sent nowhere, by its receipt too.
+  defp unsent!(g, raw, statuses) do
+    assert {:ok, %{status: status, rest: ""} = response} = RawClient.parse(raw)
+    assert status in statuses
+    assert no_retry(response) == []
+    assert {"failed", events} = receipt!(g, id!(response))
+    assert List.last(events) == {"terminal", 0, nil, "failed", "none"}
+  end
+
+  defp no_retry(response), do: RawClient.values(response, "x-should-retry")
 
   defp id!(response) do
     assert [id] = RawClient.values(response, "x-telelem-rid")
@@ -518,10 +679,10 @@ defmodule RouteStore.UpstreamReuseTest do
 
   # ── gateway ─────────────────────────────────────────────────────────────
 
-  # `lanes`: a `Peer` script, or `:refusing`, for "a" and "b". "b" answers by default.
-  defp gateway!(%{tmp_dir: dir}, lanes) do
+  # `lanes`: a `Peer` script, or see lane!/3, for "a" and "b". Both answer by default.
+  defp gateway!(%{tmp_dir: dir}, lanes, deadline_ms \\ 30_000) do
     pki = pki()
-    lanes = Keyword.put_new(lanes, :b, fn _ -> ok("from b") end)
+    lanes = Keyword.merge([a: fn _ -> ok("from a") end, b: fn _ -> ok("from b") end], lanes)
     peers = for {lane, script} <- lanes, into: %{}, do: {lane, lane!(pki, lane, script)}
     sb = Path.join(dir, "sbx")
     store_dir = Path.join(sb, "store")
@@ -536,7 +697,7 @@ defmodule RouteStore.UpstreamReuseTest do
         deployments: ["a", "b"],
         preferred: "a",
         fallback_on_refusal: true,
-        deadline_ms: 30_000,
+        deadline_ms: deadline_ms,
         max_attempts: 2
       )
 
@@ -607,6 +768,15 @@ defmodule RouteStore.UpstreamReuseTest do
     %{port: port}
   end
 
+  # Takes the connection and never says anything.
+  defp lane!(_pki, _lane, :mute) do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false)
+    {:ok, port} = :inet.port(l)
+    %{port: port}
+  end
+
+  # Its certificate is another CA's.
+  defp lane!(_pki, lane, :untrusted), do: Peer.start(pki(), fn _ -> [] end, &{lane, &1})
   defp lane!(pki, lane, script), do: Peer.start(pki, script, &{lane, &1})
 
   defp pki do

@@ -121,9 +121,24 @@ defmodule Telelem.Serve.Requester do
   returned at or after `D`), `report` (`:not_sent`, or `{:sent, r}` for the
   one `terminal_written/2`, `r` one of `:ok`, `{:error, :ended | :deadline
   | :not_requester | :no_terminal | :handoff_down | :unconfirmed}` or
-  `:other`), `outcome`, `upstream` and `retry_after` (below) and `cancel`
-  (`:submitted | :not_submitted`).
+  `:other`), `outcome`, `exposure`, `upstream` and `retry_after` (below) and
+  `cancel` (`:submitted | :not_submitted`).
   Writer error reasons are not kept or forwarded.
+
+  `exposure` is `:none` only with proof that no attempt had a send permission,
+  so that nothing was sent upstream; else `:possible`. There are two proofs:
+
+    * an outcome from the coordinator, but not `:handoff_down`, with no
+      `{:permitted, _}` before it (both come from that one process, so in that
+      order; `serve/3` relies on a coordinator with a grant, as Primary starts it);
+    * a backup launch that sent no GO (every `launch_why` but `:unconfirmed`):
+      the coordinator opened the backup only because the primary had no
+      permission.
+
+  Without an observed outcome (`:handoff_down`, `:receive_timeout`) there is no
+  proof, nor from a coordinator that crashed. For a failed start, `go` in
+  `start_evidence` says it: `:not_sent`, or no `go` at all, means that no attempt
+  could run.
 
   `upstream` says how the last launched attempt's owner ended, only for the
   outcome `{:failed, :no_winner}` (see "The owner's report"):
@@ -169,6 +184,8 @@ defmodule Telelem.Serve.Requester do
       runs once with `handle.backup`, here in the requester process (see "The
       backup launch blocks"). Nothing was written before it (the coordinator
       sends it only while no attempt ever had a send permission).
+    * `{:permitted, id}`: left in the mailbox until an outcome arrives, and then
+      taken for `exposure`. At most one per request.
     * `{:elected, id}`: informational for the writer; recorded, nothing
       written. It decides which owner gets credit.
     * `{:data, chunk}`: `chunk` must be a non-empty binary (else no write,
@@ -359,6 +376,7 @@ defmodule Telelem.Serve.Requester do
           written_late: boolean(),
           report: :not_sent | {:sent, :ok | {:error, atom()} | :other},
           outcome: :not_observed | :done | {:incomplete | :failed, term()},
+          exposure: :none | :possible,
           upstream: :not_observed | {:status, 100..599} | :deadline | :timeout | :other,
           retry_after: 0..3600 | nil,
           cancel: :submitted | :not_submitted
@@ -438,6 +456,7 @@ defmodule Telelem.Serve.Requester do
         written_late: false,
         report: :not_sent,
         outcome: :not_observed,
+        exposure: :possible,
         upstream: :not_observed,
         retry_after: nil,
         cancel: :not_submitted
@@ -527,9 +546,15 @@ defmodule Telelem.Serve.Requester do
          {:ok, owner} <- launch_backup(backup) do
       stream(%{s | backup_owner: owner})
     else
-      {:error, why} -> settled(s) || cancel_end(s, Primary.cancel_reason(), {:fallback, why})
+      {:error, why} -> settled(s) || launch_failed(s, why)
       disposition -> disposition
     end
+  end
+
+  # Without a GO the backup never ran, and the primary was refused.
+  defp launch_failed(s, why) do
+    s = if why == :unconfirmed, do: s, else: put_ev(s, :exposure, :none)
+    cancel_end(s, Primary.cancel_reason(), {:fallback, why})
   end
 
   defp launch_backup(nil), do: {:error, :not_prepared}
@@ -734,8 +759,23 @@ defmodule Telelem.Serve.Requester do
   defp put_ev(s, k, v), do: %{s | ev: Map.put(s.ev, k, v)}
   defp put_writer(s, ws), do: %{s | pv: %{s.pv | writer: ws}}
 
-  defp observed(s, outcome),
-    do: %{put_ev(s, :outcome, outcome_category(outcome)) | pv: %{s.pv | outcome: outcome}}
+  defp observed(s, outcome) do
+    category = outcome_category(outcome)
+    s = s |> put_ev(:outcome, category) |> put_ev(:exposure, exposure(s, category))
+    %{s | pv: %{s.pv | outcome: outcome}}
+  end
+
+  # Only once an outcome was received: a permission's message is then here already,
+  # unless the coordinator crashed before it sent that.
+  defp exposure(_s, {_, :handoff_down}), do: :possible
+
+  defp exposure(%{h: h}, _category) do
+    receive do
+      {@tag, ^h, {:permitted, _}} -> :possible
+    after
+      0 -> :none
+    end
+  end
 
   # One representable wait toward an absolute bound; the caller rechecks it.
   defp wait(bound), do: min(max(bound - now(), 0), @max_wait)

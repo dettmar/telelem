@@ -434,6 +434,14 @@ defmodule Telelem.HandoffReceiptsTest do
 
     assert [{:send, {:telelem_handoff_trace, ^h, {:receipt, :dispatch, :ok}}, _} | _] =
              for({:send, _, _} = e <- Enum.drop(seq, insert + 1), do: e)
+
+    # Then the requester learns of it, once.
+    req = r.req
+
+    assert [{:send, _, ^req}] =
+             Enum.filter(seq, &match?({:send, {:telelem_handoff, ^h, {:permitted, _}}, _}, &1))
+
+    assert index!(seq, &match?({:send, {_, _, {:permitted, :primary}}, _}, &1)) > insert
   end
 
   test "finish-first: marker and winner decision are sent before commit evidence; terminal before :done",

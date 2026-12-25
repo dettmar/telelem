@@ -652,6 +652,40 @@ defmodule Telelem.Serve.RequesterTest do
     end
   end
 
+  @tag :capture_log
+  test "exposure is none only for an outcome with no permission before it; a lost coordinator proves nothing",
+       ctx do
+    permit = fn c ->
+      assert att!(c, fn -> Handoff.begin_dispatch(c.h, :primary, deadline: c.d) end) == :ok
+    end
+
+    for {name, steps, want} <- [
+          {:closed_before, [:close], :none},
+          {:closed_after, [permit, :close], :possible},
+          {:crashed_before, [:crash], :possible},
+          {:killed_before, [:kill], :possible},
+          {:killed_after, [permit, :kill], :possible}
+        ] do
+      c = start!(ctx, 5_000, handoff: [coordinator_grant: {:one_primary, 1}])
+      serve!(c, writer(self()), observe_ms: 0)
+      assert {:ok, _} = att!(c, fn -> Handoff.attach(c.h, :primary, deadline: c.d) end)
+
+      for step <- steps do
+        case step do
+          :close -> assert att!(c, fn -> Handoff.cleaned(c.h, :primary, :none) end) == :ok
+          :crash -> GenServer.stop(c.h, :boom)
+          :kill -> Process.exit(c.h, :kill)
+          f -> f.(c)
+        end
+      end
+
+      assert_receive {:result, _, {:no_write, _, ev, _}}, @t
+      assert {name, ev.exposure} == {name, want}
+      # Frees its slot and unit.
+      Process.exit(c.att, :kill)
+    end
+  end
+
   # The killed authority is reported by its supervisor; keep it out of the output.
   @tag :capture_log
   test "no report from the owner: its death ends the wait, else observe_ms or D + grace does; other outcomes do not wait",
