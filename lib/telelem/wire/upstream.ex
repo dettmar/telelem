@@ -1290,16 +1290,18 @@ defmodule Telelem.Wire.Upstream do
   defp forward(s), do: s
 
   # The bytes of the next downstream write, the number of events in it and the
-  # queue without them. Only from what is queued now.
+  # queue without them. Only from what is queued now. It looks before it takes:
+  # taking can rebuild the whole queue, and without credit that would be thrown
+  # away and done again on every delivery.
   defp next_write(q, credit) do
-    case :queue.out(q) do
-      {{:value, {_kind, ev}}, rest} when byte_size(ev) <= credit ->
-        join(rest, min(credit, @write_limit), [ev], byte_size(ev), 1)
+    case :queue.peek(q) do
+      {:value, {_kind, ev}} when byte_size(ev) <= credit ->
+        join(:queue.drop(q), min(credit, @write_limit), [ev], byte_size(ev), 1)
 
-      {{:value, {_kind, ev}}, _} ->
+      {:value, {_kind, ev}} ->
         {:no_credit, byte_size(ev)}
 
-      {:empty, _} ->
+      :empty ->
         :empty
     end
   end

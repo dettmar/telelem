@@ -381,6 +381,44 @@ defmodule Telelem.WireUpstreamTest do
     assert %{credit: 0, pending: 0} = probe(a.pid)
   end
 
+  # Taking an event can rebuild the whole queue; with a slow reader that would be
+  # repeated for every delivery.
+  test "without credit for the next event, nothing is taken off the queue", ctx do
+    a = start(ctx, Keyword.merge(@small, high_water: 32_768))
+    h = a.h
+    pid = a.pid
+    up = upstream!()
+    events = for i <- 1..20, do: event(i)
+    {sent, waiting} = Enum.split(events, 2)
+    for e <- sent, do: push(up, e)
+    assert_events(h, sent)
+    assert probe(pid).credit < byte_size(hd(waiting))
+
+    session = :trace.session_create(:wire_upstream_queue, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    for f <- [:in, :out, :drop], do: :trace.function(session, {:queue, f, :_}, true, [])
+    1 = :trace.process(session, pid, true, [:call])
+
+    size = waiting |> Enum.map(&byte_size/1) |> Enum.sum()
+    for e <- waiting, do: push(up, e)
+    assert eventually(fn -> probe(pid).pending == size end)
+    ref = :trace.delivered(session, pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}, 2_000
+    # Every event was queued, and the trace saw it.
+    assert queue_calls(pid) == List.duplicate(:in, length(waiting))
+
+    send(pid, {:telelem_wire_credit, h, 1_000_000})
+    assert_events(h, waiting)
+  end
+
+  defp queue_calls(pid, acc \\ []) do
+    receive do
+      {:trace, ^pid, :call, {:queue, f, _}} -> queue_calls(pid, [f | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   test "however much waits, a transfer stays within the write limit; a larger event goes alone",
        ctx do
     limit = Upstream.write_limit()
