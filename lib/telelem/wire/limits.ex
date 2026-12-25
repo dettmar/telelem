@@ -20,7 +20,10 @@ defmodule Telelem.Wire.Limits do
       points, not a process-memory maximum.
     * **in flight**: bytes accepted by the coordinator but not yet written
       downstream. Bounded by `window` (byte credit). The requester returns
-      credit only after `Plug.Conn.chunk/2` returned `:ok`.
+      credit only after `Plug.Conn.chunk/2` returned `:ok`. Several events can
+      be in flight as one binary. While it is built and handed over, its events
+      are still in *attempt retained* too: at most `Upstream.write_limit/0`
+      bytes twice.
 
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).

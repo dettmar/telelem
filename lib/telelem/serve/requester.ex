@@ -115,7 +115,8 @@ defmodule Telelem.Serve.Requester do
   `evidence` is a map: `request_id`, `deadline_ms` (`D`), `elected` (an
   `{:elected, _}` was observed), `header`
   (`:not_called | :ok | :failed | :unconfirmed`), `chunks` (data chunks
-  written with `{:ok, _}`), `credit` (bytes credited), `terminal`
+  written with `{:ok, _}`; one can hold several events, so this does not count
+  events), `credit` (bytes credited), `terminal`
   (`:none | :mismatch | :deadline | :header_failed | :header_unconfirmed |
   :written | :failed | :unconfirmed`), `written_late` (the marker write
   returned at or after `D`), `report` (`:not_sent`, or `{:sent, r}` for the
