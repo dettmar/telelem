@@ -15,13 +15,15 @@
 %% hook app, RUNTIME_LIB/telelem_runtime; it depends on telelem) from the .app files
 %% (BUILD_LIB = the fresh _build/prod/lib, then the image's Elixir and OTP lib dirs),
 %% refuses unless it equals APP_CLOSURE exactly, copies ebin/ and priv/ of each app to
-%% OUT/lib/APP-VSN, writes OUT/releases/0.1.0/telelem.rel, makes telelem.script and
-%% telelem.boot with systools (no_dot_erlang, warnings as errors, every path under
-%% $TELELEM) and copies SYS_CONFIG byte for byte.
+%% OUT/lib/APP-VSN (each protocol as Mix consolidated it), writes
+%% OUT/releases/0.1.0/telelem.rel, makes telelem.script and telelem.boot with systools
+%% (no_dot_erlang, warnings as errors, every path under $TELELEM) and copies SYS_CONFIG
+%% byte for byte.
 %%
 %% check: reads only the files under RT and re-derives every claim from them (lib and
 %% releases listings, each .app, the .rel, script/boot agreement, boot instructions,
-%% sys.config bytes and term, no source or script files, no symlinks).
+%% sys.config bytes and term, consolidated protocols, no source or script files, no
+%% symlinks).
 %%
 %% Output: one fixed "rt-build: ..." line per step on stdout. Exit 0 ok, 3 refused.
 -module(telelem_rt_build).
@@ -117,9 +119,10 @@ do_assemble(BuildLib, Out, ClosureFile, SysConfig) ->
     expect(Absent =:= WantAbsent, optional_absent_mismatch),
     ok("app closure matches app-closure (" ++ integer_to_list(length(Got)) ++ " apps)"),
     LibOut = filename:join(Out, "lib"),
-    [copy_app(A, Dir, filename:join(LibOut, atom_to_list(A) ++ "-" ++ V))
+    Consolidated = filename:join([element(1, BuildLib), "telelem", "consolidated"]),
+    [copy_app(A, Dir, filename:join(LibOut, atom_to_list(A) ++ "-" ++ V), Consolidated)
      || {A, V, _S, Dir} <- Apps],
-    ok("copied APP.app, the declared .beam files and priv/ of each app"),
+    ok("copied APP.app, the declared .beam files (protocols consolidated) and priv/ of each app"),
     RelDir = filename:join([Out, "releases", ?REL_VSN]),
     ok = filelib:ensure_path(RelDir),
     RelBase = filename:join(RelDir, ?REL_NAME),
@@ -214,10 +217,13 @@ report_closure(Got, Absent) ->
 %% Copy ebin/APP.app and exactly the .beam of each module the .app declares (refused
 %% if one is missing), nothing else from ebin/: OTP's asn1 ebin, for example, also
 %% ships the undeclared ASN.1 compiler (asn1ct*, asn1_db), and OTP ebins carry .appup
-%% files; neither enters the artifact. Then priv/ (if present) as a tree. Symlinks in
-%% the source are followed (Mix links _build/prod/lib/APP/priv to deps/APP/priv); the
-%% copy has only regular files and directories.
-copy_app(A, Src, Dst) ->
+%% files; neither enters the artifact. A declared module that `mix compile` consolidated
+%% (a protocol, with the implementations of this build fixed in it) is taken from
+%% Consolidated instead; do_check requires that of every protocol. Then priv/ (if
+%% present) as a tree. Symlinks in the source are followed (Mix links
+%% _build/prod/lib/APP/priv to deps/APP/priv); the copy has only regular files and
+%% directories.
+copy_app(A, Src, Dst, Consolidated) ->
     N = atom_to_list(A),
     SrcEbin = filename:join(Src, "ebin"),
     DstEbin = filename:join(Dst, "ebin"),
@@ -228,7 +234,9 @@ copy_app(A, Src, Dst) ->
       fun(F) ->
               S = filename:join(SrcEbin, F),
               expect(filelib:is_regular(S), {declared_file_missing, A, F}),
-              {ok, _} = file:copy(S, filename:join(DstEbin, F)),
+              C = filename:join(Consolidated, F),
+              From = case filelib:is_regular(C) of true -> C; false -> S end,
+              {ok, _} = file:copy(From, filename:join(DstEbin, F)),
               ok = file:change_mode(filename:join(DstEbin, F), 8#644)
       end, Files),
     Priv = filename:join(Src, "priv"),
@@ -297,6 +305,7 @@ do_check(Rt, ClosureFile) ->
     ok("lib/telelem_runtime-0.1.0/ebin/telelem_runtime.app is exactly the reviewed hook app"),
     check_hook_decision(filename:join([Rt, "lib", "telelem_runtime-0.1.0", "ebin",
                                        "telelem_runtime_app"])),
+    check_protocols(filelib:wildcard(filename:join([Rt, "lib", "*", "ebin", "*.beam"]))),
     {ok, [Rel]} = file:consult(filename:join(RelDir, "telelem.rel")),
     expect(Rel =:= rel_term(Erts, Want), rel_mismatch),
     ok("telelem.rel is {release,{\"telelem\",\"0.1.0\"},{erts,\"" ++ Erts ++ "\"},CLOSURE}"),
@@ -339,6 +348,25 @@ check_hook_decision(BeamBase) ->
            hook_guarded_raises),
     ok("hook beam decision: only exactly ok continues; refusals, unknown values and "
        "throw/error/exit (including throw(ok), exit(normal)) refuse").
+
+%% Every protocol (a module that exports '__protocol__'/1) says, loaded by absolute path
+%% into this checker VM, that it is consolidated.
+check_protocols(Beams) ->
+    Exports = fun(F) ->
+                      case beam_lib:chunks(F, [exports]) of
+                          {ok, {M, [{exports, E}]}} -> {M, E};
+                          _ -> fail({beam_unreadable, F})
+                      end
+              end,
+    Protocols = [{M, filename:rootname(F)}
+                 || F <- Beams, {M, E} <- [Exports(F)], lists:member({'__protocol__', 1}, E)],
+    expect(Protocols =/= [], protocols_missing),
+    lists:foreach(
+      fun({M, Base}) ->
+              expect(code:load_abs(Base) =:= {module, M}, {protocol_beam_load, M}),
+              expect(M:'__protocol__'('consolidated?') =:= true, {protocol_not_consolidated, M})
+      end, Protocols),
+    ok("protocols: all " ++ integer_to_list(length(Protocols)) ++ " are consolidated").
 
 %% Boot instructions: every path is under $TELELEM/lib; the loaded and started app sets
 %% are exactly the closure; no .erlang evaluation; nothing but the boot sequence.
