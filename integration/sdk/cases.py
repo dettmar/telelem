@@ -11,6 +11,10 @@ Exact figures are checked only where the contract fixes them: answers, requests 
 connection is not used past its idle limit. Whether the next call finds a kept connection is a race on a busy machine: the
 gateway and the async SDK each wait at most 100 ms for the other side to finish. So reuse is checked with a margin that
 no build without reuse can meet. Two cases need a full gateway within a time limit and may try three times to get there.
+
+All cases use one gateway, and many make lane a fail. The gateway counts such failures, and after enough of them it sends
+new requests to b. So before each case the operator applies the route once more, unchanged: a new revision starts at lane a
+with nothing counted. Only the case "backup" is about that rule.
 """
 import argparse
 import asyncio
@@ -21,6 +25,7 @@ import ssl
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path[:0] = ["/src", "/site"]
@@ -149,6 +154,8 @@ class Check:
     def __init__(self, a, up):
         with open(a.token_file) as f:
             self.key = f.read()
+        with open(a.operator_token_file) as f:
+            self.operator_key = f.read()
         self.ca, self.port, self.up, self.rids = a.ca, a.port, up, set()
         self.url = f"https://localhost:{a.port}/v1"
         self.sync = self.client()
@@ -163,6 +170,16 @@ class Check:
     def aclient(self, url=None, **http):
         return openai.AsyncOpenAI(api_key=self.key, base_url=url or self.url, max_retries=0,
                                   http_client=openai.DefaultAsyncHttpx2Client(verify=self.tls(), trust_env=False, **http))
+
+    def apply_route(self):
+        """Read, plan and apply the route with lane a preferred, as it already is. Raises if any step fails."""
+        with httpx2.Client(verify=self.tls(), trust_env=False, headers={"authorization": f"Bearer {self.operator_key}"}) as c:
+            def op(verb, **body):
+                r = c.post(f"{self.url}/ops/{verb}", json={"route_id": "chat"} | body)
+                r.raise_for_status()
+                return r.json()
+            change = {"expected_rev": op("read")["effective_revision"]["rev"], "preferred": "a"}
+            op("apply", **change, plan_digest=op("plan", **change)["plan_digest"])
 
     # what the upstream saw since `mark`
     def mark(self):
@@ -436,6 +453,36 @@ class Check:
         check("lane a refuses: the answer comes from b", True, s.right("b"))
         self.receipts([s], "done", kinds=("ingress", "connect_refused", "dispatch", "commit", "terminal"))
 
+    def backup(self):
+        """Five failures of lane a in a row, and new calls go to b. A failed call stays failed, and nothing is sent twice, also
+        with the SDK's default retries. Errors that say nothing about the lane do not count."""
+        def once(name, calls, mark, lanes):
+            got = [(r["body"]["messages"][0]["content"], lane) for lane in PORTS for r in self.since(mark, lane)]
+            where = dict(got)
+            check(f"{name}: each sent exactly once, over both lanes", {s.prompt: 1 for s in calls}, dict(Counter(p for p, _ in got)))
+            check(f"{name}: calls by lane", lanes, dict(Counter(where.values())))
+            events = {s.prompt: self.sync.get(f"/receipts/{s.rid}", cast_to=object)["events"] for s in calls}
+            check(f"{name}: each receipt names the lane that got it", where,
+                  {p: ",".join(e["deployment_id"] for e in es if e["kind"] == "dispatch") for p, es in events.items()})
+
+        with self.client(retries=openai.DEFAULT_MAX_RETRIES) as c:
+            self.up.set_fault("a", "status", code=400)
+            mark = self.mark()
+            once("ten 400s", [call(c, f"backup-400-{i}") for i in range(10)], mark, {"a": 10})
+
+            self.up.set_fault("a", "status", code=500)
+            mark = self.mark()
+            lost = [call(c, f"backup-500-{i}") for i in range(5)]
+            check("five 500s: each an error for its call", [["InternalServerError", 500]] * 5,
+                  [[(s.error or {}).get("type"), ((s.error or {}).get("body") or {}).get("upstream_status")] for s in lost])
+            served = [call(c, f"backup-served-{i}") for i in range(10)]
+            check("then ten right answers from b", 10, sum(s.right("b") for s in served))
+            once("the five 500s and the ten after them", lost + served, mark, {"a": 5, "b": 10})
+
+            self.up.set_fault("a", "valid")
+            self.apply_route()
+            check("the route applied again: back to a", True, call(c, "backup-applied").right())
+
     def slots(self):
         """128 streams at once, then one more. All of it must fit into the route's deadline."""
         async def run():
@@ -501,7 +548,7 @@ class Check:
 
 
 CASES = ("sequential", "drained", "thousand", "concurrent", "idle", "tool_calls", "length", "usage", "upstream_errors", "default_retries",
-         "cut_stream", "cancel", "refusals", "fallback", "slots", "connections")
+         "cut_stream", "cancel", "refusals", "fallback", "backup", "slots", "connections")
 
 
 def main():
@@ -511,6 +558,7 @@ def main():
     ap.add_argument("--ca", required=True)
     ap.add_argument("--trust-dir", required=True)
     ap.add_argument("--token-file", required=True)
+    ap.add_argument("--operator-token-file", required=True)
     ap.add_argument("--only", choices=CASES, action="append")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: os._exit(143))  # as PID 1 the default action is ignored
@@ -527,6 +575,7 @@ def main():
                 up.set_fault(lane, "valid")
             start = time.monotonic()
             try:
+                c.apply_route()
                 getattr(c, current)()
             except Exception as e:  # a case that breaks does not stop the others
                 say(broke=type(e).__name__, at=[f.tb_lineno for f in tracebacks(e)], text=str(e)[:300])

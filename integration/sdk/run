@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
 READY_S, CASES_S, STOP_S = 180, 660, 30
-CHECKS = 99  # in a full run; change it together with cases.py
+CHECKS = 108  # in a full run; change it together with cases.py
 
 
 def text(*cmd, **kw):
@@ -127,14 +127,16 @@ def drive(up, sandbox, out, image, env):
     mounts = {ROOT / "integration/sdk/cases.py": "/cases.py", fixture / "src": "/src",
               (fixture / ".venv/bin/python").resolve().parents[1]: "/py",
               fixture / ".venv/lib/python3.13/site-packages": "/site",
-              run / "boot/fixture-ca.pem": "/ca.pem", run / "peer": "/peer", sandbox / "keys/client-token": "/client-token"}
+              run / "boot/fixture-ca.pem": "/ca.pem", run / "peer": "/peer", sandbox / "keys/client-token": "/client-token",
+              sandbox / "keys/operator-token": "/operator-token"}
     cmd = ["docker", "run", "--rm", "--pull", "never", "--log-driver", "none", "--name", f"{name}-sdk",
            "--network", f"container:{name}", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/", "--no-healthcheck", "--ulimit", "nofile=4096:4096"]
     for source, target in mounts.items():
         cmd += ["--mount", f"type=bind,source={source},target={target},readonly"]
     cmd += ["--entrypoint", "/py/bin/python3.13", image, "-I", "-B", "/cases.py", "--port", str(ready["listener_port"]),
-            "--ca", "/ca.pem", "--trust-dir", "/peer", "--token-file", "/client-token", *sys.argv[1:]]
+            "--ca", "/ca.pem", "--trust-dir", "/peer", "--token-file", "/client-token",
+            "--operator-token-file", "/operator-token", *sys.argv[1:]]
     with open(out / "cases.jsonl", "wb") as o, open(out / "cases.err", "wb") as e:
         try:
             return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=CASES_S).returncode

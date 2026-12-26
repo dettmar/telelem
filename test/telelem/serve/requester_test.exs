@@ -96,6 +96,7 @@ defmodule Telelem.Serve.RequesterTest do
   alias Telelem.Serve.{Ingress, Primary, Requester, Tree}
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Serve.RequesterTest.{HeaderOneWriter, Writer}
+  alias Telelem.Test.Serve.SwitchLog
   alias Telelem.Wire.Limits
 
   @moduletag :tmp_dir
@@ -891,6 +892,79 @@ defmodule Telelem.Serve.RequesterTest do
     for x <- [wm, rm], do: refute(contains?({why, ev}, x))
     assert pv.outcome == {:incomplete, {:winner_down, {:shutdown, rm}}}
     assert pv.writer.secret == wm
+  end
+
+  # The ticket names no real table: only what is reported counts here.
+  test "with a switch's ticket: the first output, then exactly one verdict, for every way to end",
+       ctx do
+    ended = fn c, code ->
+      lose!(c)
+      send(c.req, {:telelem_wire, c.att, :primary, {:ended, {:upstream_status, code}, %{}}})
+    end
+
+    complete = fn c ->
+      finish(c, :term)
+      reply(assert_writer!({:header, @rid}), :ok)
+      reply(assert_writer!({:chunk, @marker}), :ok)
+      clean!(c)
+      Process.exit(c.att, :kill)
+    end
+
+    # The client goes away once the attempt is elected, or at the marker.
+    gone = fn c ->
+      assert att!(c, fn -> Handoff.transfer(c.h, "c1") end) == :ok
+      reply(assert_writer!({:header, @rid}), {:error, :closed})
+    end
+
+    gone_last = fn c ->
+      finish(c, :term)
+      reply(assert_writer!({:header, @rid}), :ok)
+      reply(assert_writer!({:chunk, @marker}), {:error, :closed})
+    end
+
+    # The attempt closes after its first bytes were written.
+    cut = fn c ->
+      assert att!(c, fn -> Handoff.transfer(c.h, "c1") end) == :ok
+      reply(assert_writer!({:header, @rid}), :ok)
+      reply(assert_writer!({:chunk, "c1"}), :ok)
+      clean!(c)
+    end
+
+    # As `cut`, but the requester sees it only once D is over.
+    cut_late = fn c ->
+      assert att!(c, fn -> Handoff.transfer(c.h, "c1") end) == :ok
+      reply(assert_writer!({:header, @rid}), :ok)
+      ref = assert_writer!({:chunk, "c1"})
+      clean!(c)
+      wait_until!(c.d)
+      reply(ref, :ok)
+    end
+
+    kill = fn c -> Process.exit(c.h, :kill) end
+    log = SwitchLog.start(table = make_ref())
+    nothing = fn _ -> :ok end
+
+    for {name, d_ms, handle_d, steps, want} <- [
+          {:complete, 5_000, 0, [&elect!/1, complete], [:output, :complete]},
+          {:status_500, 5_000, 0, [&ended.(&1, 500)], [:failed]},
+          {:status_400, 5_000, 0, [&ended.(&1, 400)], [:none]},
+          {:cut, 5_000, 0, [&elect!/1, cut], [:output, :failed]},
+          {:cut_late, 500, 0, [&elect!/1, cut_late], [:output, :none]},
+          {:client_gone, 5_000, 0, [&elect!/1, gone], [:output, :none]},
+          {:client_gone_last, 5_000, 0, [&elect!/1, gone_last], [:output, :none]},
+          {:mismatch, 5_000, 1_000, [&elect!/1, &finish(&1, :term)], [:output, :none]},
+          {:coordinator_killed, 5_000, 0, [&elect!/1, kill], [:output, :none]},
+          {:expired, 100, 0, [nothing], [:none]}
+        ] do
+      c = start!(ctx, d_ms, handle_d: handle_d)
+      c = put_in(c.handle.ticket, {table, 1, :ticket})
+      serve!(c, writer(self(), true))
+      for step <- steps, do: step.(c)
+      assert_receive {:result, _, _}, @t
+      assert {name, SwitchLog.reports(log)} == {name, want}
+      Process.exit(c.att, :kill)
+      await_no_live_grant!(ctx.auth)
+    end
   end
 
   test "terminal mismatch (another D, or an empty marker): one error report, no write and no cancel",

@@ -20,8 +20,9 @@ defmodule RouteStore.CompositionTest do
       or the instance, or the authority once more than its instance restarts it, is
       seen by `lost?/1`; nothing replaces it; `stop/1` is `:error` and still stops
       the rest.
-    * C3c the holder of upstream connections is no such pin: it is restarted, and even
-      its supervisor's end is no loss and no failed stop. One that does not stop is.
+    * C3c, C3d the holder of upstream connections and the switch are no such pins. The
+      holder is restarted, and even its supervisor's end is no loss and no failed stop;
+      nor is the switch's end. One that does not stop is.
     * C4 partial start: a failure at every step stops exactly what was started,
       restores trap_exit and leaves no message or link.
     * C5 invalid spec: nothing is started.
@@ -59,7 +60,7 @@ defmodule RouteStore.CompositionTest do
   alias Telelem.Receipts.{Event, Producer, Store, Writer}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal}
-  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Tree}
+  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.Holder
 
@@ -144,6 +145,10 @@ defmodule RouteStore.CompositionTest do
     assert is_pid(Holder.current(c.holder)) and c.holder not in pins
     limits = %{max_idle: 128, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000}
     assert %{limits: ^limits} = :sys.get_state(Holder.current(c.holder))
+
+    # So does the switch. Ingress has its table.
+    assert c.switch not in pins
+    assert c.http.primary.ingress.switch == Switch.table(c.switch)
     authority = authority(c)
     assert :proc_lib.translate_initial_call(authority) == {Authority, :init, 1}
 
@@ -186,7 +191,7 @@ defmodule RouteStore.CompositionTest do
 
     # PID ownership: no link to any component, trap_exit restored, nothing queued.
     {:links, links} = Process.info(self(), :links)
-    assert Enum.all?([c.holder | pins], &(&1 not in links))
+    assert Enum.all?([c.holder, c.switch | pins], &(&1 not in links))
     assert Process.info(self(), :trap_exit) == {:trap_exit, false}
     assert mailbox() == []
 
@@ -216,11 +221,12 @@ defmodule RouteStore.CompositionTest do
   test "C2: stop is bounded, stops every pin, leaves the FileStore open and the mailbox empty",
        ctx do
     {:ok, c} = C.start(spec(ctx))
-    pins = [c.holder, Holder.current(c.holder) | Map.values(c.monitors)]
+    spare = [c.holder, Holder.current(c.holder), c.switch]
+    pins = spare ++ Map.values(c.monitors)
 
     {us, r} = :timer.tc(fn -> C.stop(c) end)
     assert r == :ok
-    assert us < 3 * C.stop_timeout_ms() * 1000 + 250_000
+    assert us < 3 * C.stop_timeout_ms() * 1000 + 2 * 250_000
     refute Enum.any?(pins, &Process.alive?/1)
     assert Process.alive?(ctx.store)
     assert mailbox() == []
@@ -309,16 +315,30 @@ defmodule RouteStore.CompositionTest do
     refute C.lost?(c)
     assert C.stop(c) == :ok
     assert mailbox() == []
+    stop_hangs!(ctx, :holder)
+  end
 
+  test "C3d: a lost switch is no loss either, and nothing restarts it; a stop that hangs is an error",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    kill!(c.switch)
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+    assert mailbox() == []
+    stop_hangs!(ctx, :switch)
+  end
+
+  defp stop_hangs!(ctx, key) do
     {:ok, c} = C.start(spec(ctx))
     pins = Map.values(c.monitors)
-    true = :erlang.suspend_process(c.holder)
+    pid = Map.fetch!(c, key)
+    true = :erlang.suspend_process(pid)
     {us, r} = :timer.tc(fn -> C.stop(c) end)
     assert r == :error
     # Its own bound, not the others' 1000 ms.
     assert us in 250_000..999_000
     refute Enum.any?(pins, &Process.alive?/1)
-    kill!(c.holder)
+    kill!(pid)
     _ = mailbox!()
   end
 
@@ -375,11 +395,13 @@ defmodule RouteStore.CompositionTest do
       {%{instance: bare_sup}, [:bare]},
       {%{receipts: fn _ -> {:error, :nope} end}, [:instance]},
       {%{receipts: fn _ -> exit(:boom) end}, [:instance]},
-      {%{receipts: serving_store}, [:holder, :instance, :serving_store, :tree]},
+      {%{receipts: serving_store}, [:holder, :instance, :serving_store, :switch, :tree]},
       {%{holder: fn _ -> {:error, :nope} end}, [:instance, :receipts]},
-      {%{holder: bare_sup}, [:bare, :instance, :receipts, :tree]},
-      {%{tree: fn _ -> throw(:boom) end}, [:holder, :instance, :receipts]},
-      {%{tree: fn _ -> {:ok, :not_a_pid} end}, [:holder, :instance, :receipts]}
+      {%{holder: bare_sup}, [:bare, :instance, :receipts, :switch, :tree]},
+      {%{switch: fn _ -> {:error, :nope} end}, [:holder, :instance, :receipts]},
+      {%{switch: bare_sup}, [:bare, :holder, :instance, :receipts, :tree]},
+      {%{tree: fn _ -> throw(:boom) end}, [:holder, :instance, :receipts, :switch]},
+      {%{tree: fn _ -> {:ok, :not_a_pid} end}, [:holder, :instance, :receipts, :switch]}
     ]
 
     for {over, want} <- cases do

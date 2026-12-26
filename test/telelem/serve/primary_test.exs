@@ -42,9 +42,10 @@ defmodule Telelem.Serve.PrimaryTest do
   alias Telelem.Receipts.{Receipt, Store}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal, VerifiedTarget}
-  alias Telelem.Serve.{CoordinatorStart, Ingress, Primary, Tree}
+  alias Telelem.Serve.{CoordinatorStart, Ingress, Primary, Switch, Tree}
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Serve.Tree.Pins
+  alias Telelem.Test.Serve.SwitchLog
   alias Telelem.Wire.{Holder, Limits, OwnerGuard}
 
   @moduletag :tmp_dir
@@ -532,6 +533,31 @@ defmodule Telelem.Serve.PrimaryTest do
     for x <- [@auth, @body, ctx.target.host], do: refute(contains?(res, x))
     assert_received {:read_body, _, _}
     nothing_started!(ctx)
+  end
+
+  test "a start that fails after Ingress is one verdict of none for the switch's ticket; a handle passes it on",
+       ctx do
+    switch = start_supervised!({Switch, []})
+    log = SwitchLog.start(switch)
+    fields = rev1() |> Map.from_struct() |> Map.delete(:digest)
+    rev = Revision.new!(%{fields | fallback_on_refusal: true, max_attempts: 2})
+    routes = start_supervised!(MemoryStore, id: :two_attempt_routes)
+    :ok = MemoryStore.seed(routes, @tenant, rev)
+    context = %Context{mode: :sandbox, store: {MemoryStore, routes}, revisions: Revision}
+    extra = [context: context, max_attempts: 2, switch: switch]
+    {:ok, ingress} = Ingress.config(ingress_opts(ctx, extra))
+
+    small = [ingress: ingress, limits: Limits.new(max_request_body: 8)]
+    {:ok, cfg} = Primary.config(Keyword.merge(cfg_opts(ctx), small))
+    assert {:error, {:preflight, :upstream}} = Primary.start(cfg, @auth, reader(@body))
+    assert [{:choose, ticket}, {ticket, :none}] = SwitchLog.take(log)
+
+    {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :ingress, ingress))
+    assert {:ok, handle} = Primary.start(cfg, @auth, reader(@body))
+    assert handle.ticket != nil
+    # Its verdict is the requester's.
+    assert [{:choose, _}] = SwitchLog.take(log)
+    Handoff.submit_cancel(handle.handoff, :launch_failed)
   end
 
   test "coordinator start refused (pinned store gone): activation not sent, no cancel, nothing launched",
