@@ -80,12 +80,31 @@ defmodule Telelem.Wire.SSE do
   end
 
   # Position just after the first event terminator, or nil.
+  defp boundary(""), do: nil
+
   defp boundary(buf) do
-    case :binary.match(buf, ["\n\n", "\r\n\r\n", "\r\r"]) do
+    case :binary.match(buf, pattern(:event_end)) do
       {start, len} -> start + len
       :nomatch -> nil
     end
   end
+
+  # Given the strings, `:binary.match/2` builds the search pattern again on every call,
+  # which takes longer than the search. A built one cannot be a module attribute, so it
+  # is built on first use and kept for the life of the VM. Two processes may both build
+  # it then; either result will do.
+  defp pattern(name) do
+    key = {__MODULE__, name}
+
+    with nil <- :persistent_term.get(key, nil) do
+      built = name |> strings() |> :binary.compile_pattern()
+      :persistent_term.put(key, built)
+      built
+    end
+  end
+
+  defp strings(:event_end), do: ["\n\n", "\r\n\r\n", "\r\r"]
+  defp strings(:line_end), do: ["\n", "\r"]
 
   @doc """
   Whether `rest` holds nothing but blank lines and whole comment lines. Anything else
@@ -107,7 +126,7 @@ defmodule Telelem.Wire.SSE do
   defp verdict("data: " <> tail = ev) do
     size = byte_size(tail) - 2
 
-    case :binary.match(tail, ["\n", "\r"]) do
+    case :binary.match(tail, pattern(:line_end)) do
       {^size, 1} when binary_part(tail, size, 2) == "\n\n" ->
         classify_data(binary_part(tail, 0, size))
 
