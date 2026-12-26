@@ -103,6 +103,15 @@ defmodule Telelem.Receipts.StoreTest do
     result
   end
 
+  # A whole request: four events.
+  defp short(p, request) do
+    open(p, request)
+    |> ok(:ingress)
+    |> ok(:dispatch, exposure: :possible)
+    |> ok(:commit)
+    |> ok(:terminal)
+  end
+
   defp req({_, _, %Writer{key: {_, request}}}), do: request
 
   defp kill({pid, ref, _}) do
@@ -822,35 +831,128 @@ defmodule Telelem.Receipts.StoreTest do
              } = Store.stats(store)
     end
 
-    # A slow stream publishes its ingress and dispatch, then 1,000 requests of four
-    # events pass before it ends.
-    test "at the contract ceilings a slow request's receipt outlasts 1,000 others; at the defaults it does not" do
+    # A slow stream publishes its ingress and dispatch, then many requests of four events
+    # pass before it ends, more than the store can hold.
+    test "a slow request's receipt outlasts any number of others, and ages from its end" do
       ceilings = [max_pending: 1_024, max_retained: 32_768]
 
-      for {id, opts, retained, gaps} <- [
-            {:ceilings, ceilings, 4_004, []},
-            {:defaults, [], 1_024, [:missing_sequence, :no_ingress]}
+      for {id, opts, max, others} <- [
+            {:ceilings, ceilings, 32_768, 10_000},
+            {:defaults, [], 1_024, 1_000}
           ] do
         store = start_supervised!({Store, [mode: :sandbox] ++ opts}, id: id)
         p = Store.producer(store)
         slow = open(p, "slow") |> ok(:ingress) |> ok(:dispatch, exposure: :possible)
 
-        for n <- 1..1_000 do
-          open(p, "q#{n}")
-          |> ok(:ingress)
-          |> ok(:dispatch, exposure: :possible)
-          |> ok(:commit)
-          |> ok(:terminal)
-
+        for n <- 1..others do
+          short(p, "q#{n}")
           # Sweep each request so pending never overflows; isolates retention.
-          Store.stats(store)
+          assert %{retained: retained} = Store.stats(store)
+          assert retained <= max
         end
 
         _ = slow |> ok(:commit) |> ok(:terminal)
-        assert {:ok, %Receipt{gaps: ^gaps, observed_outcome: :done} = r} = lookup(store, "slow")
-        assert r.completeness == if(gaps == [], do: :complete, else: :incomplete)
-        assert %{retained: ^retained, loss?: false} = Store.stats(store)
+
+        assert {:ok, %Receipt{completeness: :complete, gaps: [], observed_outcome: :done}} =
+                 lookup(store, "slow")
+
+        evicted = 4 * others + 4 - max
+        assert %{retained: ^max, evicted: ^evicted, loss?: false} = Store.stats(store)
+
+        # As old as its end: the next request evicts others, not this one.
+        short(p, "next")
+        assert {:ok, %Receipt{completeness: :complete}} = lookup(store, "slow")
+        assert {:ok, %Receipt{completeness: :complete}} = lookup(store, "q#{others}")
       end
+    end
+
+    test "finished receipts go in the order in which they finished, not in which they began" do
+      {store, p} = start(max_retained: 6)
+      first = open(p, "began-first") |> ok(:ingress)
+      _ = open(p, "ended-first") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
+      _ = first |> ok(:dispatch) |> ok(:terminal)
+      Store.stats(store)
+      _ = open(p, "new") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
+
+      assert %{retained: 6, evicted: 3} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "ended-first")
+      assert {:ok, %{completeness: :complete}} = lookup(store, "began-first")
+      assert {:ok, %{completeness: :complete}} = lookup(store, "new")
+    end
+
+    test "a request whose coordinator died without a terminal ages too, never complete" do
+      {store, p} = start(max_retained: 6)
+      {pid, _, _} = c = coordinator(p, "died")
+      assert :ok = step(pid, ev("died", :ingress))
+      assert :ok = step(pid, ev("died", :dispatch))
+      kill(c)
+      gaps = [:no_terminal]
+      assert {:ok, %{gaps: ^gaps, completeness: :incomplete}} = lookup(store, "died")
+
+      # Seven records: the death is found now, after "q1" finished, so "q1" goes first.
+      short(p, "q1")
+      Store.stats(store)
+      _ = open(p, "q2") |> ok(:ingress)
+      assert %{retained: 6, evicted: 1} = Store.stats(store)
+      assert {:ok, %{gaps: ^gaps}} = lookup(store, "died")
+
+      # Its turn comes: it does not stay as an open one would.
+      short(p, "q3")
+      short(p, "q4")
+      assert %{retained: 6} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "died")
+      # Its writer lives, so this one is open.
+      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "q2")
+    end
+
+    test "any number of dead coordinators leaves room for finished receipts" do
+      {store, p} = start(max_retained: 64)
+
+      for n <- 1..200 do
+        {pid, _, _} = c = coordinator(p, "dead#{n}")
+        assert :ok = step(pid, ev("dead#{n}", :ingress))
+        kill(c)
+        Store.stats(store)
+      end
+
+      for n <- 1..16, do: short(p, "live#{n}")
+      assert %{retained: 64, receipts: 16} = Store.stats(store)
+
+      for n <- 1..16 do
+        assert {:ok, %Receipt{completeness: :complete}} = lookup(store, "live#{n}")
+      end
+    end
+
+    test "the limit holds when every request is open: the oldest record goes" do
+      {store, p} = start(max_retained: 4)
+      writers = for n <- 1..3, do: open(p, "o#{n}") |> ok(:ingress) |> ok(:dispatch)
+
+      assert %{retained: 4, receipts: 2, evicted: 2} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "o1")
+
+      # With one finished, the open ones are left alone.
+      [_, two, three] = writers
+      _ = ok(two, :terminal)
+      _ = ok(three, :commit)
+      assert %{retained: 4, evicted: 4} = Store.stats(store)
+      assert {:ok, %{gaps: [:missing_sequence, :no_ingress, :evicted]}} = lookup(store, "o2")
+      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "o3")
+    end
+
+    test "a row with another node's pid as its writer cannot stop eviction" do
+      {store, p} = start(max_retained: 1)
+      # NEW_PID_EXT of a node that was never connected.
+      name = "nobody@nowhere"
+      ext = <<131, 88, 119, byte_size(name), name::binary, 1::32, 0::32, 1::32>>
+      remote = :erlang.binary_to_term(ext)
+      {:ok, e} = Telelem.Receipts.Event.new(ev("forged", :ingress))
+      true = :ets.insert_new(p.table, {1, 0, {"local", "forged"}, remote, 1, 0, e})
+      assert %{retained: 1} = Store.stats(store)
+
+      _ = open(p, "r1") |> ok(:ingress)
+      assert %{retained: 1, evicted: 1} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "forged")
+      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "r1")
     end
 
     test "eviction marks only its own receipt, even when every loss slot collides" do
@@ -867,18 +969,26 @@ defmodule Telelem.Receipts.StoreTest do
 
     test "eviction frees the evicted rows: the store's tables hold what stats count" do
       {store, p} = start(max_retained: 4)
-      %{records: records, by_key: by_key} = :sys.get_state(store)
-      sizes = fn -> {:ets.info(records, :size), :ets.info(by_key, :size)} end
+      %{records: records, by_key: by_key, open: open, finished: finished} = :sys.get_state(store)
+      sizes = fn -> for t <- [records, by_key, finished, open], do: :ets.info(t, :size) end
 
       for {n, retained, receipts} <- [{1, 3, 1}, {2, 4, 2}, {3, 4, 2}, {4, 4, 2}, {5, 4, 2}] do
         _ = open(p, "t#{n}") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
         assert %{retained: ^retained, receipts: ^receipts} = Store.stats(store)
-        assert sizes.() == {retained, receipts}
+        assert sizes.() == [retained, receipts, receipts, 0]
       end
+
+      # An open request is in the index of open ones instead, until it finishes.
+      w = open(p, "t6") |> ok(:ingress)
+      assert %{retained: 4, receipts: 2} = Store.stats(store)
+      assert sizes.() == [4, 2, 1, 1]
+      _ = ok(w, :terminal)
+      assert %{retained: 4, receipts: 2} = Store.stats(store)
+      assert sizes.() == [4, 2, 2, 0]
 
       # They end with the store: no heir keeps evidence.
       :ok = stop_supervised(Store)
-      assert sizes.() == {:undefined, :undefined}
+      assert sizes.() == List.duplicate(:undefined, 4)
     end
 
     test "actual overflow still marks a colliding receipt (shared-slot limitation)" do
@@ -903,21 +1013,22 @@ defmodule Telelem.Receipts.StoreTest do
     test "partial eviction, then a late record from the same live writer" do
       {store, p} = start(max_retained: 4)
       # Publication order: part.ingress, other.ingress, other.dispatch,
-      # part.dispatch, other.terminal; the fifth evicts part's ingress, and the
-      # late terminal later evicts other's ingress (not part's dispatch).
+      # part.dispatch, other.commit. Both are open, so the fifth evicts part's
+      # ingress. Once other has finished, only other's records go.
       w = open(p, "part") |> ok(:ingress)
       Store.stats(store)
       o = open(p, "other") |> ok(:ingress) |> ok(:dispatch)
       Store.stats(store)
       w = ok(w, :dispatch)
       Store.stats(store)
-      _ = ok(o, :terminal)
+      o = ok(o, :commit)
 
       assert %{evicted: 1} = Store.stats(store)
 
       assert {:ok, %{gaps: [:missing_sequence, :no_ingress, :no_terminal, :evicted]}} =
                lookup(store, "part")
 
+      _ = ok(o, :terminal)
       _ = ok(w, :terminal)
 
       assert {:ok, r} = lookup(store, "part")
@@ -933,11 +1044,13 @@ defmodule Telelem.Receipts.StoreTest do
       {store, p} = start(max_retained: 4)
       w = open(p, "full") |> ok(:ingress) |> ok(:dispatch)
       Store.stats(store)
-      _ = open(p, "other") |> ok(:ingress) |> ok(:dispatch) |> ok(:commit) |> ok(:terminal)
+      # Both are open, so the oldest records go.
+      o = open(p, "other") |> ok(:ingress) |> ok(:dispatch) |> ok(:commit) |> ok(:authority_down)
 
       assert %{evicted: 2, retained: 4, loss?: false} = Store.stats(store)
       assert {:error, :not_found} = lookup(store, "full")
 
+      _ = ok(o, :terminal)
       _ = ok(w, :terminal)
 
       assert {:ok, r} = lookup(store, "full")
@@ -946,7 +1059,7 @@ defmodule Telelem.Receipts.StoreTest do
       assert r.observed_outcome == :done
       assert r.exposure == :unknown
       assert [%{kind: :terminal}] = r.events
-      # The late record evicted other's oldest record: entry-local, no loss.
+      # Other finished first, so its oldest records went: entry-local, no loss.
       assert {:ok, %{gaps: [:missing_sequence, :no_ingress, :evicted]}} = lookup(store, "other")
       assert %{loss?: false} = Store.stats(store)
     end
