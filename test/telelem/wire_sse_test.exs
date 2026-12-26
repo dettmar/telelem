@@ -169,6 +169,43 @@ defmodule Telelem.WireSSETest do
     end
   end
 
+  test "cuts at every blank line of one kind, whatever the bytes around it" do
+    # Many streams of the bytes that matter, against a search with the plain strings.
+    :rand.seed(:exsss, {1, 2, 3})
+    parts = ["\n", "\r", "\r\n", "\n\n", "data: ", "{}", ":", "x"]
+
+    for _ <- 1..2_000 do
+      stream = Enum.map_join(1..Enum.random(1..12), fn _ -> Enum.random(parts) end)
+      {want, left} = cut(stream, [])
+      assert {:ok, events, ^left} = SSE.feed("", stream, 4096)
+      assert Enum.map(events, &elem(&1, 1)) == want
+    end
+  end
+
+  defp cut(buf, acc) do
+    case :binary.match(buf, ["\n\n", "\r\n\r\n", "\r\r"]) do
+      {at, len} ->
+        {ev, rest} = :erlang.split_binary(buf, at + len)
+        cut(rest, [ev | acc])
+
+      :nomatch ->
+        {Enum.reverse(acc), buf}
+    end
+  end
+
+  test "the first events of many processes at once are read alike" do
+    # The search patterns are built on first use, possibly by several processes at once.
+    stream = ev(delta(%{"content" => "a"})) <> ev(delta(%{}, "stop")) <> "data: [DONE]\n\n"
+    want = SSE.feed("", stream, 4096)
+    assert {:ok, [{:semantic, _, []}, {:semantic, _, ["stop"]}, {:done, _, []}], ""} = want
+
+    keys = for name <- [:event_end, :line_end], do: {SSE, name}
+    for k <- keys, do: assert(:persistent_term.erase(k))
+    tasks = for _ <- 1..50, do: Task.async(fn -> SSE.feed("", stream, 4096) end)
+    for r <- Task.await_many(tasks), do: assert(r == want)
+    for k <- keys, do: assert(:persistent_term.get(k, nil))
+  end
+
   test "an event or partial frame over max_event overflows instead of growing" do
     big = "data: " <> String.duplicate("x", 200)
     assert {:overflow, n} = SSE.feed("", big, 100)
