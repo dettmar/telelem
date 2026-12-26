@@ -814,9 +814,11 @@ defmodule Telelem.WireHolderTest do
       send(peer, {:steps, self(), make_ref(), Enum.map(flood, &chunk/1)})
       sizes = settled_deliveries!(r.owner)
 
-      # Retained grew one small event at a time, so well above 32 KiB one is due.
-      most = if held < 40_000, do: 4, else: 1
-      assert length(sizes) in 1..most
+      # Exactly those that were due came. How many that is depends on how `ssl` cut the
+      # fill: several events can be one delivery. But the last one due must start below
+      # `high_water` if those before it have the largest size expected.
+      assert length(sizes) == before.due
+      assert before.retained + (before.due - 1) * 2 * l.upstream_recbuf < l.high_water
       assert before.retained + Enum.sum(sizes) < declared(l, Enum.max(sizes))
 
       # It goes on until it is full. Still no credit.

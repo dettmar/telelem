@@ -1774,6 +1774,7 @@ defmodule Telelem.Wire.Upstream do
     %{
       role: s.role,
       armed: s.armed,
+      due: if(s.armed, do: s.left, else: 0),
       paused: s.paused != nil,
       retained: if(s.conn, do: retained(s), else: 0),
       pending: s.pending_bytes,
