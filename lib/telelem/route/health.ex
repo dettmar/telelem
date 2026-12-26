@@ -22,7 +22,7 @@ defmodule Telelem.Route.Health do
    2. **Trial.** While away, one live request at a time goes to the preferred
       deployment: at the earliest 60 s after the move or after the last failed
       trial, and at most one request in ten. One complete answer moves traffic
-      back.
+      back. A trial that has not reported by its deadline failed then.
    3. **Stay only while the backup delivers.** Traffic also goes back when
         * ten requests have ended without a complete answer. They are the first
           ten chosen since the backup's last complete answer, so fast errors
@@ -42,7 +42,9 @@ defmodule Telelem.Route.Health do
   for it at the first output, and then exactly one verdict. A report changes
   nothing if it is from before the last move or for a trial that is over. Each
   trial has its own number. A trial that has not reported by its deadline is over
-  at the next choice and counts neither way. A `nil` ticket has no influence.
+  at the next choice. The 60 s to the next one then count from that deadline, so
+  a timeout reported just after that choice cannot shorten them. A `nil` ticket
+  has no influence.
 
   ## Known limits
 
@@ -162,7 +164,7 @@ defmodule Telelem.Route.Health do
   ## Choosing
 
   defp expire_trial(%{trial: n, trial_deadline: d} = s, now) when n != nil and now > d,
-    do: %{s | trial: nil}
+    do: %{s | trial: nil, due: d + @trial_wait_ms}
 
   defp expire_trial(s, _now), do: s
 

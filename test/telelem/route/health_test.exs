@@ -235,6 +235,40 @@ defmodule Telelem.Route.HealthTest do
       assert {:backup, _, _} = choose(s, 60_001)
     end
 
+    test "a silent one with a short deadline is followed by 60 s without, in either order" do
+      # The timeout is reported just after the deadline: before or after the next
+      # choice. `s` is ready for a trial at `t`.
+      for {s, t, on, to} <- [
+            {away(), 60_000, :backup, :preferred},
+            {distrusting(), 0, :preferred, :backup}
+          ],
+          order <- [:choice_first, :report_first, :no_report] do
+        {^to, trial, s} = choose(s, t, t + 30_000)
+        # Enough requests for the limit of one in ten.
+        s = requests(s, t, 20, if(on == :backup, do: :complete, else: :failed))
+        late = t + 30_001
+
+        {next, s} =
+          case order do
+            :report_first ->
+              {next, _, s} = s |> Health.report(late, trial, :failed) |> choose(late)
+              {next, s}
+
+            _ ->
+              {next, _, s} = choose(s, late)
+
+              if order == :choice_first,
+                do: assert(Health.report(s, late, trial, :failed) == s)
+
+              {next, s}
+          end
+
+        assert next == on, "#{order}: a second trial at once"
+        assert {^on, _, _} = choose(s, t + 89_999)
+        assert {^to, {:trial, _}, _} = choose(s, t + 90_001)
+      end
+    end
+
     test "a late report of an old trial changes nothing, and the new trial decides" do
       # `s` is ready for a trial at `t`; `home` is where a complete one leads.
       for {s, t, on, goal} <- [
@@ -253,15 +287,15 @@ defmodule Telelem.Route.HealthTest do
         # Keep the preferred deployment at 25 points for the trial of the backup.
         s = if on == :preferred, do: requests(s, t, 2, :failed), else: s
 
-        assert {^on, _, _} = choose(s, t + 5_000)
-        assert {^goal, b, s} = choose(s, t + 5_001)
+        assert {^on, _, _} = choose(s, t + 64_999)
+        assert {^goal, b, s} = choose(s, t + 65_000)
         assert a != b
-        assert Health.report(s, t + 5_002, a, late) == s
+        assert Health.report(s, t + 65_001, a, late) == s
 
-        assert Health.report(s, t + 5_003, b, :complete).on == goal
-        failed = Health.report(s, t + 5_003, b, :failed)
+        assert Health.report(s, t + 65_002, b, :complete).on == goal
+        failed = Health.report(s, t + 65_002, b, :failed)
         assert failed.on == on
-        assert failed.due == t + 65_003
+        assert failed.due == t + 125_002
       end
     end
   end
@@ -507,7 +541,9 @@ defmodule Telelem.Route.HealthTest do
       trials: 0,
       quiet: 0,
       # {ticket, deadline} of the trial that may still decide.
-      open: nil
+      open: nil,
+      # No trial before this time, after one that failed or did not report.
+      wait: nil
     }
 
     Enum.reduce(1..2_000, start, fn step, m ->
@@ -524,14 +560,21 @@ defmodule Telelem.Route.HealthTest do
     {length, m} = pick(m, [5_000, 120_000])
     before = m.s.stay
     {to, ticket, s} = Health.choose(m.s, m.t, m.t + length)
-    m = if s.stay != before, do: %{m | quiet: 0, open: nil}, else: m
+
+    m =
+      if m.open != nil and m.t > elem(m.open, 1),
+        do: %{m | open: nil, wait: elem(m.open, 1) + 60_000},
+        else: m
+
+    m = if s.stay != before, do: %{m | quiet: 0, open: nil, wait: nil}, else: m
     m = %{m | s: s, choices: m.choices + 1, tickets: [{ticket, s.stay} | m.tickets]}
 
     m =
       case {ticket, to} do
         {{:trial, _}, _} ->
           assert to != s.on, label
-          assert m.open == nil or m.t > elem(m.open, 1), "#{label}: two open trials"
+          assert m.open == nil, "#{label}: two open trials"
+          assert m.wait == nil or m.t >= m.wait, "#{label}: a trial too soon"
           %{m | trials: m.trials + 1, open: {ticket, m.t + length}}
 
         {_, :backup} ->
@@ -562,7 +605,8 @@ defmodule Telelem.Route.HealthTest do
       do: assert(s == before, "#{label}: an old ticket changed something")
 
     cond do
-      s.stay != before.stay -> %{m | quiet: 0, open: nil}
+      s.stay != before.stay -> %{m | quiet: 0, open: nil, wait: nil}
+      deciding? and what == :failed -> %{m | open: nil, wait: m.t + 60_000}
       deciding? and what != :output -> %{m | open: nil}
       match?({:away, _, _}, ticket) and given == s.stay and what == :output -> %{m | quiet: 0}
       true -> m
