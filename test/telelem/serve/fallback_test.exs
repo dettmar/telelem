@@ -160,8 +160,9 @@ defmodule Telelem.Serve.FallbackTest do
          ctx do
       events = for(i <- 1..20, do: event(i)) ++ [stop()]
       total = events |> Enum.map(&byte_size/1) |> Enum.sum()
-      # Without credit to the backup's owner it stops within one window.
+      # Without credit to the backup's owner it stops within what it starts with.
       assert total > 4 * @window
+      assert total > @window + Limits.credit_portion() + 1_024
 
       port = serving_port!(ctx, events ++ [@marker])
       cfg = cfg!(ctx, %{@preferred => refusing_port(), @other => port}, preferred: @preferred)

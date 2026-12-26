@@ -7,7 +7,9 @@ defmodule Telelem.Wire.Limits do
     * **attempt retained**: Mint's undecoded HTTP buffer + the partial SSE frame
       + complete events not yet transferred + a held `[DONE]`. The reader arms
       the TLS socket for one more delivery (`active: :once`) only while
-      retained < `high_water`. That is the only *preventive* control.
+      retained < `high_water`. That is the only *preventive* control. An attempt
+      that serves requests (gated) may ask for four at once while it retains so
+      little that the bound below stays the same ("Bound per stream").
     * `hard_cap` and `max_event` are **abort thresholds checked after** a
       delivery has been appended to Mint's buffer and split into events. They
       are not a ceiling on memory: before the check the attempt already holds
@@ -19,11 +21,30 @@ defmodule Telelem.Wire.Limits do
       attempt aborts. Evidence reports `peak_retained` at those same check
       points, not a process-memory maximum.
     * **in flight**: bytes accepted by the coordinator but not yet written
-      downstream. Bounded by `window` (byte credit). The requester returns
-      credit only after `Plug.Conn.chunk/2` returned `:ok`. Several events can
+      downstream. Bounded by `window` (byte credit), for a gated attempt by
+      `window + credit_portion/0`. The requester returns
+      credit only after `Plug.Conn.chunk/2` returned `:ok`, the serving one in
+      portions of at least `credit_portion/0` bytes. Several events can
       be in flight as one binary. While it is built and handed over, its events
       are still in *attempt retained* too: at most `Upstream.write_limit/0`
       bytes twice.
+
+  ## Bound per stream
+
+  With `R` = 2 * `upstream_recbuf` and `D` the size of a TLS delivery, a gated
+  attempt and its requester hold at most
+
+    * `high_water + D` upstream bytes, those in the attempt's mailbox included, as
+      long as no `D` is larger than `R`. That is the same bound as with one delivery
+      at a time. In general it is the larger of `high_water + D` and
+      `high_water - 3 * R + 4 * D`.
+    * `window + credit_portion/0` bytes accepted and not yet written. The extra
+      bytes are needed: the requester may hold back up to
+      `credit_portion() - 1` bytes of credit, and an event of `max_event` = `window`
+      bytes must still fit when everything else has been written.
+
+  With the defaults: 131,072 + `D`, and 69,632. `D` is not under the gateway's
+  control (above). The copy made for one write comes on top, as before.
 
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).
@@ -52,6 +73,12 @@ defmodule Telelem.Wire.Limits do
             downstream_sndbuf: 65_536
 
   @type t :: %__MODULE__{}
+
+  @doc """
+  The requester returns credit once it owes at least this many bytes. A gated
+  attempt starts with this much credit more than `window`.
+  """
+  def credit_portion, do: 4_096
 
   @doc "Validates the relations between limits. Raises on an inconsistent budget."
   @spec new(keyword()) :: t()

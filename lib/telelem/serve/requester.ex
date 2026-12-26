@@ -116,7 +116,8 @@ defmodule Telelem.Serve.Requester do
   `{:elected, _}` was observed), `header`
   (`:not_called | :ok | :failed | :unconfirmed`), `chunks` (data chunks
   written with `{:ok, _}`; one can hold several events, so this does not count
-  events), `credit` (bytes credited), `terminal`
+  events), `credit` (their bytes: what the owner may have back, whether or
+  not the last portion was sent), `terminal`
   (`:none | :mismatch | :deadline | :header_failed | :header_unconfirmed |
   :written | :failed | :unconfirmed`), `written_late` (the marker write
   returned at or after `D`), `report` (`:not_sent`, or `{:sent, r}` for the
@@ -193,9 +194,11 @@ defmodule Telelem.Serve.Requester do
       cancel, `{:data, :invalid}`). Before the header (first write only) a
       clock check `now < D`, then `header(state, handle.request_id)`; then
       a separate clock check `now < D`, then `chunk/2`. Only on its
-      `{:ok, _}` is exactly `{:telelem_wire_credit, h, byte_size(chunk)}`
-      sent to the elected attempt's owner: the launched backup's after
-      `{:elected, :backup}`, else `handle.owner`.
+      `{:ok, _}` are its bytes owed to the elected attempt's owner: the
+      launched backup's after `{:elected, :backup}`, else `handle.owner`.
+      Once at least `Telelem.Wire.Limits.credit_portion/0` bytes are owed,
+      exactly those are sent as one `{:telelem_wire_credit, h, owed}`. Less is
+      held back; the attempt started with that much more credit.
       No credit for the header, the marker, a failed or unconfirmed write,
       and none initially.
     * `{:terminal, marker, deadline}`: valid only for a non-empty binary
@@ -290,6 +293,7 @@ defmodule Telelem.Serve.Requester do
   alias Telelem.Handoff
   alias Telelem.Serve.Primary
   alias Telelem.Serve.Primary.{Backup, Handle}
+  alias Telelem.Wire.Limits
 
   @tag :telelem_handoff
   @run_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
@@ -439,6 +443,8 @@ defmodule Telelem.Serve.Requester do
       # The prepared backup until its one launch, then its owner.
       backup: handle.backup,
       backup_owner: nil,
+      # Bytes written and not yet credited; below Limits.credit_portion/0 between writes.
+      owed: 0,
       d: d,
       mod: mod,
       # Handed to `header/2` exactly as the handle states it.
@@ -584,8 +590,8 @@ defmodule Telelem.Serve.Requester do
       case write(s, chunk) do
         {:ok, s} ->
           n = byte_size(chunk)
-          send(elected_owner(s), {:telelem_wire_credit, s.h, n})
-          stream(%{s | ev: %{s.ev | chunks: s.ev.chunks + 1, credit: s.ev.credit + n}})
+          s = %{s | ev: %{s.ev | chunks: s.ev.chunks + 1, credit: s.ev.credit + n}}
+          stream(credit(%{s | owed: s.owed + n}))
 
         {fail, s} ->
           reason = write_failure(:write, fail)
@@ -598,6 +604,16 @@ defmodule Telelem.Serve.Requester do
   end
 
   defp data(s, _chunk), do: cancel_end(s, :invalid_chunk, {:data, :invalid})
+
+  # In portions: a message for every token would wake the owner for nothing.
+  defp credit(%{owed: owed} = s) do
+    if owed >= Limits.credit_portion() do
+      send(elected_owner(s), {:telelem_wire_credit, s.h, owed})
+      %{s | owed: 0}
+    else
+      s
+    end
+  end
 
   # The backup can be elected only after this process launched it.
   defp elected_owner(%{pv: %{elected: :backup}, backup_owner: o}) when is_pid(o), do: o
