@@ -325,7 +325,7 @@ defmodule Telelem.Serve.RequesterTest do
 
     # Two bytes are less than a portion: once the next write is asked for, the
     # requester is done with them and has sent nothing.
-    full = full_chunk()
+    full = full_chunk("chunk-2")
     assert att!(c, fn -> Handoff.transfer(h, full) end) == :ok
     ref = assert_writer!({:chunk, full})
     sync!(c)
@@ -369,7 +369,8 @@ defmodule Telelem.Serve.RequesterTest do
     owed =
       for {size, i} <- Enum.with_index(sizes), reduce: 0 do
         owed ->
-          chunk = String.duplicate("x", size)
+          # Another letter each time: no chunk can pass for another one.
+          chunk = String.duplicate(<<?a + i>>, size)
           assert att!(c, fn -> Handoff.transfer(h, chunk) end) == :ok
           if i == 0, do: reply(assert_writer!({:header, @rid}), :ok)
           ref = assert_writer!({:chunk, chunk})
@@ -404,15 +405,16 @@ defmodule Telelem.Serve.RequesterTest do
     elect!(c)
     h = c.h
 
-    # Both are a whole portion, so a credit for the second one would show.
-    full = full_chunk()
-    credit = byte_size(full)
-    assert att!(c, fn -> Handoff.transfer(h, full) end) == :ok
+    # Both are a whole portion, so a credit for the second one would show. They differ,
+    # so writing the first one again would show too.
+    [abc, de] = [full_chunk("abc"), full_chunk("de")]
+    credit = byte_size(abc)
+    assert att!(c, fn -> Handoff.transfer(h, abc) end) == :ok
     reply(assert_writer!({:header, @rid}), :ok)
-    reply(assert_writer!({:chunk, full}), :ok)
+    reply(assert_writer!({:chunk, abc}), :ok)
     assert_receive {:att, {:telelem_wire_credit, ^h, ^credit}}, @t
-    assert att!(c, fn -> Handoff.transfer(h, full) end) == :ok
-    reply(assert_writer!({:chunk, full}), {:error, :closed})
+    assert att!(c, fn -> Handoff.transfer(h, de) end) == :ok
+    reply(assert_writer!({:chunk, de}), {:error, :closed})
 
     assert_receive {:result, _, {:aborted, {:data, :failed}, ev, pv} = res}, @t
     safe!(res)
@@ -501,7 +503,7 @@ defmodule Telelem.Serve.RequesterTest do
     serve!(c, writer(self(), true))
     elect!(c)
     h = c.h
-    full = full_chunk()
+    full = full_chunk("c1")
     credit = byte_size(full)
     assert att!(c, fn -> Handoff.transfer(h, full) end) == :ok
     reply(assert_writer!({:header, @rid}), :ok)
@@ -875,7 +877,7 @@ defmodule Telelem.Serve.RequesterTest do
     serve!(c, writer(self(), true, %{secret: wm}))
     elect!(c)
     h = c.h
-    full = full_chunk()
+    full = full_chunk("c1")
     credit = byte_size(full)
     assert att!(c, fn -> Handoff.transfer(h, full) end) == :ok
     reply(assert_writer!({:header, @rid}), :ok)
@@ -1119,8 +1121,8 @@ defmodule Telelem.Serve.RequesterTest do
            ]
   end
 
-  # A chunk that is credited as soon as it is written.
-  defp full_chunk, do: String.duplicate("f", Limits.credit_portion())
+  # A chunk that is credited as soon as it is written: `text`, filled up to a portion.
+  defp full_chunk(text), do: String.pad_trailing(text, Limits.credit_portion(), ".")
 
   # A round trip through the attempt actor: everything it was sent before
   # (credit included) has been forwarded to the test.

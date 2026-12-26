@@ -61,7 +61,7 @@ This too came after the M1 runs, and holds only for **gated attempts**, the ones
 | Accepted by the coordinator, not yet written | ≤ `window` = 65,536 B | ≤ `window` + 4,096 = 69,632 B |
 
 - **Why 4,096 B more.** The requester can hold back up to 4,095 B of credit. An event as large as `window` must still fit when everything before it has been written; otherwise the stream would stop for good.
-- **Larger deliveries.** The gateway does not control their size (30,240 B was the most seen with this `recbuf`). Above 57,344 B each, four of them could pass `hard_cap` and abort the stream, where one alone would need 131,072 B.
+- **Larger deliveries.** The gateway does not control their size (32,016 B is the most seen with this `recbuf`). Above 57,344 B each, four of them could pass `hard_cap` and abort the stream, where one alone would need 131,072 B.
 - **After the end.** A delivery asked for earlier can still come once the read side has ended. It is dropped unread, and the connection is closed instead of kept.
 - **Cancel.** It can have up to four deliveries ahead of it in the attempt's mailbox, where it was one.
 
@@ -149,7 +149,7 @@ The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Band
 - **Measured (application):** attempt retained bytes (Mint buffer + partial frame + pending events + held `[DONE]`, sampled after each delivery), in-flight credit, the size of each TLS delivery handed to the attempt, blocked-write duration, the cleanup interval in BEAM monotonic time, and live processes and ports after cleanup.
 - **Sampled, not bounded:** memory of the OTP ssl processes behind the upstream socket (≈ 8.8 KB + 55 KB in one run). Their internal buffering is an OTP implementation detail outside the declared bound.
 - **Not application bytes:** the 3.5–4.2 MB the fixture managed to send before stalling. It sits in kernel buffers: the SDK's receive buffer (autotuned, not controlled), the gateway's pinned sndbuf and recbuf, and the fixture's send buffer.
-- **Not controlled by the gateway:** one TLS delivery's size. `buffer:` did not cap it. The pinned `recbuf` did bound it in practice: 120,960 B max with recbuf 64 KiB, 30,240 B with 16 KiB. `hard_cap` is checked after each delivery and aborts if exceeded. It cannot stop one oversized delivery from being held briefly, so the transient worst case is < `high_water` + one delivery + parse copies.
+- **Not controlled by the gateway:** one TLS delivery's size. `buffer:` did not cap it. The pinned `recbuf` did bound it in practice: 120,960 B max with recbuf 64 KiB, 30,240 B with 16 KiB in the M1 runs, and 32,016 B with 16 KiB in later ones. `hard_cap` is checked after each delivery and aborts if exceeded. It cannot stop one oversized delivery from being held briefly, so the transient worst case is < `high_water` + one delivery + parse copies.
 - **Unknown:** whether the remote side stopped work or billing. The fixture reporting `client_closed` is the fixture's own observation. A local close proves neither, so the report keeps the charge `:possible`.
 
 ## Limitations and gaps

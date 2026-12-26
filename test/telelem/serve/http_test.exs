@@ -449,7 +449,7 @@ defmodule Telelem.Serve.HTTPTest do
     h = c.h
     elect!(c)
     # A whole portion of credit, so it comes back at once.
-    c1 = String.duplicate("1", Limits.credit_portion())
+    c1 = String.pad_trailing("c1", Limits.credit_portion(), ".")
     credit = byte_size(c1)
     assert att!(c, fn -> Handoff.transfer(h, c1) end) == :ok
     assert_receive {:att, {:telelem_wire_credit, ^h, ^credit}}, @t
@@ -484,11 +484,11 @@ defmodule Telelem.Serve.HTTPTest do
     h = c.h
     elect!(c)
     # A whole portion of credit, so it comes back at once.
-    c1 = String.duplicate("1", Limits.credit_portion())
+    c1 = String.pad_trailing("c1", Limits.credit_portion(), ".")
     credit = byte_size(c1)
     assert att!(c, fn -> Handoff.transfer(h, c1) end) == :ok
     assert_receive {:att, {:telelem_wire_credit, ^h, ^credit}}, @t
-    c2 = String.duplicate("2", Limits.credit_portion())
+    c2 = String.pad_trailing("c2", Limits.credit_portion(), ".")
     assert att!(c, fn -> Handoff.transfer(h, c2) end) == :ok
 
     # The failed write's one cancel ends the request. Handoff publishes the

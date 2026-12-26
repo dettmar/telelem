@@ -801,16 +801,16 @@ defmodule Telelem.WireHolderTest do
       c = kept!(ctx, fn _ -> [@head, :hold] end)
       r = start!(c)
       peer = holding!(1)
-      small = sized(1_024)
       fill = if held == 0, do: 1, else: div(in_flight + held, 1_024)
-      for _ <- 1..fill, do: Peer.tell(%{1 => peer}, 1, [chunk(small)])
+      small = for i <- 1..fill, do: sized(1_024, "small #{i}")
+      for ev <- small, do: Peer.tell(%{1 => peer}, 1, [chunk(ev)])
       eventually!(fn -> probe!(r).stats.events_in == fill end)
       before = probe!(r)
       if held > 0, do: assert(before.retained in (held - 1_024)..held)
       assert before.armed
 
       true = :erlang.suspend_process(r.owner)
-      flood = for _ <- 1..100, do: sized(16_000)
+      flood = for i <- 1..100, do: sized(16_000, "flood #{i}")
       send(peer, {:steps, self(), make_ref(), Enum.map(flood, &chunk/1)})
       sizes = settled_deliveries!(r.owner)
 
@@ -831,10 +831,10 @@ defmodule Telelem.WireHolderTest do
       assert full.credit in 0..15_999
       assert bytes_got(r.h) == in_flight - full.credit
 
-      # Nothing was lost.
+      # Nothing was lost, repeated or moved: every event is different.
       send(r.owner, {:telelem_wire_credit, r.h, 10_000_000})
       send(peer, {:steps, self(), make_ref(), [chunk(stop() <> @done) <> @last]})
-      assert finished(await!(r)) == List.duplicate(small, fill) ++ flood ++ [stop(), @done]
+      assert finished(await!(r)) == small ++ flood ++ [stop(), @done]
     end
   end
 
@@ -842,8 +842,8 @@ defmodule Telelem.WireHolderTest do
        ctx do
     l = Limits.new()
     # All of the first event is written, and it is one byte short of a portion.
-    first = sized(Limits.credit_portion() - 1)
-    large = sized(l.window)
+    first = sized(Limits.credit_portion() - 1, "first")
+    large = sized(l.window, "large")
     assert byte_size(large) == l.max_event
     steps = [@head, chunk(first), chunk(large), chunk(stop() <> @done), @last]
     c = kept!(ctx, fn _ -> steps end)
@@ -862,11 +862,11 @@ defmodule Telelem.WireHolderTest do
       # Shorter than the wait for the client below.
       r = start!(c, limits: Limits.new(response_timeout_ms: 1_500))
       peers = %{1 => holding!(1)}
-      small = sized(1_024)
+      small = &sized(1_024, "small #{&1}")
       tell = fn steps -> Peer.tell(peers, 1, steps) end
 
       # More than the credit, and at least two deliveries due.
-      sent = until_due!(r, fn -> tell.([chunk(small)]) end, 75, 0)
+      sent = until_due!(r, fn i -> tell.([chunk(small.(i))]) end, 75, 0)
       tell.([chunk(stop() <> @done) <> @last])
       eventually!(fn -> probe!(r).stats.events_in == sent + 2 end)
       assert %{armed: true, pending: pending} = probe!(r)
@@ -883,7 +883,7 @@ defmodule Telelem.WireHolderTest do
       end
 
       send(r.owner, {:telelem_wire_credit, r.h, 10_000_000})
-      assert finished(await!(r)) == List.duplicate(small, sent) ++ [stop(), @done]
+      assert finished(await!(r)) == Enum.map(1..sent, small) ++ [stop(), @done]
 
       if ctx.late == [] do
         assert held(c) == %{idle: 1, offered: 0, lent: 0}
@@ -1029,7 +1029,7 @@ defmodule Telelem.WireHolderTest do
     if sent >= min and 4 * st.arms - st.deliveries >= 2 do
       sent
     else
-      one.()
+      one.(sent + 1)
       eventually!(fn -> probe!(r).stats.events_in == sent + 1 end)
       until_due!(r, one, min, sent + 1)
     end
@@ -1067,8 +1067,8 @@ defmodule Telelem.WireHolderTest do
     end
   end
 
-  # An event of exactly `n` bytes.
-  defp sized(n), do: event(String.duplicate("e", n - byte_size(event(""))))
+  # An event of exactly `n` bytes: `text`, filled up.
+  defp sized(n, text), do: event(String.pad_trailing(text, n - byte_size(event("")), "."))
 
   # ── connections without a request ───────────────────────────────────────
 
