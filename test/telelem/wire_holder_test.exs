@@ -56,6 +56,9 @@ defmodule Telelem.WireHolderTest do
   closes it sees. Those reports are the evidence for "reused", "a new
   connection", "nothing sent" and "closed".
 
+  Also here, since they need the same setup: a gated attempt's several deliveries at
+  once, and the memory bound that `Telelem.Wire.Limits` declares for it.
+
   Not covered: `Primary` and the composition (`route_store/upstream_reuse_test.exs`);
   a real provider; bytes that arrive between the attempt's last look and its
   request (the same file).
@@ -753,6 +756,144 @@ defmodule Telelem.WireHolderTest do
              %{state: :redacted, message: :redacted, reason: :redacted, log: []}
   end
 
+  # ── several deliveries at once, and credit in portions ─────────────────
+
+  test "deliveries/2: four only if three of the largest expected still fit below high_water" do
+    for l <- [Limits.new(), Limits.new(upstream_recbuf: 8_192), Limits.new(high_water: 98_305)] do
+      for r <- [0, 1, 32_767, 32_768, 81_919, 81_920, l.high_water - 1], r < l.high_water do
+        fits? = r + 3 * 2 * l.upstream_recbuf < l.high_water
+        assert Upstream.deliveries(r, l) == if(fits?, do: 4, else: 1)
+      end
+    end
+
+    assert Upstream.deliveries(0, Limits.new()) == 4
+    assert Upstream.deliveries(0, Limits.new(high_water: 98_304)) == 1
+  end
+
+  test "a paced stream asks `ssl` once for four deliveries", ctx do
+    c = kept!(ctx, fn _ -> [@head, :hold] end)
+    r = start!(c)
+    peers = %{1 => holding!(1)}
+
+    for i <- 1..40 do
+      Peer.tell(peers, 1, [chunk(event("#{i}"))])
+      eventually!(fn -> probe!(r).stats.events_forwarded == i end)
+    end
+
+    Peer.tell(peers, 1, [chunk(stop() <> @done) <> @last])
+    r = await!(r)
+    assert finished(r) == for(i <- 1..40, do: event("#{i}")) ++ [stop(), @done]
+    {:ended, :finished, stats} = r.result
+    assert stats.deliveries > 40
+    # Rounded up.
+    assert stats.arms == div(stats.deliveries + 3, 4)
+  end
+
+  # What an attempt and its requester hold is `retained`, its mailbox and what the
+  # requester got without giving credit. The owner is suspended while the upstream sends
+  # as much as it can, so its mailbox shows every delivery that it asked for.
+  for held <- [0, 20_000, 40_000, 90_000, 125_000] do
+    @tag held: held
+    test "memory: with #{held} bytes held, a flood adds no more than the declared bound", ctx do
+      held = ctx.held
+      l = Limits.new()
+      in_flight = l.window + Limits.credit_portion()
+      c = kept!(ctx, fn _ -> [@head, :hold] end)
+      r = start!(c)
+      peer = holding!(1)
+      fill = if held == 0, do: 1, else: div(in_flight + held, 1_024)
+      small = for i <- 1..fill, do: sized(1_024, "small #{i}")
+      for ev <- small, do: Peer.tell(%{1 => peer}, 1, [chunk(ev)])
+      eventually!(fn -> probe!(r).stats.events_in == fill end)
+      before = probe!(r)
+      if held > 0, do: assert(before.retained in (held - 1_024)..held)
+      assert before.armed
+
+      true = :erlang.suspend_process(r.owner)
+      flood = for i <- 1..100, do: sized(16_000, "flood #{i}")
+      send(peer, {:steps, self(), make_ref(), Enum.map(flood, &chunk/1)})
+      sizes = settled_deliveries!(r.owner)
+
+      # Exactly those that were due came. How many that is depends on how `ssl` cut the
+      # fill: several events can be one delivery. But the last one due must start below
+      # `high_water` if those before it have the largest size expected.
+      assert length(sizes) == before.due
+      assert before.retained + (before.due - 1) * 2 * l.upstream_recbuf < l.high_water
+      assert before.retained + Enum.sum(sizes) < declared(l, Enum.max(sizes))
+
+      # It goes on until it is full. Still no credit.
+      true = :erlang.resume_process(r.owner)
+      eventually!(fn -> probe!(r).paused end)
+      full = probe!(r)
+      assert full.retained >= l.high_water
+      assert full.stats.peak_retained < declared(l, full.stats.max_delivery)
+      # All credit is used up but for less than one event.
+      assert full.credit in 0..15_999
+      assert bytes_got(r.h) == in_flight - full.credit
+
+      # Nothing was lost, repeated or moved: every event is different.
+      send(r.owner, {:telelem_wire_credit, r.h, 10_000_000})
+      send(peer, {:steps, self(), make_ref(), [chunk(stop() <> @done) <> @last]})
+      assert finished(await!(r)) == small ++ flood ++ [stop(), @done]
+    end
+  end
+
+  test "an event as large as the window goes out although the requester holds back credit",
+       ctx do
+    l = Limits.new()
+    # All of the first event is written, and it is one byte short of a portion.
+    first = sized(Limits.credit_portion() - 1, "first")
+    large = sized(l.window, "large")
+    assert byte_size(large) == l.max_event
+    steps = [@head, chunk(first), chunk(large), chunk(stop() <> @done), @last]
+    c = kept!(ctx, fn _ -> steps end)
+    r = start!(c)
+    eventually!(fn -> bytes_got(r.h) >= byte_size(first <> large) end)
+    # Now the requester returns both in one portion.
+    send(r.owner, {:telelem_wire_credit, r.h, byte_size(first <> large)})
+    assert finished(await!(r)) == [first, large, stop(), @done]
+  end
+
+  for {name, late} <- [{"nothing more", []}, {"one more byte", ["X"]}, {"a close", [:close]}] do
+    @tag late: late
+    test "the stream has ended, the client is slow, deliveries are still due, and #{name} comes",
+         ctx do
+      c = kept!(ctx, fn _ -> [@head, :hold] end)
+      # Shorter than the wait for the client below.
+      r = start!(c, limits: Limits.new(response_timeout_ms: 1_500))
+      peers = %{1 => holding!(1)}
+      small = &sized(1_024, "small #{&1}")
+      tell = fn steps -> Peer.tell(peers, 1, steps) end
+
+      # More than the credit, and at least two deliveries due.
+      sent = until_due!(r, fn i -> tell.([chunk(small.(i))]) end, 75, 0)
+      tell.([chunk(stop() <> @done) <> @last])
+      eventually!(fn -> probe!(r).stats.events_in == sent + 2 end)
+      assert %{armed: true, pending: pending} = probe!(r)
+      assert pending > 0
+
+      if ctx.late == [] do
+        Process.sleep(2_000)
+      else
+        s = probe!(r).stats
+        tell.(ctx.late)
+        # Not a delivery of this answer: it is not even counted.
+        Process.sleep(200)
+        assert probe!(r).stats == s
+      end
+
+      send(r.owner, {:telelem_wire_credit, r.h, 10_000_000})
+      assert finished(await!(r)) == Enum.map(1..sent, small) ++ [stop(), @done]
+
+      if ctx.late == [] do
+        assert held(c) == %{idle: 1, offered: 0, lent: 0}
+      else
+        assert held(c) == @none
+        assert_receive {:closed, 1}, @soon
+      end
+    end
+  end
+
   # ── requests ────────────────────────────────────────────────────────────
 
   defp kept!(ctx, script, limits \\ []) do
@@ -871,6 +1012,63 @@ defmodule Telelem.WireHolderTest do
     idle!(c, 0)
     r
   end
+
+  # A live view of an attempt.
+  defp probe!(r) do
+    ref = make_ref()
+    send(r.owner, {:telelem_wire_probe, self(), ref})
+    assert_receive {^ref, snapshot}, @t
+    snapshot
+  end
+
+  # Sends one event after another, each its own delivery: at least `min`, and until two
+  # deliveries are due. Returns how many. Every arming here asked for four.
+  defp until_due!(r, one, min, sent) do
+    st = probe!(r).stats
+
+    if sent >= min and 4 * st.arms - st.deliveries >= 2 do
+      sent
+    else
+      one.(sent + 1)
+      eventually!(fn -> probe!(r).stats.events_in == sent + 1 end)
+      until_due!(r, one, min, sent + 1)
+    end
+  end
+
+  # The bound on upstream bytes in `Telelem.Wire.Limits`, for deliveries of up to `d`.
+  defp declared(l, d),
+    do: max(l.high_water + d, l.high_water - 3 * 2 * l.upstream_recbuf + 4 * d)
+
+  # The sizes of the deliveries in a suspended process's mailbox, once no more come.
+  defp settled_deliveries!(pid, last \\ []) do
+    {:messages, ms} = Process.info(pid, :messages)
+    sizes = for {:ssl, _, data} <- ms, do: byte_size(data)
+
+    if sizes != [] and sizes == last do
+      sizes
+    else
+      Process.sleep(300)
+      settled_deliveries!(pid, sizes)
+    end
+  end
+
+  # What this process, the requester, was given and has not read.
+  defp bytes_got(h) do
+    {:messages, ms} = Process.info(self(), :messages)
+    sizes = for {:telelem_handoff, ^h, {:data, b}} <- ms, do: byte_size(b)
+    Enum.sum(sizes)
+  end
+
+  defp eventually!(f, until \\ now() + @t) do
+    cond do
+      f.() -> :ok
+      now() >= until -> flunk("it did not happen in time")
+      true -> Process.sleep(5) && eventually!(f, until)
+    end
+  end
+
+  # An event of exactly `n` bytes: `text`, filled up.
+  defp sized(n, text), do: event(String.pad_trailing(text, n - byte_size(event("")), "."))
 
   # ── connections without a request ───────────────────────────────────────
 

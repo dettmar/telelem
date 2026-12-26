@@ -140,7 +140,7 @@ defmodule Telelem.Wire.Holder do
 
   @doc """
   The longest wait for one step, in ms. `take/3` and `give/4` have two each,
-  `untouched?/1` is one.
+  `untouched?/1` and `passive?/1` are one.
   """
   def call_ms, do: @call_ms
 
@@ -218,6 +218,12 @@ defmodule Telelem.Wire.Holder do
   from it. `false` too if `ssl` does not say so within `call_ms/0`.
   """
   def untouched?(sock), do: within(fn -> armed?(sock) end)
+
+  @doc """
+  Makes a socket of the caller passive. What it delivered before that is in the
+  caller's mailbox (`touched?/1`). `false` if `ssl` does not do so within `call_ms/0`.
+  """
+  def passive?(sock), do: within(fn -> :ssl.setopts(sock, active: false) == :ok end)
 
   @doc "Whether the socket has a message waiting for the calling process. Consumes one."
   def touched?(sock) do

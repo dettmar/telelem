@@ -42,10 +42,28 @@ This was added after the M1 runs below, in which each event was its own transfer
 
 - **Nothing waits.** The attempt takes what is in its queue at that moment. There is no timer and no minimum size. An event that arrives alone goes out alone and at once, as before, so evenly paced streams are not delayed.
 - **Bytes and order are the same.** Only the chunk borders differ. A write holds whole events only, never part of one. HTTP chunk borders carry no meaning in SSE; a client that takes one chunk for one event was never safe.
-- **Bounds.** One write holds at most what the credit allows, so bytes in flight are still ≤ `window`. It also holds at most 16,384 B, one TLS record, unless a single event is larger; that event then goes alone. Two reasons for this second limit: a blocked write is cut off after 30 s, so a larger write would drop slow clients that kept up with single events, and it caps the extra copy. While a joined write is built and handed over, its bytes count as retained and are also in the copy, so a stream can hold at most 16,384 B above the declared bounds for that moment.
+- **Bounds.** One write holds at most what the credit allows, so bytes in flight are still within their bound. It also holds at most 16,384 B, one TLS record, unless a single event is larger; that event then goes alone. Two reasons for this second limit: a blocked write is cut off after 30 s, so a larger write would drop slow clients that kept up with single events, and it caps the extra copy. While a joined write is built and handed over, its bytes count as retained and are also in the copy, so a stream can hold at most 16,384 B above the declared bounds for that moment.
 - **`[DONE]` is never joined.** It is not in the queue. It is still held until the body is complete and then goes out in a write of its own.
 - **Counting.** `events_forwarded` counts events. The requester's `chunks` counts writes, so it can be lower.
 - **Why.** Each write costs a call to the coordinator, a TLS record, a system call and a credit message. In a benchmark whose upstream sends its events in a burst, the highest request rate rose by 20.6% (99% interval 18.4 to 22.9). For paced streams it saves almost nothing, and the delay of later tokens was no worse (p99 +0.08 ms, −0.06 to +0.22). Those figures are from one machine over loopback, 5 paired starts, and from a trial without the 16,384 B limit.
+
+### Several deliveries, and credit in portions
+
+This too came after the M1 runs, and holds only for **gated attempts**, the ones that serve requests. The M1 test gateway still asks for one delivery at a time and returns credit after every write. For a stream that sends token by token, both changes save messages between processes.
+
+- **Deliveries.** An attempt that retains little asks its TLS socket for four deliveries at once (`active: 4`), else for one. It asks for four only if three deliveries of 32,768 B (twice `upstream_recbuf`) on top of what it retains stay below `high_water`; with the defaults, that is below 32,768 B retained.
+- **Credit.** The requester returns credit once it owes at least 4,096 B, all of it in one message. It still owes only bytes whose write has succeeded.
+
+| Held for one stream | One delivery, credit per write | Gated attempt |
+| --- | --- | --- |
+| Upstream bytes, those in the attempt's mailbox included, no delivery above 32,768 B | < `high_water` + one delivery | the same |
+| The same, for deliveries of any size D | < `high_water` + D | < the larger of `high_water` + D and 32,768 + 4 D |
+| Accepted by the coordinator, not yet written | ≤ `window` = 65,536 B | ≤ `window` + 4,096 = 69,632 B |
+
+- **Why 4,096 B more.** The requester can hold back up to 4,095 B of credit. An event as large as `window` must still fit when everything before it has been written; otherwise the stream would stop for good.
+- **Larger deliveries.** The gateway does not control their size (32,016 B is the most seen with this `recbuf`). Above 57,344 B each, four of them could pass `hard_cap` and abort the stream, where one alone would need 131,072 B.
+- **After the end.** A delivery asked for earlier can still come once the read side has ended. It is dropped unread, and the connection is closed instead of kept.
+- **Cancel.** It can have up to four deliveries ahead of it in the attempt's mailbox, where it was one.
 
 ## Truthful termination rules (narrow M1 grammar)
 
@@ -131,7 +149,7 @@ The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Band
 - **Measured (application):** attempt retained bytes (Mint buffer + partial frame + pending events + held `[DONE]`, sampled after each delivery), in-flight credit, the size of each TLS delivery handed to the attempt, blocked-write duration, the cleanup interval in BEAM monotonic time, and live processes and ports after cleanup.
 - **Sampled, not bounded:** memory of the OTP ssl processes behind the upstream socket (≈ 8.8 KB + 55 KB in one run). Their internal buffering is an OTP implementation detail outside the declared bound.
 - **Not application bytes:** the 3.5–4.2 MB the fixture managed to send before stalling. It sits in kernel buffers: the SDK's receive buffer (autotuned, not controlled), the gateway's pinned sndbuf and recbuf, and the fixture's send buffer.
-- **Not controlled by the gateway:** one TLS delivery's size. `buffer:` did not cap it. The pinned `recbuf` did bound it in practice: 120,960 B max with recbuf 64 KiB, 30,240 B with 16 KiB. `hard_cap` is checked after each delivery and aborts if exceeded. It cannot stop one oversized delivery from being held briefly, so the transient worst case is < `high_water` + one delivery + parse copies.
+- **Not controlled by the gateway:** one TLS delivery's size. `buffer:` did not cap it. The pinned `recbuf` did bound it in practice: 120,960 B max with recbuf 64 KiB, 30,240 B with 16 KiB in the M1 runs, and 32,016 B with 16 KiB in later ones. `hard_cap` is checked after each delivery and aborts if exceeded. It cannot stop one oversized delivery from being held briefly, so the transient worst case is < `high_water` + one delivery + parse copies.
 - **Unknown:** whether the remote side stopped work or billing. The fixture reporting `client_closed` is the fixture's own observation. A local close proves neither, so the report keeps the charge `:possible`.
 
 ## Limitations and gaps

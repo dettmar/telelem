@@ -448,8 +448,11 @@ defmodule Telelem.Serve.HTTPTest do
     c = handoff_pipeline(ctx, Transport.new([@body]))
     h = c.h
     elect!(c)
-    assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    assert_receive {:att, {:telelem_wire_credit, ^h, 2}}, @t
+    # A whole portion of credit, so it comes back at once.
+    c1 = String.pad_trailing("c1", Limits.credit_portion(), ".")
+    credit = byte_size(c1)
+    assert att!(c, fn -> Handoff.transfer(h, c1) end) == :ok
+    assert_receive {:att, {:telelem_wire_credit, ^h, ^credit}}, @t
     finish(c, :term)
     assert_receive {:pipeline, res, keys}, @t
     assert {:ok, _} = res
@@ -469,7 +472,7 @@ defmodule Telelem.Serve.HTTPTest do
 
     assert count(out, "\r\nx-telelem-rid: ") == 1
 
-    assert body == "2\r\nc1\r\n" <> chunk(@marker) <> "0\r\n\r\n"
+    assert body == chunk(c1) <> chunk(@marker) <> "0\r\n\r\n"
     assert count(out, "0\r\n\r\n") == 1
     refute out =~ @auth
   end
@@ -480,9 +483,13 @@ defmodule Telelem.Serve.HTTPTest do
     c = receipt_pipeline(ctx, sock)
     h = c.h
     elect!(c)
-    assert att!(c, fn -> Handoff.transfer(h, "c1") end) == :ok
-    assert_receive {:att, {:telelem_wire_credit, ^h, 2}}, @t
-    assert att!(c, fn -> Handoff.transfer(h, "c2") end) == :ok
+    # A whole portion of credit, so it comes back at once.
+    c1 = String.pad_trailing("c1", Limits.credit_portion(), ".")
+    credit = byte_size(c1)
+    assert att!(c, fn -> Handoff.transfer(h, c1) end) == :ok
+    assert_receive {:att, {:telelem_wire_credit, ^h, ^credit}}, @t
+    c2 = String.pad_trailing("c2", Limits.credit_portion(), ".")
+    assert att!(c, fn -> Handoff.transfer(h, c2) end) == :ok
 
     # The failed write's one cancel ends the request. Handoff publishes the
     # terminal record before it tells the requester, and only then cancels
@@ -496,7 +503,7 @@ defmodule Telelem.Serve.HTTPTest do
     log = Transport.log(sock)
     assert [{:ok, _}, {:ok, _}, {{:error, :closed}, _}] = log.sends
     {"HTTP/1.1 200 OK", headers, body} = split(log.out)
-    assert body == "2\r\nc1\r\n"
+    assert body == chunk(c1)
     refute log.out =~ @marker
     refute log.out =~ "0\r\n\r\n"
     # No credit for the failed write (a round trip flushes the actor first).

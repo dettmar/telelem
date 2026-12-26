@@ -5,7 +5,7 @@ defmodule Telelem.Wire.Upstream do
   request runs; nothing else reads, writes or closes it. Without `:reuse` that is
   the socket's whole life ("Kept connections").
 
-  ## Reader: credit-driven, one delivery at a time
+  ## Reader: credit-driven, a fixed number of deliveries at a time
 
   (Bounds: `high_water` decides whether to arm. `max_event` and `hard_cap` are
   abort thresholds checked *after* a delivery has been appended and parsed.
@@ -16,18 +16,20 @@ defmodule Telelem.Wire.Upstream do
   Mint runs in `:passive` mode, so `Mint.HTTP.stream/2` never re-arms the
   socket. The attempt itself arms it with `:ssl.setopts(sock, active: :once)`
   **only** while its retained bytes are below `Limits.high_water`, and it does
-  so from a `receive` loop. So:
+  so from a `receive` loop. (A gated attempt may ask for more than one delivery:
+  "Several deliveries".) So:
 
     * it is never blocked in `recv` and sees `{:cancel, _}`, credit and the
       coordinator's `:DOWN` as soon as they arrive;
-    * at most one TLS delivery is in flight to its mailbox;
+    * at most one TLS delivery is in flight to its mailbox (gated: `deliveries/2`);
     * when it stops arming, it stops reading. TCP flow control then holds
       the upstream sender (outside the gateway's measurement).
 
   Downstream, it calls `Handoff.transfer/2` only while it holds byte credit. It
   starts with `Limits.window` and the requester returns credit with
   `{:telelem_wire_credit, handoff, n}` after a downstream write of `n` bytes
-  succeeded.
+  succeeded. A gated attempt starts with `Limits.credit_portion/0` more, because
+  `Telelem.Serve.Requester` may hold back less than that much of what it wrote.
 
   One transfer is one downstream write. It carries the first pending event and
   the ones behind it that are already complete, as they are and in order, up to
@@ -228,6 +230,21 @@ defmodule Telelem.Wire.Upstream do
   delivery, and scheduling. A blocked call delays the next check; nothing
   here proves socket teardown timing or slot quiescence.
 
+  **Several deliveries.** Every arming is a call to the `ssl` process. A gated
+  attempt that holds little asks for four deliveries at once (`active: 4`), else for
+  one. `deliveries/2` decides: four only if three deliveries of twice
+  `upstream_recbuf` (what Linux makes of that option) on top of what is retained
+  stay below `high_water`. So with deliveries of up to that size, each still
+  arrives on top of less than `high_water`, as with one at a time. The memory bound
+  is in `Telelem.Wire.Limits`. What follows from it:
+
+    * Once the read side has ended, a delivery asked for earlier can still come. It
+      is dropped unread, and the connection is not kept.
+    * Waiting for credit is not waiting for the upstream, also while deliveries are
+      still due. The upstream's idle timeout does not run then.
+    * A cancel, stop or loss of the coordinator can have up to four deliveries ahead
+      of it in the mailbox, where it was one.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -243,7 +260,8 @@ defmodule Telelem.Wire.Upstream do
   `:finished` (so the end of the chunked body was read and `finish` accepted),
   and only if Mint has the connection open (`Connection: close` closes it) with
   no request and nothing buffered, no partial event is left, the socket is
-  passive with no message waiting, and no cancel, stop, coordinator loss or
+  passive (made so first, if deliveries were still due) with nothing delivered since
+  the end of the body, and no cancel, stop, coordinator loss or
   deadline has arrived. After every other end the connection is closed.
 
   **Cancellation.** Every step of both that can block is bounded and followed by
@@ -315,6 +333,8 @@ defmodule Telelem.Wire.Upstream do
   alias Telelem.Wire.{Holder, Limits, Recorder, SSE}
 
   @tag :telelem_handoff
+  # The most TLS deliveries asked for at once ("Several deliveries").
+  @deliveries 4
 
   def child_spec(opts) do
     %{
@@ -611,7 +631,11 @@ defmodule Telelem.Wire.Upstream do
       conn: nil,
       ref: nil,
       sock: nil,
+      # Whether deliveries are due, and how many (`active: n`).
       armed: false,
+      left: 0,
+      # Whether anything came from the socket after the read side had ended.
+      late: false,
       dispatched: false,
       status: nil,
       phase: :awaiting_status,
@@ -626,7 +650,7 @@ defmodule Telelem.Wire.Upstream do
       rest: "",
       pending: :queue.new(),
       pending_bytes: 0,
-      credit: limits.window,
+      credit: initial_credit(gate, limits),
       ended: nil,
       held_done: nil,
       terminal: nil,
@@ -651,6 +675,9 @@ defmodule Telelem.Wire.Upstream do
 
     if s.gate, do: gated_attach(s), else: legacy_attach(s)
   end
+
+  defp initial_credit(nil, limits), do: limits.window
+  defp initial_credit(_gate, limits), do: limits.window + Limits.credit_portion()
 
   defp reuse(nil, _target, _limits), do: nil
 
@@ -765,7 +792,9 @@ defmodule Telelem.Wire.Upstream do
 
     case Holder.take(r.holder, r.key, wait) do
       {:ok, %{conn: conn} = lease} ->
-        s = %{s | conn: conn, sock: Mint.HTTP.get_socket(conn), armed: true, kept: true}
+        s = %{s | conn: conn, sock: Mint.HTTP.get_socket(conn), kept: true}
+        # The holder armed it, for one delivery.
+        s = %{s | armed: true, left: 1}
         connected(%{s | opened_ms: lease.opened_ms, uses: lease.uses})
 
       :none ->
@@ -779,9 +808,11 @@ defmodule Telelem.Wire.Upstream do
 
   # Only after a clean exchange; true once the holder has the connection.
   defp given_back?(%{reuse: r} = s, :finished) when r != nil do
+    # Passive last: `touched?/1` below then sees everything that was delivered.
     clean? =
-      not s.armed and s.rest == "" and Mint.HTTP.open?(s.conn) and
-        Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0
+      not s.late and s.rest == "" and Mint.HTTP.open?(s.conn) and
+        Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
+        (not s.armed or Holder.passive?(s.sock))
 
     lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
     go? = fn -> check(s) == :ok end
@@ -1000,10 +1031,18 @@ defmodule Telelem.Wire.Upstream do
     hmon = s.hmon
     # nil outside a guarded owner: the clause below never matches then.
     stop_tok = s.stop_token
+    ended? = s.ended != nil
 
     receive do
       {@stop_tag, t} when t === stop_tok and stop_tok != nil ->
         stop(s, :guard_stop)
+
+      # The read side has ended, so this was asked for earlier. Neither parsed nor kept.
+      {tag, ^sock, _} when ended? and tag in [:ssl, :ssl_error] ->
+        loop(%{s | late: true})
+
+      {:ssl_closed, ^sock} when ended? ->
+        loop(%{s | late: true})
 
       {:ssl, ^sock, data} = msg ->
         st = s.stats
@@ -1016,7 +1055,12 @@ defmodule Telelem.Wire.Upstream do
             max_delivery: max(st.max_delivery, n)
         }
 
-        on_socket(%{s | stats: st, armed: false} |> sniff_version(data), msg)
+        left = s.left - 1
+        on_socket(%{s | stats: st, left: left, armed: left > 0} |> sniff_version(data), msg)
+
+      # Follows the last of several deliveries; `left` knows that already.
+      {:ssl_passive, ^sock} ->
+        loop(s)
 
       {:ssl_closed, ^sock} = msg ->
         on_socket(%{s | armed: false}, msg)
@@ -1052,7 +1096,11 @@ defmodule Telelem.Wire.Upstream do
 
   defp idle_timeout(s), do: legacy_idle_timeout(s)
 
-  defp legacy_idle_timeout(%{armed: true} = s), do: s.limits.response_timeout_ms
+  # Deliveries can still be due when the attempt would no longer ask for one.
+  defp legacy_idle_timeout(%{armed: true, ended: nil} = s) do
+    if retained(s) < s.limits.high_water, do: s.limits.response_timeout_ms, else: :infinity
+  end
+
   defp legacy_idle_timeout(_), do: :infinity
 
   defp on_socket(s, msg) do
@@ -1515,10 +1563,12 @@ defmodule Telelem.Wire.Upstream do
     r = retained(s)
 
     if r < s.limits.high_water do
-      case :ssl.setopts(sock, active: :once) do
+      n = if s.gate, do: deliveries(r, s.limits), else: 1
+
+      case :ssl.setopts(sock, active: if(n == 1, do: :once, else: n)) do
         :ok ->
           s = if s.paused, do: note_resume(s), else: s
-          %{s | armed: true, stats: %{s.stats | arms: s.stats.arms + 1}}
+          %{s | armed: true, left: n, stats: %{s.stats | arms: s.stats.arms + 1}}
 
         {:error, reason} ->
           broken(s, {:setopts, reason})
@@ -1534,6 +1584,13 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp maybe_arm(s), do: s
+
+  @doc false
+  # How many deliveries a gated attempt that retains `r` bytes (below `high_water`)
+  # asks for. If none is larger than twice `upstream_recbuf`, each of them arrives on
+  # top of less than `high_water`, whether it was asked for alone or not.
+  def deliveries(r, %Limits{high_water: high, upstream_recbuf: recbuf}),
+    do: if(r + (@deliveries - 1) * 2 * recbuf < high, do: @deliveries, else: 1)
 
   defp note_resume(s) do
     note(s, {:resumed, %{paused_us: now() - s.paused, retained: retained(s)}})
@@ -1717,12 +1774,13 @@ defmodule Telelem.Wire.Upstream do
     %{
       role: s.role,
       armed: s.armed,
+      due: if(s.armed, do: s.left, else: 0),
       paused: s.paused != nil,
       retained: if(s.conn, do: retained(s), else: 0),
       pending: s.pending_bytes,
       partial: byte_size(s.rest),
       credit: s.credit,
-      in_flight: s.limits.window - s.credit,
+      in_flight: initial_credit(s.gate, s.limits) - s.credit,
       ssl_process_memory: ssl_memory(s.sock),
       stats: s.stats
     }
