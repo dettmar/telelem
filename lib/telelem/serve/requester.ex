@@ -179,6 +179,15 @@ defmodule Telelem.Serve.Requester do
   bound below, and no longer than the owner lives. Nothing is sent, launched or
   retried for it, and the outcome stands whatever it says.
 
+  ## The switch's ticket
+
+  If the handle has a `Telelem.Serve.Switch` ticket, `serve/3` reports for it:
+  `:output` when it sees `{:elected, _}`, and one verdict
+  (`Telelem.Route.Health.verdict/4`) when it sees the ending, before it returns. At
+  `{:fallback, :backup}` the verdict is `:failed` at once, and the ticket is spent:
+  what the backup then does is not the preferred deployment's. Reports are only sent,
+  never waited for, and change nothing about this request.
+
   ## Protocol (one request, `D = handle.deadline_ms`)
 
     * `{:fallback, :backup}`: the coordinator proved the primary's connect
@@ -291,7 +300,8 @@ defmodule Telelem.Serve.Requester do
   """
 
   alias Telelem.Handoff
-  alias Telelem.Serve.Primary
+  alias Telelem.Route.Health
+  alias Telelem.Serve.{Primary, Switch}
   alias Telelem.Serve.Primary.{Backup, Handle}
   alias Telelem.Wire.Limits
 
@@ -443,6 +453,8 @@ defmodule Telelem.Serve.Requester do
       # The prepared backup until its one launch, then its owner.
       backup: handle.backup,
       backup_owner: nil,
+      # The switch's, until its one verdict was reported.
+      ticket: handle.ticket,
       # Bytes written and not yet credited; below Limits.credit_portion/0 between writes.
       owed: 0,
       d: d,
@@ -484,6 +496,7 @@ defmodule Telelem.Serve.Requester do
         fallback(s)
 
       {@tag, ^h, {:elected, id}} ->
+        Switch.report(s.ticket, :output)
         stream(%{put_ev(s, :elected, true) | pv: %{s.pv | elected: id}})
 
       {@tag, ^h, {:data, chunk}} ->
@@ -547,7 +560,7 @@ defmodule Telelem.Serve.Requester do
   # request that already ended is never launched for, and its real ending is
   # preferred to a launch that failed because of it.
   defp fallback(s) do
-    {backup, s} = {s.backup, %{s | backup: nil}}
+    {backup, s} = {s.backup, verdict(%{s | backup: nil}, {:fallback, :backup})}
 
     with nil <- settled(s),
          {:ok, owner} <- launch_backup(backup) do
@@ -690,6 +703,7 @@ defmodule Telelem.Serve.Requester do
         s = observed(s, outcome)
 
         if why == nil and s.ev.terminal == :written do
+          s = verdict(s, s.ev.outcome)
           await_release(s)
           {:complete, s.ev, s.pv}
         else
@@ -761,10 +775,19 @@ defmodule Telelem.Serve.Requester do
     ended(put_ev(s, :cancel, :submitted), why)
   end
 
+  # Every ending but a complete one. That one reports its verdict in observe/2.
   defp ended(s, why) do
+    s = verdict(s, s.ev.outcome)
+
     if s.ev.header == :not_called,
       do: {:no_write, why, s.ev, s.pv},
       else: {:aborted, why, s.ev, s.pv}
+  end
+
+  # At most one per ticket.
+  defp verdict(s, ending) do
+    Switch.report(s.ticket, Health.verdict(ending, s.ev.upstream, now(), s.d))
+    %{s | ticket: nil}
   end
 
   defp start_error(reason) do

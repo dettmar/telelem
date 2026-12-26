@@ -71,6 +71,8 @@ defmodule Telelem.Serve.Primary.Handle do
     * `deadline_ms`: the one pinned system deadline `D`.
     * `backup`: `nil`, or the prepared `Telelem.Serve.Primary.Backup` when the
       plan has a backup. Nothing of it is started.
+    * `ticket`: the request's `Telelem.Serve.Switch` ticket, or `nil`. From here on
+      its one verdict is the caller's to report.
 
   No body, authentication input, principal or target, except inside `backup`
   (see there; not shown by `Inspect`). Success means only
@@ -78,7 +80,7 @@ defmodule Telelem.Serve.Primary.Handle do
   `owner`, never that anything was admitted, dialed or served.
   """
   @enforce_keys [:request_id, :handoff, :guard, :owner, :witness, :ref, :deadline_ms]
-  defstruct @enforce_keys ++ [backup: nil]
+  defstruct @enforce_keys ++ [backup: nil, ticket: nil]
 
   @type t :: %__MODULE__{
           request_id: String.t(),
@@ -88,7 +90,8 @@ defmodule Telelem.Serve.Primary.Handle do
           witness: pid(),
           ref: reference(),
           deadline_ms: integer(),
-          backup: Telelem.Serve.Primary.Backup.t() | nil
+          backup: Telelem.Serve.Primary.Backup.t() | nil,
+          ticket: Telelem.Serve.Switch.ticket() | nil
         }
 end
 
@@ -253,6 +256,11 @@ defmodule Telelem.Serve.Primary do
        contained. OwnerGuard has its own budget,
        `A = min(now + activation_ms, D)`.
 
+  If any step after 2 fails, the verdict `:none` is reported for the prepared
+  request's `Telelem.Serve.Switch` ticket: a failed start says nothing about a
+  deployment. A handle passes the ticket on. (A failure in step 2 is Ingress's to
+  report.)
+
   No body, authentication input, principal or target is part of the
   coordinator options, the guard's child spec (OwnerGuard sends the payload
   only in the owner's GO), any error or the returned handle.
@@ -354,7 +362,7 @@ defmodule Telelem.Serve.Primary do
   alias Telelem.{Handoff, Instance}
   alias Telelem.Receipts.{Producer, Store}
   alias Telelem.Sandbox.VerifiedTarget
-  alias Telelem.Serve.{CoordinatorStart, Ingress, Tree}
+  alias Telelem.Serve.{CoordinatorStart, Ingress, Switch, Tree}
   alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.Primary.{Backup, Config, Handle}
   alias Telelem.Serve.Tree.Pins
@@ -501,8 +509,20 @@ defmodule Telelem.Serve.Primary do
     # the request must not reach a successor. Its error comes after Ingress's.
     pinned = pin_authority(cfg)
 
-    with {:ok, %Prepared{} = p} <- prepare(cfg, auth_input, body_reader),
-         {:ok, meta} <- receipt_meta(p),
+    with {:ok, %Prepared{} = p} <- prepare(cfg, auth_input, body_reader) do
+      case started(cfg, pinned, p, roles) do
+        {:ok, handle} ->
+          {:ok, %{handle | ticket: p.ticket}}
+
+        {:error, _} = error ->
+          Switch.report(p.ticket, :none)
+          error
+      end
+    end
+  end
+
+  defp started(cfg, pinned, p, roles) do
+    with {:ok, meta} <- receipt_meta(p),
          d = p.deadline_ms,
          common = common_payload(cfg, p, d, roles),
          {:ok, payload} <-

@@ -18,6 +18,7 @@ An LLM gateway in Elixir/OTP that switches deployments only when that is safe, a
 
 - **Streaming chat completions.** `POST /v1/chat/completions` over HTTPS. The request body is passed on unchanged. The stream experiment below uses the OpenAI Python SDK 3.52.0 with a test gateway; no test uses an SDK with the built one.
 - **Safe fallback.** One route has two deployments. If the preferred one refuses the connection, the gateway can try the other, once, if it is available and there is time and capacity left. It never resends a request that may have reached an upstream.
+- **Backup during a failure.** While the preferred deployment keeps failing, new requests go to the other one. Now and then a live request tries the preferred one, and one complete answer brings traffic back. A request that failed is not repeated.
 - **Kept connections.** After a complete answer, the connections to the client and to the upstream stay open for the next request.
 - **Receipts.** Each receipt lists what the gateway did for one request: dispatches, refusals and the outcome.
 - **Route changes.** Read, plan and apply from a command line client, MCP tools or a small web page. All three change the same route, and a change based on an old revision is refused. No test runs the web page's script.
@@ -73,6 +74,7 @@ For a request that the gateway has accepted, before a stream starts:
 | --- | --- |
 | The preferred deployment refused a new connection, and the other one is available | The other deployment's answer. If that attempt fails too, a 502, 503 or 504 for the reasons below |
 | The preferred deployment refused a new connection, and there is no other to try | 502 |
+| The preferred deployment keeps failing | Each failed request gets its own answer from this table. After five failures in a row, new requests go to the other deployment. If that one refuses the connection, 502 |
 | The gateway read a complete 429 response from the upstream | 429, with `upstream_status` |
 | It read another complete response that is not an event stream with status 200 | 502, with the upstream's status in `upstream_status` |
 | It recorded a timeout | 504 |
@@ -96,6 +98,7 @@ The [contracts](docs/m2a-contracts.md) have the exact rules.
 - **Synthetic use only.** Do not use real provider keys or real data, and do not expose the gateway to a network.
 - **Small scope.** One machine, one route, two deployments of the same protocol, streaming answers only.
 - **Fixed ceilings.** At most 128 upstream attempts at once, and 1,000,000 dispatches per start. A refused connection does not count as a dispatch. When the dispatches are used up, the gateway answers 503 until it is restarted. At most 512 client connections are open at once; further clients wait. At most 128 upstream connections are kept between requests, each for up to 3 seconds.
+- **A simple rule for the backup.** It does not compare the two deployments, so traffic can stay on a backup that fails more often than the preferred one. Nothing shows yet where new requests go, except the receipts.
 - **No usage or cost figures.** Receipts always report usage as `unknown`.
 - **No license yet.** You can read the code, but no permission to reuse it has been granted.
 

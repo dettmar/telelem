@@ -68,9 +68,10 @@ defmodule Telelem.Serve.IngressTest do
   alias Telelem.Ops.{Context, FileStore, MemoryStore, Route}
   alias Telelem.Route.{Plan, Revision}
   alias Telelem.Sandbox.{Bootstrap, Id, Principal, VerifiedTarget}
-  alias Telelem.Serve.Ingress
+  alias Telelem.Serve.{Ingress, Switch}
   alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.IngressTest.{CountingStore, ScriptedClock}
+  alias Telelem.Test.Serve.SwitchLog, as: Log
 
   @moduletag :tmp_dir
   @max_body 4096
@@ -557,6 +558,95 @@ defmodule Telelem.Serve.IngressTest do
       :ok = MemoryStore.seed(mem, "local", rev1(attrs))
       c = cfg(t, context: ctx({MemoryStore, mem}), max_attempts: 2)
       assert Ingress.prepare(c, :c, reader(t, "x")) == {:error, :unsupported_attempt_policy}
+    end
+  end
+
+  ## The switch
+
+  describe "with a switch" do
+    setup t do
+      spec = %{id: :switch, start: {Switch, :start_supervisor, []}, type: :supervisor}
+      sup = start_supervised!(spec)
+      {:ok, mem} = MemoryStore.start_link()
+      :ok = MemoryStore.seed(mem, "local", rev1(max_attempts: 2, fallback_on_refusal: true))
+
+      opts = [
+        context: ctx({MemoryStore, mem}),
+        max_attempts: 2,
+        clock: {Telelem.Instance.SystemClock, nil},
+        switch: sup
+      ]
+
+      Map.merge(t, %{sup: sup, opts: opts, log: Log.start(sup)})
+    end
+
+    test "at home both targets are pinned as without it; away only the backup is", t do
+      c = cfg(t, t.opts)
+      without = %{c | switch: nil}
+      assert {:ok, plain} = Ingress.prepare(without, :c, reader(t, "x"))
+      assert plain.ticket == nil
+      assert Log.take(t.log) == []
+
+      assert {:ok, home} = Ingress.prepare(c, :c, reader(t, "x"))
+      assert {home.plan.primary, home.plan.backup, home.max_attempts} == {"a", "b", 2}
+      same = [:target, :backup_target, :revision, :max_attempts]
+      assert Map.take(home, same) == Map.take(plain, same)
+      assert home.ticket != nil
+
+      :ok = Log.put(t.sup, 1, &Log.away/1)
+      assert {:ok, away} = Ingress.prepare(c, :c, reader(t, "x"))
+      assert {away.plan.primary, away.plan.backup, away.max_attempts} == {"b", :none, 1}
+      assert %VerifiedTarget{deployment_id: "b"} = away.target
+      assert away.backup_target == nil and away.ticket != nil
+      # A prepared request is not over yet.
+      assert Log.reports(t.log) == [:choose, :choose]
+    end
+
+    test "it is asked only if both lanes are bound and the revision allows a backup", t do
+      :ok = Log.put(t.sup, 1, &Log.away/1)
+      c = cfg(t, t.opts ++ [bindings: t.make_bindings.(%{"a" => 18443})])
+      assert {:ok, %{ticket: nil, plan: %{primary: "a"}}} = Ingress.prepare(c, :c, reader(t, "x"))
+
+      one = cfg(t, Keyword.delete(t.opts, :context))
+      assert {:ok, %{ticket: nil, plan: p}} = Ingress.prepare(one, :c, reader(t, "x"))
+      assert {p.primary, p.backup} == {"a", :none}
+
+      denied = cfg(t, t.opts ++ [authenticate: fn _ -> :error end])
+      assert Ingress.prepare(denied, :c, reader(t, "x")) == {:error, :unauthenticated}
+      assert Log.take(t.log) == []
+    end
+
+    test "whatever fails after its answer is one verdict of none, which ends a trial", t do
+      for {why, over, body} <- [
+            {:body_too_large, [], fn _, _ -> {:ok, :binary.copy("x", @max_body + 1)} end},
+            {:body_too_large, [], fn _, _ -> {:error, :too_large} end},
+            {:body_timeout, [], fn _, _ -> {:error, :timeout} end},
+            {:body_unavailable, [], fn _, _ -> exit(:closed) end},
+            {:gateway_id_unavailable, [new_gateway_id: fn -> raise "x" end], reader(t, "x")}
+          ] do
+        c = cfg(t, t.opts ++ over)
+        :ok = Log.put(t.sup, 1, &(&1 |> Log.away() |> Log.trial_due()))
+        due = Log.health(t.sup).due
+        assert Ingress.prepare(c, :c, body) == {:error, why}
+        assert [{:choose, {:trial, _} = trial}, {trial, :none}] = Log.take(t.log)
+        # Over, with no effect on the time of the next one.
+        assert %{trial: nil, due: ^due, on: :backup} = Log.health(t.sup)
+      end
+    end
+
+    test "it needs the system clock and a real switch", t do
+      base = cfg(t, t.opts) |> Map.from_struct()
+      {:ok, bare} = Supervisor.start_link([], strategy: :one_for_one)
+
+      for bad <- [
+            %{base | switch: bare},
+            %{base | switch: :name},
+            %{base | clock: {ManualClock, t.clock}}
+          ],
+          do: assert(Ingress.config(bad) == {:error, {:invalid, :switch}})
+
+      tampered = %{cfg(t, t.opts) | clock: {ManualClock, t.clock}}
+      assert Ingress.prepare(tampered, :c, reader(t, "x")) == {:error, :invalid_config}
     end
   end
 

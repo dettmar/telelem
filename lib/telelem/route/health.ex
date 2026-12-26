@@ -1,8 +1,8 @@
 defmodule Telelem.Route.Health do
   @moduledoc """
   Pure rule that chooses between a route's preferred deployment and its backup
-  while the preferred one keeps failing. **Not connected:** nothing in the
-  serving path calls it yet.
+  while the preferred one keeps failing. `Telelem.Serve.Switch` holds the state
+  and is what the serving path asks.
 
       new(now_ms) -> state
       choose(state, now_ms, deadline_ms) -> {:preferred | :backup, ticket, state}

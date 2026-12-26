@@ -91,6 +91,9 @@ defmodule RouteStore.UpstreamErrorTest do
   a completed answer only with its `[DONE]` and its whole body, as with `stop`. An unknown
   reason is not one. Reasoning starts the response, as text does.
 
+  Each request starts with the switch cleared, so that many failures in a row do not move
+  the later ones to the backup (`route_switch_test.exs` is about that).
+
   Not covered: the real SDK, a client socket.
 
       scripts/mix test test/route_store/upstream_error_test.exs
@@ -105,6 +108,7 @@ defmodule RouteStore.UpstreamErrorTest do
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
   alias Telelem.Serve.HTTP
+  alias Telelem.Test.Serve.SwitchLog
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -490,6 +494,7 @@ defmodule RouteStore.UpstreamErrorTest do
   # byte.
   defp chat!(c, body) do
     test = self()
+    :ok = SwitchLog.put(c.switch, 1, &SwitchLog.home/1)
 
     conn =
       Task.async(fn ->

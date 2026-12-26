@@ -17,7 +17,7 @@ defmodule Telelem.Serve.Ingress.Config do
     :new_gateway_id
   ]
   @derive {Inspect, only: [:route_id, :max_attempts, :deadline_ceiling_ms, :max_body_bytes]}
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [switch: nil]
 
   @type t :: %__MODULE__{
           authenticate: (term() -> term()),
@@ -28,13 +28,15 @@ defmodule Telelem.Serve.Ingress.Config do
           deadline_ceiling_ms: pos_integer(),
           max_body_bytes: pos_integer(),
           clock: {module(), term()},
-          new_gateway_id: (-> String.t())
+          new_gateway_id: (-> String.t()),
+          switch: pid() | nil
         }
 end
 
 defmodule Telelem.Serve.Ingress.Prepared do
   @moduledoc """
-  One prepared request: plain immutable data, no PIDs, sockets or callbacks.
+  One prepared request: plain immutable data, no sockets or callbacks, and no
+  PIDs but the one in `ticket`.
 
     * `gateway_id` — opaque, gateway-generated (§2); never caller-supplied.
     * `tenant_id`, `subject_id`, `mode` — from the authenticated principal.
@@ -53,6 +55,8 @@ defmodule Telelem.Serve.Ingress.Prepared do
       `min(t0 + ceiling, plan.absolute_deadline_ms)`. The runtime must recheck
       it (and the pinned authority) before dispatch.
     * `body` — the bounded request body, uninspected.
+    * `ticket` — from `Telelem.Serve.Switch`, or `nil`. Whoever ends this
+      request reports its one verdict for it.
 
   `Inspect` never shows `body`. Nothing here is a receipt, an admission grant
   or a dispatch.
@@ -73,7 +77,7 @@ defmodule Telelem.Serve.Ingress.Prepared do
     :body
   ]
   @derive {Inspect, except: [:body]}
-  defstruct @enforce_keys ++ [backup_target: nil]
+  defstruct @enforce_keys ++ [backup_target: nil, ticket: nil]
 
   @type t :: %__MODULE__{
           gateway_id: String.t(),
@@ -88,7 +92,8 @@ defmodule Telelem.Serve.Ingress.Prepared do
           max_attempts: 1 | 2,
           accepted_at_ms: integer(),
           deadline_ms: integer(),
-          body: binary()
+          body: binary(),
+          ticket: Telelem.Serve.Switch.ticket() | nil
         }
 end
 
@@ -151,15 +156,20 @@ defmodule Telelem.Serve.Ingress do
       (`:unsupported_attempt_policy`), never silently downgraded. The two mixed
       forms are always refused.
    6. Eligibility = the revision's deployments that `Telelem.Sandbox.resolve/3`
-      binds for this principal. `Telelem.Route.Selector.select/3` runs once,
-      with `t0`. The primary target, and the backup target if the plan has a
+      binds for this principal. With a `:switch`, a revision that allows a
+      backup and both lanes bound, `Telelem.Serve.Switch.choose/3` is asked once.
+      If it says `:backup`, only that lane stays eligible: the request goes
+      straight to it, with no second deployment behind it. Else nothing changes.
+      `Telelem.Route.Selector.select/3` runs once, with `t0`. The primary target, and the backup target if the plan has a
       backup, are resolved again (they must verify) and pinned together. An
       accepted two-attempt revision with only one bound lane gives a plan with
       no backup: one attempt, no fallback.
    7. The bounded body reader runs once with `(max_body_bytes, remaining_ms)`.
    8. The gateway ID is generated.
    9. The pinned deadline is checked once more; only then is `Prepared`
-      returned.
+      returned, with the switch's ticket. If anything after the switch's answer
+      fails, the verdict `:none` is reported for that ticket here: a body that is
+      too large or never arrives says nothing about a deployment.
 
   The deadline is rechecked after steps 2, 4, 6, 7 and 8, against the clock.
   Crossing it gives `{:error, {:deadline_exceeded, stage}}` with `stage` in
@@ -234,6 +244,7 @@ defmodule Telelem.Serve.Ingress do
   alias Telelem.Sandbox
   alias Telelem.Sandbox.{Bindings, Id, Principal}
   alias Telelem.Serve.Ingress.{Config, Prepared}
+  alias Telelem.Serve.Switch
 
   @revision_fields [
     :route_id,
@@ -297,7 +308,9 @@ defmodule Telelem.Serve.Ingress do
 
   Optional: `:new_gateway_id` (0-arity fun returning an ID; default 16 random
   bytes, URL-safe base64 without padding). It is trusted gateway code, never
-  request data.
+  request data. `:switch` (default none), the pid of a live local supervisor from
+  `Telelem.Serve.Switch.start_supervisor/1`, for this tenant and route only. It
+  needs `Telelem.Instance.SystemClock` as the clock, which is the switch's own.
 
   A `:serving` context is `{:error, {:unsupported, :serving}}`: this slice has
   no serving resolver (`Telelem.Sandbox.resolve/3` denies serving principals).
@@ -315,7 +328,8 @@ defmodule Telelem.Serve.Ingress do
       :deadline_ceiling_ms,
       :max_body_bytes,
       :clock,
-      :new_gateway_id
+      :new_gateway_id,
+      :switch
     ]
 
     with :ok <- only_keys(opts, known),
@@ -328,7 +342,8 @@ defmodule Telelem.Serve.Ingress do
          {:ok, ceiling} <- req(opts, :deadline_ceiling_ms, &in_range?(&1, @max_ceiling_ms)),
          {:ok, max_body} <- req(opts, :max_body_bytes, &in_range?(&1, @max_body_limit)),
          {:ok, clock} <- req(opts, :clock, &clock?/1),
-         {:ok, new_id} <- opt(opts, :new_gateway_id, &is_function(&1, 0), &random_id/0) do
+         {:ok, new_id} <- opt(opts, :new_gateway_id, &is_function(&1, 0), &random_id/0),
+         {:ok, switch} <- opt(opts, :switch, &switch?(&1, clock), nil) do
       {:ok,
        %Config{
          authenticate: auth,
@@ -339,7 +354,8 @@ defmodule Telelem.Serve.Ingress do
          deadline_ceiling_ms: ceiling,
          max_body_bytes: max_body,
          clock: clock,
-         new_gateway_id: new_id
+         new_gateway_id: new_id,
+         switch: switch
        }}
     end
   end
@@ -394,7 +410,22 @@ defmodule Telelem.Serve.Ingress do
          {:ok, revision} <- fetch_revision(cfg, principal),
          :ok <- in_time(cfg, ceiling_deadline, :route),
          :ok <- attempt_policy(cfg, revision),
-         {:ok, plan, target, backup_target} <- select(cfg, principal, revision, t0),
+         {:ok, eligible} <- eligible(cfg, principal, revision) do
+      route_deadline = min(ceiling_deadline, t0 + revision.deadline_ms)
+      {eligible, ticket} = switched(cfg, revision, eligible, route_deadline)
+      pinned = {principal, revision, eligible}
+
+      with {:error, _} = error <- prepared(cfg, pinned, ticket, body_reader, t0) do
+        Switch.report(ticket, :none)
+        error
+      end
+    end
+  end
+
+  defp prepared(cfg, {principal, revision, eligible}, ticket, body_reader, t0) do
+    ceiling_deadline = t0 + cfg.deadline_ceiling_ms
+
+    with {:ok, plan, target, backup_target} <- select(cfg, principal, revision, eligible, t0),
          deadline = min(ceiling_deadline, plan.absolute_deadline_ms),
          :ok <- in_time(cfg, deadline, :select),
          {:ok, body} <- read_body(cfg, body_reader, deadline),
@@ -415,7 +446,8 @@ defmodule Telelem.Serve.Ingress do
          max_attempts: plan.max_attempts,
          accepted_at_ms: t0,
          deadline_ms: deadline,
-         body: body
+         body: body,
+         ticket: ticket
        }}
     end
   end
@@ -514,9 +546,24 @@ defmodule Telelem.Serve.Ingress do
     end
   end
 
-  defp select(cfg, principal, revision, t0) do
-    with {:ok, eligible} <- eligible(cfg, principal, revision),
-         {:ok, %Plan{} = plan} <- selected(Selector.select(revision, eligible, t0)),
+  # The lanes this request may use, and its ticket. The switch is asked only if it
+  # has a choice.
+  defp switched(%Config{switch: sup}, %Revision{max_attempts: 2} = r, eligible, deadline)
+       when is_pid(sup) do
+    with [other] <- r.deployments -- [r.preferred],
+         true <- Enum.all?(r.deployments, &MapSet.member?(eligible, &1)),
+         {:backup, ticket} <- Switch.choose(sup, r.rev, deadline) do
+      {MapSet.new([other]), ticket}
+    else
+      {:preferred, ticket} -> {eligible, ticket}
+      _ -> {eligible, nil}
+    end
+  end
+
+  defp switched(_cfg, _revision, eligible, _deadline), do: {eligible, nil}
+
+  defp select(cfg, principal, revision, eligible, t0) do
+    with {:ok, %Plan{} = plan} <- selected(Selector.select(revision, eligible, t0)),
          :ok <- plan_budget(cfg, plan),
          {:ok, target} <- Sandbox.resolve(principal, cfg.bindings, plan.primary),
          {:ok, backup_target} <- backup_target(cfg, principal, plan) do
@@ -548,7 +595,7 @@ defmodule Telelem.Serve.Ingress do
       case Sandbox.resolve(principal, cfg.bindings, id) do
         {:ok, _target} -> {:cont, {:ok, MapSet.put(acc, id)}}
         {:denied, d} when d in [:no_binding, :target_unverified] -> {:cont, {:ok, acc}}
-        {:denied, d} -> {:halt, {:denied, d}}
+        {:denied, d} -> {:halt, {:error, {:target_denied, d}}}
       end
     end)
   end
@@ -623,7 +670,8 @@ defmodule Telelem.Serve.Ingress do
       Revision.id?(c.route_id) and c.max_attempts in [1, 2] and
       in_range?(c.deadline_ceiling_ms, @max_ceiling_ms) and
       in_range?(c.max_body_bytes, @max_body_limit) and clock?(c.clock) and
-      is_function(c.new_gateway_id, 0)
+      is_function(c.new_gateway_id, 0) and
+      (c.switch == nil or (is_pid(c.switch) and system_clock?(c.clock)))
   end
 
   defp context_ok(%Context{mode: :sandbox, store: {mod, _arg}, revisions: Revision})
@@ -641,6 +689,13 @@ defmodule Telelem.Serve.Ingress do
     do: Code.ensure_loaded?(mod) and function_exported?(mod, :now, 1)
 
   defp clock?(_), do: false
+
+  defp switch?(nil, _clock), do: true
+
+  defp switch?(sup, clock),
+    do: system_clock?(clock) and contained(fn -> Switch.supervisor?(sup) end) == {:returned, true}
+
+  defp system_clock?({mod, _arg}), do: mod == Telelem.Instance.SystemClock
 
   defp in_range?(n, max), do: is_integer(n) and n > 0 and n <= max
 

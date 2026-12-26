@@ -148,6 +148,7 @@ defmodule Telelem.Serve.FallbackTest do
     # it was valid. `upstream_reuse_test.exs` shows its effect.
     send(c.r, :serve)
     assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, _, _}}, @io
+    refusal_reported!()
   end
 
   # ── the backup serves ───────────────────────────────────────────────────
@@ -292,6 +293,7 @@ defmodule Telelem.Serve.FallbackTest do
 
     assert_receive {:result, r, {:no_write, {:outcome, {:failed, :authority_down}}, ev, _}}, @t
     assert r == c.r and ev.cancel == :not_submitted and ev.exposure == :none
+    refusal_reported!()
     # Only the primary's launch; no cancel.
     assert [{OwnerGuard, :start}] = calls(c.tr, c.r)
 
@@ -314,6 +316,7 @@ defmodule Telelem.Serve.FallbackTest do
                    act + @t
 
     assert r == c.r and ev.cancel == :not_submitted
+    refusal_reported!()
     # The launch itself was entered, and nothing waited beyond its limit but
     # scheduling.
     assert now() - t0 < act + @t
@@ -329,6 +332,7 @@ defmodule Telelem.Serve.FallbackTest do
 
     assert_receive {:result, r, {:no_write, {:fallback, why}, ev, _} = res}, @t
     assert r == c.r and ev.cancel == :submitted and ev.exposure == :none
+    refusal_reported!()
     # The backup's body, target and the auth input end with the requester's call.
     for x <- [@auth, @body, "127.0.0.1"], do: refute(contains?(res, x))
     # The launcher and the witness both act at the limit.
@@ -369,6 +373,7 @@ defmodule Telelem.Serve.FallbackTest do
     send(c.r, :serve)
     assert_receive {:result, r, {:no_write, {:fallback, :not_prepared}, ev, _}}, @t
     assert r == c.r and ev.cancel == :submitted and ev.exposure == :none
+    refusal_reported!()
     assert [{OwnerGuard, :start}, {Handoff, :submit_cancel}] = calls(c.tr, c.r)
   end
 
@@ -377,6 +382,7 @@ defmodule Telelem.Serve.FallbackTest do
     send(c.r, :serve)
     assert_receive {:result, r, {:no_write, {:fallback, :unconfirmed}, ev, _}}, @t
     assert r == c.r and ev.cancel == :submitted and ev.exposure == :possible
+    refusal_reported!()
   end
 
   # ── authority successor ─────────────────────────────────────────────────
@@ -596,13 +602,21 @@ defmodule Telelem.Serve.FallbackTest do
       {:ok, handle} = Primary.start(cfg, @auth, &body/2)
       send(test, {:handle, handle})
       receive do: (:serve -> :ok)
-      Requester.serve(change.(handle), {Writer, %{test: test, client: :here}})
+      # The ticket names the test process, which so gets what a switch would.
+      handle = %{change.(handle) | ticket: {test, 1, :ticket}}
+      Requester.serve(handle, {Writer, %{test: test, client: :here}})
     end)
 
     assert_receive {:handle, handle}, @t
     h = handle.handoff
     await_mail!(r, &match?({:telelem_handoff, ^h, {:fallback, :backup}}, &1), @io)
     %{r: r, tr: tr, handle: handle, hmon: Process.monitor(h)}
+  end
+
+  # A proved refusal is the one verdict, whatever happens then.
+  defp refusal_reported! do
+    assert_received {:"$gen_cast", {:report, 1, :ticket, :failed}}
+    refute_received {:"$gen_cast", _}
   end
 
   defp kill_authority!(ctx, c) do
