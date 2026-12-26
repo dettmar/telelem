@@ -537,15 +537,14 @@ defmodule Telelem.Serve.PrimaryTest do
 
   test "a start that fails after Ingress is one verdict of none for the switch's ticket; a handle passes it on",
        ctx do
-    spec = %{id: :switch, start: {Switch, :start_supervisor, []}, type: :supervisor}
-    sup = start_supervised!(spec)
-    log = SwitchLog.start(sup)
+    switch = start_supervised!({Switch, []})
+    log = SwitchLog.start(switch)
     fields = rev1() |> Map.from_struct() |> Map.delete(:digest)
     rev = Revision.new!(%{fields | fallback_on_refusal: true, max_attempts: 2})
     routes = start_supervised!(MemoryStore, id: :two_attempt_routes)
     :ok = MemoryStore.seed(routes, @tenant, rev)
     context = %Context{mode: :sandbox, store: {MemoryStore, routes}, revisions: Revision}
-    extra = [context: context, max_attempts: 2, switch: sup]
+    extra = [context: context, max_attempts: 2, switch: switch]
     {:ok, ingress} = Ingress.config(ingress_opts(ctx, extra))
 
     small = [ingress: ingress, limits: Limits.new(max_request_body: 8)]

@@ -1,31 +1,41 @@
 defmodule Telelem.Test.Serve.SwitchLog do
   @moduledoc """
-  What a `Telelem.Serve.Switch` answered and was told, seen from outside: the messages of
-  its process, by an isolated `:trace` session. Also puts it into a given state, so
-  that a test need not wait 60 s for a trial.
+  What a `Telelem.Serve.Switch` answered and was told: the calls of `choose/3` and
+  `report/2` in any process, by an isolated `:trace` session. Also puts its rule into a
+  given state, so that a test need not wait 60 s for a trial.
+
+  A switch is named by its owner's pid or by its table. Nothing here asks the owner.
   """
   import ExUnit.Assertions
 
   alias Telelem.Route.Health
   alias Telelem.Serve.Switch
 
-  @doc "Starts the log of the switch that `sup` has now. The calling test gets the trace."
-  def start(sup) do
-    pid = Switch.current(sup)
-    session = :trace.session_create(:switch_log, self(), [])
+  @doc "Starts the log of one switch, for the calling test."
+  def start(switch) do
+    # A process of its own, since a tracer's own calls are not traced.
+    collector = spawn_link(fn -> collect([]) end)
+    session = :trace.session_create(:switch_log, collector, [])
     ExUnit.Callbacks.on_exit(fn -> :trace.session_destroy(session) end)
-    1 = :trace.process(session, pid, true, [:receive, :send])
-    {session, pid}
+    {:module, _} = Code.ensure_loaded(Switch)
+    returned = [{:_, [], [{:return_trace}]}]
+    1 = :trace.function(session, {Switch, :choose, 3}, returned, [])
+    1 = :trace.function(session, {Switch, :report, 2}, true, [])
+    :trace.process(session, :all, true, [:call, :strict_monotonic_timestamp])
+    {session, collector, table(switch)}
   end
 
   @doc """
-  Since the last call, in order: `{:choose, ticket}` for each choice it made, with the
-  rule's own ticket, and `{ticket, what}` for each report.
+  Since the last call, in order: `{:choose, ticket}` for each choice, with the rule's own
+  ticket, and `{ticket, what}` for each report.
   """
-  def take({session, pid}) do
-    ref = :trace.delivered(session, pid)
-    assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
-    drain(pid)
+  def take({session, collector, table}) do
+    ref = :trace.delivered(session, :all)
+    assert_receive {:trace_delivered, :all, ^ref}, 5_000
+    send(collector, {:take, self(), ref})
+    assert_receive {^ref, calls}, 5_000
+    {log, _} = calls |> Enum.sort() |> Enum.flat_map_reduce(%{}, &entry(&1, &2, table))
+    log
   end
 
   @doc "`take/1` without the tickets."
@@ -33,32 +43,59 @@ defmodule Telelem.Test.Serve.SwitchLog do
     for {x, y} <- take(log), do: if(x == :choose, do: :choose, else: y)
   end
 
-  defp drain(pid) do
+  defp collect(calls) do
     receive do
-      {:trace, ^pid, :send, {_, {to, ticket}}, _} when to in [:preferred, :backup] ->
-        [{:choose, ticket} | drain(pid)]
+      {:trace_ts, pid, :call, {Switch, name, args}, at} ->
+        collect([{at, pid, name, args} | calls])
 
-      {:trace, ^pid, :receive, {:"$gen_cast", {:report, _rev, ticket, what}}} ->
-        [{ticket, what} | drain(pid)]
+      {:trace_ts, pid, :return_from, _, result, at} ->
+        collect([{at, pid, :chose, result} | calls])
 
-      {:trace, ^pid, :receive, _} ->
-        drain(pid)
-
-      {:trace, ^pid, :send, _, _} ->
-        drain(pid)
-    after
-      0 -> []
+      {:take, from, ref} ->
+        send(from, {ref, calls})
+        collect([])
     end
   end
 
-  @doc "The rule's state, once everything sent to the switch before was handled."
-  def health(sup), do: :sys.get_state(Switch.current(sup)).health
+  # `asked`: the table that each process is asking.
+  defp entry({_, pid, :choose, [table | _]}, asked, _), do: {[], Map.put(asked, pid, table)}
 
-  @doc "Changes the rule's state, as that of revision `rev`."
-  def put(sup, rev, fun) do
-    :sys.replace_state(Switch.current(sup), &%{&1 | rev: rev, health: fun.(&1.health)})
-    :ok
+  defp entry({_, pid, :chose, {_to, ticket}}, asked, table) do
+    if asked[pid] == table,
+      do: {[{:choose, ticket && elem(ticket, 2)}], asked},
+      else: {[], asked}
   end
+
+  defp entry({_, _, :report, [{table, _, ticket}, what]}, asked, table),
+    do: {[{ticket, what}], asked}
+
+  defp entry(_, asked, _), do: {[], asked}
+
+  @doc "The rule's state."
+  def health(switch) do
+    [{:state, _, _, health}] = :ets.lookup(table(switch), :state)
+    health
+  end
+
+  @doc "Changes the rule's state, as that of revision `rev`, also while requests run."
+  def put(switch, rev, fun) do
+    table = table(switch)
+    [{:state, version, _, health}] = :ets.lookup(table, :state)
+    row = {:state, version + 1, rev, fun.(health)}
+
+    case :ets.select_replace(table, [{{:state, version, :_, :_}, [], [{:const, row}]}]) do
+      1 -> :ok
+      0 -> put(table, rev, fun)
+    end
+  end
+
+  @doc "The table of an owner, also of a suspended one."
+  def table(pid) when is_pid(pid) do
+    [table] = for t <- :ets.all(), :ets.info(t, :owner) == pid, do: t
+    table
+  end
+
+  def table(table), do: table
 
   @doc "At home, with everything cleared."
   def home(_health \\ nil), do: Health.new(now())

@@ -29,14 +29,13 @@ defmodule Telelem.Serve.Ingress.Config do
           max_body_bytes: pos_integer(),
           clock: {module(), term()},
           new_gateway_id: (-> String.t()),
-          switch: pid() | nil
+          switch: Telelem.Serve.Switch.table() | nil
         }
 end
 
 defmodule Telelem.Serve.Ingress.Prepared do
   @moduledoc """
-  One prepared request: plain immutable data, no sockets or callbacks, and no
-  PIDs but the one in `ticket`.
+  One prepared request: plain immutable data, no PIDs, sockets or callbacks.
 
     * `gateway_id` — opaque, gateway-generated (§2); never caller-supplied.
     * `tenant_id`, `subject_id`, `mode` — from the authenticated principal.
@@ -308,9 +307,10 @@ defmodule Telelem.Serve.Ingress do
 
   Optional: `:new_gateway_id` (0-arity fun returning an ID; default 16 random
   bytes, URL-safe base64 without padding). It is trusted gateway code, never
-  request data. `:switch` (default none), the pid of a live local supervisor from
-  `Telelem.Serve.Switch.start_supervisor/1`, for this tenant and route only. It
-  needs `Telelem.Instance.SystemClock` as the clock, which is the switch's own.
+  request data. `:switch` (default none), the pid of a live local
+  `Telelem.Serve.Switch`, for this tenant and route only. Its table is read here,
+  once; no request talks to that process. It needs `Telelem.Instance.SystemClock` as
+  the clock, which is the switch's own.
 
   A `:serving` context is `{:error, {:unsupported, :serving}}`: this slice has
   no serving resolver (`Telelem.Sandbox.resolve/3` denies serving principals).
@@ -343,7 +343,7 @@ defmodule Telelem.Serve.Ingress do
          {:ok, max_body} <- req(opts, :max_body_bytes, &in_range?(&1, @max_body_limit)),
          {:ok, clock} <- req(opts, :clock, &clock?/1),
          {:ok, new_id} <- opt(opts, :new_gateway_id, &is_function(&1, 0), &random_id/0),
-         {:ok, switch} <- opt(opts, :switch, &switch?(&1, clock), nil) do
+         {:ok, switch} <- switch(opts[:switch], clock) do
       {:ok,
        %Config{
          authenticate: auth,
@@ -548,11 +548,11 @@ defmodule Telelem.Serve.Ingress do
 
   # The lanes this request may use, and its ticket. The switch is asked only if it
   # has a choice.
-  defp switched(%Config{switch: sup}, %Revision{max_attempts: 2} = r, eligible, deadline)
-       when is_pid(sup) do
+  defp switched(%Config{switch: table}, %Revision{max_attempts: 2} = r, eligible, deadline)
+       when table != nil do
     with [other] <- r.deployments -- [r.preferred],
          true <- Enum.all?(r.deployments, &MapSet.member?(eligible, &1)),
-         {:backup, ticket} <- Switch.choose(sup, r.rev, deadline) do
+         {:backup, ticket} <- Switch.choose(table, r.rev, deadline) do
       {MapSet.new([other]), ticket}
     else
       {:preferred, ticket} -> {eligible, ticket}
@@ -671,7 +671,7 @@ defmodule Telelem.Serve.Ingress do
       in_range?(c.deadline_ceiling_ms, @max_ceiling_ms) and
       in_range?(c.max_body_bytes, @max_body_limit) and clock?(c.clock) and
       is_function(c.new_gateway_id, 0) and
-      (c.switch == nil or (is_pid(c.switch) and system_clock?(c.clock)))
+      (c.switch == nil or (is_reference(c.switch) and system_clock?(c.clock)))
   end
 
   defp context_ok(%Context{mode: :sandbox, store: {mod, _arg}, revisions: Revision})
@@ -690,10 +690,16 @@ defmodule Telelem.Serve.Ingress do
 
   defp clock?(_), do: false
 
-  defp switch?(nil, _clock), do: true
+  defp switch(nil, _clock), do: {:ok, nil}
 
-  defp switch?(sup, clock),
-    do: system_clock?(clock) and contained(fn -> Switch.supervisor?(sup) end) == {:returned, true}
+  defp switch(pid, clock) do
+    with true <- system_clock?(clock),
+         {:returned, table} when table != nil <- contained(fn -> Switch.table(pid) end) do
+      {:ok, table}
+    else
+      _ -> {:error, {:invalid, :switch}}
+    end
+  end
 
   defp system_clock?({mod, _arg}), do: mod == Telelem.Instance.SystemClock
 

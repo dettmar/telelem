@@ -565,8 +565,7 @@ defmodule Telelem.Serve.IngressTest do
 
   describe "with a switch" do
     setup t do
-      spec = %{id: :switch, start: {Switch, :start_supervisor, []}, type: :supervisor}
-      sup = start_supervised!(spec)
+      switch = start_supervised!({Switch, []})
       {:ok, mem} = MemoryStore.start_link()
       :ok = MemoryStore.seed(mem, "local", rev1(max_attempts: 2, fallback_on_refusal: true))
 
@@ -574,10 +573,10 @@ defmodule Telelem.Serve.IngressTest do
         context: ctx({MemoryStore, mem}),
         max_attempts: 2,
         clock: {Telelem.Instance.SystemClock, nil},
-        switch: sup
+        switch: switch
       ]
 
-      Map.merge(t, %{sup: sup, opts: opts, log: Log.start(sup)})
+      Map.merge(t, %{switch: switch, opts: opts, log: Log.start(switch)})
     end
 
     test "at home both targets are pinned as without it; away only the backup is", t do
@@ -593,7 +592,7 @@ defmodule Telelem.Serve.IngressTest do
       assert Map.take(home, same) == Map.take(plain, same)
       assert home.ticket != nil
 
-      :ok = Log.put(t.sup, 1, &Log.away/1)
+      :ok = Log.put(t.switch, 1, &Log.away/1)
       assert {:ok, away} = Ingress.prepare(c, :c, reader(t, "x"))
       assert {away.plan.primary, away.plan.backup, away.max_attempts} == {"b", :none, 1}
       assert %VerifiedTarget{deployment_id: "b"} = away.target
@@ -603,7 +602,7 @@ defmodule Telelem.Serve.IngressTest do
     end
 
     test "it is asked only if both lanes are bound and the revision allows a backup", t do
-      :ok = Log.put(t.sup, 1, &Log.away/1)
+      :ok = Log.put(t.switch, 1, &Log.away/1)
       c = cfg(t, t.opts ++ [bindings: t.make_bindings.(%{"a" => 18443})])
       assert {:ok, %{ticket: nil, plan: %{primary: "a"}}} = Ingress.prepare(c, :c, reader(t, "x"))
 
@@ -625,17 +624,38 @@ defmodule Telelem.Serve.IngressTest do
             {:gateway_id_unavailable, [new_gateway_id: fn -> raise "x" end], reader(t, "x")}
           ] do
         c = cfg(t, t.opts ++ over)
-        :ok = Log.put(t.sup, 1, &(&1 |> Log.away() |> Log.trial_due()))
-        due = Log.health(t.sup).due
+        :ok = Log.put(t.switch, 1, &(&1 |> Log.away() |> Log.trial_due()))
+        due = Log.health(t.switch).due
         assert Ingress.prepare(c, :c, body) == {:error, why}
         assert [{:choose, {:trial, _} = trial}, {trial, :none}] = Log.take(t.log)
         # Over, with no effect on the time of the next one.
-        assert %{trial: nil, due: ^due, on: :backup} = Log.health(t.sup)
+        assert %{trial: nil, due: ^due, on: :backup} = Log.health(t.switch)
       end
     end
 
+    test "a stuck switch costs nothing: with 95 ms in all, the request is prepared as before",
+         t do
+      {:ok, mem} = MemoryStore.start_link()
+      rev = rev1(max_attempts: 2, fallback_on_refusal: true, deadline_ms: 95)
+      :ok = MemoryStore.seed(mem, "local", rev)
+      c = cfg(t, Keyword.put(t.opts, :context, ctx({MemoryStore, mem})))
+      true = :erlang.suspend_process(t.switch)
+
+      # Also still by the rule: it needs nothing from that process.
+      for {state, lane} <- [{&Log.home/1, "a"}, {&Log.away/1, "b"}], _ <- 1..5 do
+        :ok = Log.put(t.switch, 1, state)
+        assert {:ok, p} = Ingress.prepare(c, :c, reader(t, "x"))
+        assert p.plan.primary == lane and p.ticket != nil
+        assert_received {:read_body, _, remaining}
+        assert remaining > 45
+      end
+
+      assert Process.info(t.switch, :message_queue_len) == {:message_queue_len, 0}
+      true = :erlang.resume_process(t.switch)
+    end
+
     test "it needs the system clock and a real switch", t do
-      base = cfg(t, t.opts) |> Map.from_struct()
+      base = cfg(t, t.opts) |> Map.from_struct() |> Map.put(:switch, t.switch)
       {:ok, bare} = Supervisor.start_link([], strategy: :one_for_one)
 
       for bad <- [

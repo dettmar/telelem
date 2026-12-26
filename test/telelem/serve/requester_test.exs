@@ -96,6 +96,7 @@ defmodule Telelem.Serve.RequesterTest do
   alias Telelem.Serve.{Ingress, Primary, Requester, Tree}
   alias Telelem.Serve.Primary.Handle
   alias Telelem.Serve.RequesterTest.{HeaderOneWriter, Writer}
+  alias Telelem.Test.Serve.SwitchLog
   alias Telelem.Wire.Limits
 
   @moduletag :tmp_dir
@@ -893,7 +894,7 @@ defmodule Telelem.Serve.RequesterTest do
     assert pv.writer.secret == wm
   end
 
-  # The ticket names the test process, which so gets what a switch would.
+  # The ticket names no real table: only what is reported counts here.
   test "with a switch's ticket: the first output, then exactly one verdict, for every way to end",
        ctx do
     ended = fn c, code ->
@@ -940,6 +941,7 @@ defmodule Telelem.Serve.RequesterTest do
     end
 
     kill = fn c -> Process.exit(c.h, :kill) end
+    log = SwitchLog.start(table = make_ref())
     nothing = fn _ -> :ok end
 
     for {name, d_ms, handle_d, steps, want} <- [
@@ -955,21 +957,13 @@ defmodule Telelem.Serve.RequesterTest do
           {:expired, 100, 0, [nothing], [:none]}
         ] do
       c = start!(ctx, d_ms, handle_d: handle_d)
-      c = put_in(c.handle.ticket, {self(), 1, :ticket})
+      c = put_in(c.handle.ticket, {table, 1, :ticket})
       serve!(c, writer(self(), true))
       for step <- steps, do: step.(c)
       assert_receive {:result, _, _}, @t
-      assert {name, reports()} == {name, want}
+      assert {name, SwitchLog.reports(log)} == {name, want}
       Process.exit(c.att, :kill)
       await_no_live_grant!(ctx.auth)
-    end
-  end
-
-  defp reports do
-    receive do
-      {:"$gen_cast", {:report, 1, :ticket, what}} -> [what | reports()]
-    after
-      0 -> []
     end
   end
 

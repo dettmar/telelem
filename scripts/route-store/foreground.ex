@@ -334,14 +334,14 @@ defmodule RouteStore.Foreground.Composition do
   #   2. that instance's handle (two calls, 5000 ms each);
   #   3. a bounded Telelem.Receipts.Store (mode :sandbox, @receipt_limits);
   #   4. a Telelem.Wire.Holder under its own supervisor (Holder.start_supervisor/1), which
-  #      keeps upstream connections between requests, then a Telelem.Serve.Switch under
-  #      its own (Switch.start_supervisor/1), which sends new requests to the backup while
-  #      the preferred deployment keeps failing, then a Telelem.Serve.Tree root;
+  #      keeps upstream connections between requests, then a Telelem.Serve.Switch,
+  #      which sends new requests to the backup while the preferred deployment keeps
+  #      failing, then a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
-  #      step-0 callback, the switch's supervisor and max_attempts: 2 (a route revision
-  #      with two attempts and fallback_on_refusal gets one backup, only after a proved
-  #      connect refusal; a one-attempt revision gets none); Primary.config/1 over that instance handle and
+  #      step-0 callback, the switch and max_attempts: 2 (a route revision with two
+  #      attempts and fallback_on_refusal gets one backup, only after a proved connect
+  #      refusal; a one-attempt revision gets none); Primary.config/1 over that instance handle and
   #      the exact receipts store, tree root and holder supervisor (it resolves the tree
   #      pins once and the canonical producer); the result must name exactly those;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
@@ -363,9 +363,10 @@ defmodule RouteStore.Foreground.Composition do
   # or reselected: the tree allows zero restarts, the store has no supervisor.
   #
   # The holder and the switch are the exceptions: they have no monitor, and losing one is
-  # no loss here. Its supervisor restarts it, at most 3 times within 60 seconds. After that
-  # this VM opens a new upstream connection for every attempt, or sends every request to
-  # the preferred deployment first, and no event says so.
+  # no loss here, and no event says so. The holder's supervisor restarts it, at most 3 times
+  # within 60 seconds; after that this VM opens a new upstream connection for every attempt.
+  # Nothing restarts the switch, which only owns a table that the requests use themselves:
+  # without it every request goes to the preferred deployment first.
   #
   # Authority loss: the instance starts a successor, and nothing here acts on it. Every
   # request pins the authority that is current when it enters, before its body is read,
@@ -376,13 +377,13 @@ defmodule RouteStore.Foreground.Composition do
   # exit beyond the limit takes the instance down: a loss like any other above. The limit
   # is a rate, not a total for the VM's life.
   #
-  # stop/1: GenServer.stop/3 (:normal) on exactly the tree root, then the switch's and the
-  # holder's supervisors, the receipts store and the instance (reverse start order), each
+  # stop/1: GenServer.stop/3 (:normal) on exactly the tree root, then the switch, the holder's
+  # supervisor, the receipts store and the instance (reverse start order), each
   # bounded by @stop_timeout_ms (1000 ms; the switch's and the holder's by
   # @optional_stop_ms, 250 ms; a timeout kills nothing). :ok only if every stop returned
   # :ok and every pinned pid is dead afterwards; a component that is already dead is not
-  # stopped and makes the result :error, except those two supervisors, which only have to
-  # be dead. Every monitor is then removed with its DOWN flushed. At most
+  # stopped and makes the result :error, except the switch and the holder's supervisor,
+  # which only have to be dead. Every monitor is then removed with its DOWN flushed. At most
   # 3 x 1000 + 2 x 250 ms; the store close that follows has its own bound
   # (5000 ms, file header). The tree goes first, so no attempt can give a connection back
   # to a holder that stops. The holder's idle connections close with it: OTP `ssl` sees
@@ -423,8 +424,8 @@ defmodule RouteStore.Foreground.Composition do
   @path "/v1/chat/completions"
   @receipts_path "/v1/receipts"
   @stop_timeout_ms 1_000
-  # Shorter, so that the whole stop stays under 10 s (file header). The holder, the switch
-  # and their supervisors never wait for anything.
+  # Shorter, so that the whole stop stays under 10 s (file header). The switch, the holder
+  # and its supervisor never wait for anything.
   @optional_stop_ms 250
   @call_timeout_ms 5_000
   # The fixed limits, for synthetic loopback runs only; a real provider key needs a new
@@ -505,7 +506,7 @@ defmodule RouteStore.Foreground.Composition do
       instance: &Instance.start_link/1,
       receipts: &Store.start_link/1,
       holder: &Holder.start_supervisor/1,
-      switch: &Switch.start_supervisor/1,
+      switch: &Switch.start_link/1,
       tree: &Tree.start_link/1
     }
   end
@@ -652,7 +653,7 @@ defmodule RouteStore.Foreground.Composition do
          {:returned, {:ok, %Primary.Config{} = cfg}} <-
            contained(fn -> Primary.config([{:ingress, ing} | primary]) end),
          true <- cfg.authority == handle and cfg.store == rcpt and cfg.tree.root == root,
-         true <- cfg.holder == holder and cfg.ingress.switch == switch do
+         true <- cfg.holder == holder and :ets.info(cfg.ingress.switch, :owner) == switch do
       {:ok, cfg}
     else
       _ -> :error

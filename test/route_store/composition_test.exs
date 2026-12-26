@@ -20,9 +20,9 @@ defmodule RouteStore.CompositionTest do
       or the instance, or the authority once more than its instance restarts it, is
       seen by `lost?/1`; nothing replaces it; `stop/1` is `:error` and still stops
       the rest.
-    * C3c the holder of upstream connections and the switch are no such pins: each is
-      restarted, and even its supervisor's end is no loss and no failed stop. One that
-      does not stop is.
+    * C3c, C3d the holder of upstream connections and the switch are no such pins. The
+      holder is restarted, and even its supervisor's end is no loss and no failed stop;
+      nor is the switch's end. One that does not stop is.
     * C4 partial start: a failure at every step stops exactly what was started,
       restores trap_exit and leaves no message or link.
     * C5 invalid spec: nothing is started.
@@ -146,9 +146,9 @@ defmodule RouteStore.CompositionTest do
     limits = %{max_idle: 128, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000}
     assert %{limits: ^limits} = :sys.get_state(Holder.current(c.holder))
 
-    # So does the switch's, which only Ingress has.
-    assert Switch.supervisor?(c.switch) and c.switch not in pins
-    assert c.http.primary.ingress.switch == c.switch
+    # So does the switch. Ingress has its table.
+    assert c.switch not in pins
+    assert c.http.primary.ingress.switch == Switch.table(c.switch)
     authority = authority(c)
     assert :proc_lib.translate_initial_call(authority) == {Authority, :init, 1}
 
@@ -221,7 +221,7 @@ defmodule RouteStore.CompositionTest do
   test "C2: stop is bounded, stops every pin, leaves the FileStore open and the mailbox empty",
        ctx do
     {:ok, c} = C.start(spec(ctx))
-    spare = [c.holder, Holder.current(c.holder), c.switch, Switch.current(c.switch)]
+    spare = [c.holder, Holder.current(c.holder), c.switch]
     pins = spare ++ Map.values(c.monitors)
 
     {us, r} = :timer.tc(fn -> C.stop(c) end)
@@ -296,41 +296,50 @@ defmodule RouteStore.CompositionTest do
     assert C.stop(c) == :ok
   end
 
-  for {name, key, mod} <- [{"holder", :holder, Holder}, {"switch", :switch, Switch}] do
-    @key key
-    @mod mod
-    test "C3c: a lost #{name} is no loss: restarted within its limit, then gone; a stop that hangs is an error",
-         ctx do
-      {:ok, c} = C.start(spec(ctx))
-      sup = Map.fetch!(c, @key)
-      ref = Process.monitor(sup)
+  test "C3c: a lost holder is no loss: restarted within its limit, then gone; a stop that hangs is an error",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    ref = Process.monitor(c.holder)
 
-      for _ <- 1..3 do
-        old = @mod.current(sup)
-        kill!(old)
-        until!(fn -> @mod.current(sup) not in [nil, old] end)
-        refute C.lost?(c)
-      end
-
-      kill!(@mod.current(sup))
-      assert_receive {:DOWN, ^ref, :process, ^sup, _}, @t
-      assert @mod.current(sup) == nil
+    for _ <- 1..3 do
+      old = Holder.current(c.holder)
+      kill!(old)
+      until!(fn -> Holder.current(c.holder) not in [nil, old] end)
       refute C.lost?(c)
-      assert C.stop(c) == :ok
-      assert mailbox() == []
-
-      {:ok, c} = C.start(spec(ctx))
-      sup = Map.fetch!(c, @key)
-      pins = Map.values(c.monitors)
-      true = :erlang.suspend_process(sup)
-      {us, r} = :timer.tc(fn -> C.stop(c) end)
-      assert r == :error
-      # Its own bound, not the others' 1000 ms.
-      assert us in 250_000..999_000
-      refute Enum.any?(pins, &Process.alive?/1)
-      kill!(sup)
-      _ = mailbox!()
     end
+
+    kill!(Holder.current(c.holder))
+    holder = c.holder
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}, @t
+    assert Holder.current(holder) == nil
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+    assert mailbox() == []
+    stop_hangs!(ctx, :holder)
+  end
+
+  test "C3d: a lost switch is no loss either, and nothing restarts it; a stop that hangs is an error",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    kill!(c.switch)
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+    assert mailbox() == []
+    stop_hangs!(ctx, :switch)
+  end
+
+  defp stop_hangs!(ctx, key) do
+    {:ok, c} = C.start(spec(ctx))
+    pins = Map.values(c.monitors)
+    pid = Map.fetch!(c, key)
+    true = :erlang.suspend_process(pid)
+    {us, r} = :timer.tc(fn -> C.stop(c) end)
+    assert r == :error
+    # Its own bound, not the others' 1000 ms.
+    assert us in 250_000..999_000
+    refute Enum.any?(pins, &Process.alive?/1)
+    kill!(pid)
+    _ = mailbox!()
   end
 
   # Starters that record what they started, so the test can check each is dead after.

@@ -31,13 +31,11 @@ defmodule RouteStore.RouteSwitchTest do
   alias Telelem.Ops.{FileStore, Route}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bootstrap, Principal}
-  alias Telelem.Serve.{HTTP, ListenerSpec, Switch}
+  alias Telelem.Serve.{HTTP, ListenerSpec}
   alias Telelem.Test.Serve.{RawClient, SwitchLog}
   alias Telelem.Test.Wire.Peer
 
   @moduletag :tmp_dir
-  # A killed switch is reported by its supervisor.
-  @moduletag :capture_log
   @t 10_000
   @tenant "local"
   @route "chat"
@@ -219,7 +217,7 @@ defmodule RouteStore.RouteSwitchTest do
       Task.async(fn ->
         for n <- 1..30 do
           if rem(n, 5) == 0, do: quietly(fn -> due!(g) end)
-          if {client, n} == {1, 15}, do: Process.exit(Switch.current(g.c.switch), :kill)
+          if {client, n} == {1, 25}, do: kill_switch!(g)
           chat!(g, unique())
         end
       end)
@@ -258,51 +256,48 @@ defmodule RouteStore.RouteSwitchTest do
 
   # ── the switch's own life ───────────────────────────────────────────────
 
-  test "the switch dies during a request: it completes, and the next ones start at home", ctx do
+  test "the switch dies during a request: it completes, and the next ones go on as without one",
+       ctx do
     g = gateway!(ctx)
     away!(g)
     set(g, b: :hold)
     held = Task.async(fn -> chat!(g, unique()) end)
     assert_receive {:b, {:holding, n}}, @t
-
-    old = Switch.current(g.c.switch)
-    ref = Process.monitor(old)
-    Process.exit(old, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^old, :killed}, @t
-    until!(fn -> Switch.current(g.c.switch) not in [nil, old] end)
+    kill_switch!(g)
 
     set(g, b: :ok)
-    assert ask!(g) == {200, "a"}
-    state = health(g)
+    for _ <- 1..3, do: assert(ask!(g) == {200, "a"})
     Peer.tell(peers(:b), n, [chunk(all("late")) <> @last])
     raw = Task.await(held, @t)
     assert parsed(raw).body == all("late")
     assert {"done", _} = receipt!(g, id!(raw))
-    # Its report went to the dead one.
-    assert health(g) == state
 
+    set(g, a: :e500)
+    for _ <- 1..8, do: assert(ask!(g) == {502, "a"})
     each_once!(g)
     stopped!(g)
   end
 
-  test "a blocked or lost switch: requests go on as without one", ctx do
-    g = gateway!(ctx)
-    away!(g)
-    before = health(g)
-    :ok = :sys.suspend(Switch.current(g.c.switch))
-    for _ <- 1..3, do: assert(ask!(g) == {200, "a"})
-    :ok = :sys.resume(Switch.current(g.c.switch))
-    # The questions that it could not answer then do not count now.
-    assert health(g) == before
-    assert ask!(g) == {200, "b"}
+  test "a stuck switch, with 95 ms for the whole request: still served, by the rule, and nothing queues",
+       ctx do
+    g = gateway!(ctx, [], 95)
+    true = :erlang.suspend_process(g.c.switch)
 
-    ref = Process.monitor(g.c.switch)
-    Process.exit(g.c.switch, :kill)
-    assert_receive {:DOWN, ^ref, :process, _, _}, @t
-    for _ <- 1..3, do: assert(ask!(g) == {200, "a"})
-    set(g, a: :e500)
-    for _ <- 1..8, do: assert(ask!(g) == {502, "a"})
+    for {state, lane} <- [{&home!/1, "a"}, {&away!/1, "b"}] do
+      # A slow machine can miss 95 ms now and then. A wait for the switch would miss it always.
+      answers =
+        for _ <- 1..10 do
+          state.(g)
+          raw = chat!(g, unique())
+          {parsed(raw).status, for({"dispatch", _, l} <- short(receipt!(g, id!(raw))), do: l)}
+        end
 
+      assert {200, [lane]} in answers
+      assert for({200, lanes} <- answers, lanes != [lane], do: lanes) == []
+    end
+
+    assert Process.info(g.c.switch, :message_queue_len) == {:message_queue_len, 0}
+    true = :erlang.resume_process(g.c.switch)
     each_once!(g)
     stopped!(g)
   end
@@ -519,9 +514,16 @@ defmodule RouteStore.RouteSwitchTest do
   defp away!(g), do: SwitchLog.put(g.c.switch, 1, &SwitchLog.away/1)
   defp due!(g), do: SwitchLog.put(g.c.switch, 1, &SwitchLog.trial_due/1)
 
+  defp kill_switch!(g) do
+    pid = g.c.switch
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, @t
+  end
+
   defp verdicts(n, reports), do: List.flatten(for _ <- 1..n, do: [:choose | reports])
 
-  # The switch can be between two lives.
+  # The switch can be gone.
   defp quietly(fun) do
     fun.()
   catch
