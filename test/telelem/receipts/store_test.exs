@@ -113,27 +113,33 @@ defmodule Telelem.Receipts.StoreTest do
     |> ok(:terminal)
   end
 
-  # `ended` is `{id, :end | :kill}`, last first. Only for the property on retention.
-  defp check_retention(store, lanes, ended) do
+  # Sweeps, and checks what "Retention" in the store's docs promises, for the property on it.
+  # `open` is `{id, events}` of each open request, `sweeps` the same with `:end | :kill` of
+  # those that finished before each sweep, the latest sweep first.
+  defp check_retention(store, max, open, sweeps) do
+    events = Enum.sum_by(open, &elem(&1, 1)) + Enum.sum_by(List.flatten(sweeps), &elem(&1, 1))
     assert %{retained: retained, overflow: 0} = Store.stats(store)
-    assert retained <= 12
+    assert retained == min(events, max)
 
-    for {_, {_, id, events}} <- lanes do
-      assert {:ok, %{gaps: [:no_terminal], events: found}} = lookup(store, id)
-      assert length(found) == events
+    left = fn id ->
+      case lookup(store, id) do
+        {:ok, %{events: found} = r} -> {length(found), r.completeness}
+        {:error, :not_found} -> {0, :incomplete}
+      end
     end
 
-    # From the last end backwards: once one receipt has lost events, all that ended before
-    # it are gone. A death may count as earlier than an end just before it, never as later.
-    Enum.reduce(ended, false, fn {id, how}, later_lost? ->
-      state =
-        case lookup(store, id) do
-          {:error, :not_found} -> :gone
-          {:ok, %{gaps: gaps}} -> if :evicted in gaps, do: :lost, else: :whole
+    for {id, n} <- open, do: assert(left.(id) == {n, :incomplete})
+
+    Enum.reduce(sweeps, false, fn finished, later_lost? ->
+      lost =
+        for {id, n, how} <- finished do
+          {found, completeness} = left.(id)
+          assert completeness == if(how == :end and found == n, do: :complete, else: :incomplete)
+          if later_lost?, do: assert(found == 0)
+          found < n
         end
 
-      if later_lost?, do: assert(state == :gone)
-      later_lost? or (how == :end and state != :whole)
+      later_lost? or Enum.any?(lost)
     end)
   end
 
@@ -895,6 +901,7 @@ defmodule Telelem.Receipts.StoreTest do
       {store, p} = start(max_retained: 6)
       first = open(p, "began-first") |> ok(:ingress)
       _ = open(p, "ended-first") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
+      Store.stats(store)
       _ = first |> ok(:dispatch) |> ok(:terminal)
       Store.stats(store)
       _ = open(p, "new") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
@@ -931,88 +938,106 @@ defmodule Telelem.Receipts.StoreTest do
       for id <- ["q2", "q3"], do: assert({:ok, %{gaps: [:no_terminal]}} = lookup(store, id))
     end
 
-    # Regression (review of 851da25): deaths found while evicting got the stamp of the
-    # newest record, here the long request's terminal, and the request id decided.
-    test "at the ceiling a long request outlasts all coordinators that died before it ended" do
-      for long <- ["a-long", "z-long"], late <- [0, 300] do
-        opts = [mode: :sandbox, max_pending: 1_024, max_retained: 32_768]
-        store = start_supervised!({Store, opts}, id: {long, late})
+    # Regression (review of 851da25): deaths were only looked for when something had to go, so
+    # they counted as later than the end of the long request.
+    test "a long request outlasts all coordinators that died before it ended" do
+      for long <- ["a-long", "z-long"], unswept <- [0, 10] do
+        # Only reads sweep.
+        opts = [mode: :sandbox, max_retained: 64, sweep_ms: 60_000]
+        store = start_supervised!({Store, opts}, id: {long, unswept})
         p = Store.producer(store)
         w = open(p, long) |> ok(:ingress) |> ok(:dispatch, exposure: :possible)
 
-        dead = fn n ->
+        for n <- 1..31 do
           {pid, _, _} = c = coordinator(p, "m#{n}")
           assert :ok = step(pid, ev("m#{n}", :ingress))
           assert :ok = step(pid, ev("m#{n}", :dispatch))
           kill(c)
+          if n <= 31 - unswept, do: assert(%{evicted: 0} = Store.stats(store))
         end
 
-        for n <- 1..(16_383 - late) do
-          dead.(n)
-          if rem(n, 200) == 0, do: Store.stats(store)
-        end
-
-        assert %{evicted: 0} = Store.stats(store)
-
-        # The last `late` deaths and the long request's end reach the store in one sweep.
-        :ok = :sys.suspend(store)
-        for n <- (16_384 - late)..16_383//1, do: dead.(n)
         _ = w |> ok(:commit) |> ok(:terminal)
-        :ok = :sys.resume(store)
-
-        assert %{retained: 32_768, evicted: 2, overflow: 0} = Store.stats(store)
+        assert %{retained: 64, evicted: 2, overflow: 0} = Store.stats(store)
         assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, long)
-        assert {:error, :not_found} = lookup(store, "m1")
-        :ok = stop_supervised({long, late})
+
+        # All of them go before it does.
+        for n <- 1..15, do: short(p, "q#{n}")
+        assert %{retained: 64, receipts: 16} = Store.stats(store)
+        assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, long)
       end
     end
 
+    # Regression (review of 1316275): a death was placed after the highest stamp swept while
+    # its writer lived, which can be higher than that of a terminal published later.
+    test "a writer held up between its terminal's stamp and publication does not finish early" do
+      {store, p} = start(max_retained: 3, sweep_ms: 60_000)
+      w = open(p, "held") |> ok(:ingress) |> ok(:dispatch)
+      Store.stats(store)
+
+      # What Producer.publish/3 does, in two steps.
+      stamp = :atomics.add_get(p.ref, 2, 1)
+      {pid, _, _} = c = coordinator(p, "died")
+      assert :ok = step(pid, ev("died", :ingress))
+      assert %{retained: 3, evicted: 0} = Store.stats(store)
+      kill(c)
+      {:ok, e} = Telelem.Receipts.Event.new(ev("held", :terminal))
+      true = :ets.insert_new(p.table, {1, stamp, w.key, w.owner, w.next_seq, 0, e})
+
+      assert %{retained: 3, evicted: 1} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "died")
+      assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, "held")
+    end
+
     # Three lanes, each with one open request at a time. Ids are in no useful order.
-    property "open receipts lose nothing, and finished ones go in the order of their ends" do
+    property "open requests lose nothing, finished ones go in the order of the sweeps" do
       op =
         StreamData.tuple({StreamData.integer(1..3), StreamData.member_of([:event, :end, :kill])})
 
       ops = StreamData.list_of(StreamData.one_of([op, StreamData.constant(:sweep)]), length: 80)
 
-      check all(ops <- ops, max_runs: 60) do
-        {:ok, store} = Store.start_link(mode: :sandbox, max_retained: 12)
+      # Three open requests have at most 9 events.
+      check all(ops <- ops, max <- StreamData.integer(9..24), max_runs: 200) do
+        # Only reads sweep.
+        {:ok, store} = Store.start_link(mode: :sandbox, max_retained: max, sweep_ms: 60_000)
         p = Store.producer(store)
-        id = fn n -> "r#{:erlang.phash2(n)}" end
 
-        fresh = fn lane, n ->
-          {pid, _, _} = c = coordinator(p, id.(n))
-          assert :ok = step(pid, ev(id.(n), :ingress))
-          {lane, {c, id.(n), 1}}
+        fresh = fn n ->
+          id = "r#{:erlang.phash2(n)}"
+          {pid, _, _} = c = coordinator(p, id)
+          assert :ok = step(pid, ev(id, :ingress))
+          {c, id, 1}
         end
 
-        lanes = Map.new(1..3, &fresh.(&1, &1))
+        lanes = Map.new(1..3, &{&1, fresh.(&1)})
+        open = fn lanes -> for {_, {_, id, events}} <- lanes, do: {id, events} end
 
-        {lanes, ended, _} =
-          Enum.reduce(ops, {lanes, [], 4}, fn
-            :sweep, {lanes, ended, n} ->
-              check_retention(store, lanes, ended)
-              {lanes, ended, n}
+        {lanes, sweeps, _} =
+          Enum.reduce(ops ++ [:sweep], {lanes, [[]], 4}, fn
+            :sweep, {lanes, sweeps, n} ->
+              check_retention(store, max, open.(lanes), sweeps)
+              {lanes, [[] | sweeps], n}
 
-            {lane, action}, {lanes, ended, n} ->
+            {lane, action}, {lanes, [now | before] = sweeps, n} ->
               {{pid, _, _} = c, id, events} = lanes[lane]
 
-              case action do
-                :event when events < 3 ->
+              cond do
+                action == :event and events < 3 ->
                   assert :ok = step(pid, ev(id, :dispatch))
-                  {%{lanes | lane => {c, id, events + 1}}, ended, n}
+                  {%{lanes | lane => {c, id, events + 1}}, sweeps, n}
 
-                :event ->
-                  {lanes, ended, n}
+                action == :event ->
+                  {lanes, sweeps, n}
 
-                _ ->
+                true ->
                   if action == :end, do: assert(:ok = step(pid, ev(id, :terminal)))
                   kill(c)
-                  {_, new} = fresh.(lane, n)
-                  {%{lanes | lane => new}, [{id, action} | ended], n + 1}
+                  events = if action == :end, do: events + 1, else: events
+                  now = [{id, events, action} | now]
+                  {%{lanes | lane => fresh.(n)}, [now | before], n + 1}
               end
           end)
 
-        check_retention(store, lanes, ended)
+        assert [[] | _] = sweeps
         for {_, {c, _, _}} <- lanes, do: kill(c)
         GenServer.stop(store)
       end
@@ -1036,7 +1061,7 @@ defmodule Telelem.Receipts.StoreTest do
       end
     end
 
-    test "the limit holds when every request is open: the oldest record goes" do
+    test "the limit holds when every request is open: the one that began first loses first" do
       {store, p} = start(max_retained: 4)
       writers = for n <- 1..3, do: open(p, "o#{n}") |> ok(:ingress) |> ok(:dispatch)
 
@@ -1082,26 +1107,26 @@ defmodule Telelem.Receipts.StoreTest do
 
     test "eviction frees the evicted rows: the store's tables hold what stats count" do
       {store, p} = start(max_retained: 4)
-      %{records: records, by_key: by_key, open: open, finished: finished} = :sys.get_state(store)
-      sizes = fn -> for t <- [records, by_key, finished, open], do: :ets.info(t, :size) end
+      %{records: records, by_key: by_key, queue: queue} = :sys.get_state(store)
+      sizes = fn -> for t <- [records, by_key, queue], do: :ets.info(t, :size) end
 
       for {n, retained, receipts} <- [{1, 3, 1}, {2, 4, 2}, {3, 4, 2}, {4, 4, 2}, {5, 4, 2}] do
         _ = open(p, "t#{n}") |> ok(:ingress) |> ok(:dispatch) |> ok(:terminal)
         assert %{retained: ^retained, receipts: ^receipts} = Store.stats(store)
-        assert sizes.() == [retained, receipts, receipts, 0]
+        assert sizes.() == [retained, receipts, receipts]
       end
 
-      # An open request is in the index of open ones instead, until it finishes.
+      # A request keeps its one place in the queue when it finishes.
       w = open(p, "t6") |> ok(:ingress)
       assert %{retained: 4, receipts: 2} = Store.stats(store)
-      assert sizes.() == [4, 2, 1, 1]
+      assert sizes.() == [4, 2, 2]
       _ = ok(w, :terminal)
       assert %{retained: 4, receipts: 2} = Store.stats(store)
-      assert sizes.() == [4, 2, 2, 0]
+      assert sizes.() == [4, 2, 2]
 
       # They end with the store: no heir keeps evidence.
       :ok = stop_supervised(Store)
-      assert sizes.() == List.duplicate(:undefined, 4)
+      assert sizes.() == List.duplicate(:undefined, 3)
     end
 
     test "actual overflow still marks a colliding receipt (shared-slot limitation)" do
@@ -1157,7 +1182,7 @@ defmodule Telelem.Receipts.StoreTest do
       {store, p} = start(max_retained: 4)
       w = open(p, "full") |> ok(:ingress) |> ok(:dispatch)
       Store.stats(store)
-      # Both are open, so the oldest records go.
+      # Both are open, so the records of the one that began first go.
       o = open(p, "other") |> ok(:ingress) |> ok(:dispatch) |> ok(:commit) |> ok(:authority_down)
 
       assert %{evicted: 2, retained: 4, loss?: false} = Store.stats(store)

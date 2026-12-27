@@ -273,15 +273,15 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
 
     state =
       :sys.replace_state(store, fn s ->
-        send(test, {:tables, for(t <- [s.records, s.by_key, s.open], do: :ets.tab2list(t))})
+        send(test, {:tables, for(t <- [s.records, s.by_key, s.queue], do: :ets.tab2list(t))})
         s
       end)
 
-    assert_receive {:tables, [records, by_key, open]}
-    assert raw?(records) and raw?(by_key) and raw?(open)
+    assert_receive {:tables, [records, by_key, queue]}
+    assert raw?(records) and raw?(by_key) and raw?(queue)
     refute raw?(state)
 
-    for t <- [state.records, state.by_key, state.open, state.finished],
+    for t <- [state.records, state.by_key, state.queue],
         do: assert_raise(ArgumentError, fn -> :ets.tab2list(t) end)
   end
 
