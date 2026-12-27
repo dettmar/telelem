@@ -75,6 +75,25 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 *Known limits.* A dead upstream is noticed later on a long route. So is a client that leaves: the gateway notices it at its next write, so the slot and the upstream's work can go on for up to 10 minutes before the first output, and up to 5 minutes after it. A stop of the gateway cuts every open answer after about a second, however long it has been running. On other routes, the time to read the client's body counts toward the deadline, so a client that sends slowly can leave the upstream too little time, and that timeout can count as a failure of the deployment in the rule above (D-064). This must be decided before any real provider is connected.
 
+**Request bodies (ordinary composition, D-062, D-065).** A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route. All bodies above 1 MiB together may have 512 MiB: the *budget*. Smaller ones do not count and never wait for it.
+
+- *The length* is the one `Content-Length` that every request needs. The gateway reads exactly that many bytes. A chunked body is refused (400), with or without a length.
+- *Before any of a large body is read*, but after the key and the route were checked, its whole announced length is taken from the budget. Without room the request gets a 503 at once, with nothing sent upstream. The gateway does not queue it. The answer has no `x-should-retry`, so an SDK may try again by itself.
+- *Both connections end* after a request with a large body: the client's, also after a completed answer, which then says `Connection: close`, and the upstream's.
+- *The length goes back into the budget* only when every process that can hold a copy of the body is gone, and the upstream socket with what it still has queued. That is later than the end of the request: normally at once after the close, but about 5 seconds later if the client or the upstream ignores it. Until then the memory really is in use. So a client that sends large bodies and does not close its side when it gets `Connection: close` can use up the budget with fewer requests.
+- *If the process that keeps the budget is lost,* every body above 1 MiB gets a 503 until the gateway is restarted, and all others are served as before. No event reports it.
+
+| Body | Answer |
+| --- | --- |
+| Above 16 MiB | 413, before the key is checked |
+| Above 1 MiB, and the route is not a long one | 413, after the key was checked |
+| Above 1 MiB on a long route, and no room | 503 |
+| Not there within its time | 408 |
+
+*Memory.* A large body takes about four times its size while it is in the gateway. The launcher gives the container 6 GiB and no swap, as a backstop for the host. Reaching it kills the gateway, so it is not the ordinary limit.
+
+*Known limits.* A client that is still sending when it is refused can lose the answer, because the gateway closes the connection without reading the rest: it then sees only a broken connection. The pinned OpenAI SDK got the 503 and the 413 each time in a test on loopback; a real network was not tested. The budget is shared by all clients of the gateway, without a part for each.
+
 **Authority successor (ordinary composition).** The instance supervisor may restart a dead admission authority, at most 3 times within 5 seconds; beyond that the VM ends. A request pins the authority that is current when it enters, before its body is read, and never moves to another; there is no reselection or retry. So one loss reaches every request in progress, up to 128 slot-holding attempts among them, and each ends on its own as follows. The loss of its authority before its coordinator is active is a failed start: nothing sent upstream, no receipt. A later loss before terminal authorization ends the request as `failed` or, after commit, `incomplete`. After terminal authorization the loss does not decide the outcome: a timely write acknowledgement still gives `done`, otherwise it is `incomplete`. `authority_down` is recorded as above, only while no outcome is reached. The successor starts from the same in-memory ledger under a new incarnation. It releases holds that were never dispatched, keeps dispatched units encumbered (never refunded), and refuses every earlier grant. A dispatched attempt also keeps its slot until its owner process has exited, so the successor can be short of slots at first. Receipts from before the loss stay readable, because their store is a separate process; if that store is lost, the VM still ends. A successor gets no new budget: it admits only what is left of the one above.
 
 Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `observed_outcome` (`done`, `incomplete`, `failed`, or `not_observed`). A retained terminal and completeness are separate facts; an observed `done` in incomplete evidence is not a verified success. Exposure is `unknown` when evidence is incomplete; usage is always `unknown` in M2a. Serving receipt identity must be authenticated and have `receipt_read`; an authorized reader in another tenant cannot distinguish a foreign receipt from a missing one. Return only a gateway-generated opaque request ID, never a caller-supplied correlation value as evidence identity.
@@ -89,7 +108,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 **Comment lines.** A comment line (it starts with `:`) directly next to a `data:` line, with no blank line between them, is refused as a protocol violation; some proxies send their heartbeats this way.
 
-**Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
+**Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, a request with a body above 1 MiB ("Request bodies" above), and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
 
 - Each request is checked, authenticated and routed on its own, and has its own ID, receipt and authority. Nothing of an earlier request on the connection counts for it.
 - Requests sent ahead on one connection are answered in order, one at a time. If an earlier one does not end in a completed answer, those behind it are never started.
@@ -100,7 +119,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 **Upstream connections (D-034).** After a complete exchange the gateway keeps the connection to the deployment, and a later attempt may use it instead of opening one. While a request runs, its attempt is the connection's only owner. In between, one process, the holder, owns it. That process sends nothing and parses nothing.
 
-*What is kept.* Only a connection whose stream was a completed answer (below) and ended exactly where its framing says, with nothing after it. The upstream did not say `Connection: close`, and no cancel, stop or deadline had arrived. After every other end the attempt closes the connection.
+*What is kept.* Only a connection whose stream was a completed answer (below) and ended exactly where its framing says, with nothing after it, and not one that carried a request body above 1 MiB. The upstream did not say `Connection: close`, and no cancel, stop or deadline had arrived. After every other end the attempt closes the connection.
 
 *Who can use it.* An attempt for the same tenant, deployment, address and port, with the same TLS and socket options, CA certificates included.
 

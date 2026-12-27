@@ -34,6 +34,8 @@ defmodule RouteStore.LargeBodiesTest do
   @moduletag :tmp_dir
   @moduletag :capture_log
   @t 15_000
+  # Shorter than the holder keeps an idle connection, which it then closes too.
+  @soon 2_000
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
@@ -55,7 +57,7 @@ defmodule RouteStore.LargeBodiesTest do
     r = sock |> RawClient.until_closed!() |> parsed()
     assert r.status == 200 and r.body =~ "[DONE]"
     assert RawClient.values(r, "connection") == ["close"]
-    assert_receive {:a, {:closed, 1}}, @t
+    assert_receive {:a, {:closed, 1}}, @soon
     assert arrivals() == [{body, :a}]
     empty!(g)
 
@@ -94,7 +96,7 @@ defmodule RouteStore.LargeBodiesTest do
     kept!(g)
     RawClient.send!(sock, post(body(2 * @mib)))
     assert %{status: 200} = sock |> RawClient.until_closed!() |> parsed()
-    assert_receive {:a, {:closed, 1}}, @t
+    assert_receive {:a, {:closed, 1}}, @soon
     refute_received {:a, {:conn, 2, _}}
     empty!(g)
     once!()
