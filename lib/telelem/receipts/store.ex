@@ -55,9 +55,13 @@ defmodule Telelem.Receipts.Store do
 
   A request is finished once its terminal is retained, or once its writer's
   process is dead: a coordinator that is killed, or whose terminal was dropped,
-  leaves no terminal. The store looks for dead writers only when it has to
-  evict, and such a request counts as finished from then on. That decides only
-  what is evicted; its receipt still reads `:no_terminal`.
+  leaves no terminal. Every sweep that takes records looks for dead writers. A
+  death has no stamp of its own, so such a request is placed at the earliest
+  moment it can have ended: after its own last record and after everything
+  retained when it was last seen alive. It therefore always goes before a
+  request that finished after the death; it may also go before one that
+  finished shortly earlier, within the same sweep. Request ids never decide.
+  This is only about eviction; the receipt still reads `:no_terminal`.
 
   If every retained record belongs to an open request, the oldest record goes.
   The limit therefore holds whatever the writers do. Serving does not get there
@@ -200,7 +204,8 @@ defmodule Telelem.Receipts.Store do
        # Each key in `by_key` is in exactly one of these two (see "Retention").
        # {key, owner}
        open: :ets.new(__MODULE__.Open, [:set, :private]),
-       # {{stamp of the terminal, key}}, first finished first
+       # {{stamp, tie, key}}, first finished first: a terminal's own stamp and 0, or see
+       # finish_dead/2
        finished: :ets.new(__MODULE__.Finished, [:ordered_set, :private])
      }}
   end
@@ -396,11 +401,13 @@ defmodule Telelem.Receipts.Store do
       # A read can get here before the producers' `:wake`. Slots are freed only awake, which
       # bounds those messages.
       s = wake(s)
+      before = newest(s)
 
       1..p.max_pending
       |> Enum.flat_map(&:ets.take(p.table, &1))
       |> Enum.sort_by(&elem(&1, 1))
       |> Enum.reduce(s, &ingest(&2, &1))
+      |> finish_dead(before)
       |> evict()
     end
   end
@@ -446,38 +453,44 @@ defmodule Telelem.Receipts.Store do
 
     true = :ets.insert(s.by_key, entry)
     true = :ets.insert(s.records, {{stamp, key}, record})
-    if event.kind == :terminal, do: finish(s, key, stamp)
+    if event.kind == :terminal, do: finish(s, key, stamp, 0)
     %{s | retained: s.retained + 1}
   end
 
   # Only the first finish counts, so a later record does not make a receipt younger.
-  defp finish(s, key, stamp) do
-    if :ets.take(s.open, key) != [], do: :ets.insert(s.finished, {{stamp, key}})
+  defp finish(s, key, stamp, tie) do
+    if :ets.take(s.open, key) != [], do: :ets.insert(s.finished, {{stamp, tie, key}})
   end
 
-  defp evict(%{retained: n, max_retained: max} = s) when n <= max, do: s
-
-  defp evict(s) do
-    finish_dead(s)
-    evict_records(s)
+  defp newest(s) do
+    case :ets.last(s.records) do
+      {stamp, _key} -> stamp
+      :"$end_of_table" -> 0
+    end
   end
 
-  # Without this, requests that ended without a terminal would never leave.
-  defp finish_dead(s) do
-    {newest, _key} = :ets.last(s.records)
+  # Without this, requests that ended without a terminal would never leave. `before` is the
+  # newest stamp of the previous sweep, which still saw these writers alive, unless their
+  # first record is in this one. So whatever finished after the death has a higher stamp
+  # than both `before` and `last`. Stamps are unique, so `last` also settles every tie.
+  defp finish_dead(s, before) do
+    for {key, owner} <- :ets.tab2list(s.open), not alive?(owner) do
+      last = Enum.max(:ets.lookup_element(s.by_key, key, 2))
+      finish(s, key, max(before, last), last)
+    end
 
-    for {key, owner} <- :ets.tab2list(s.open), not alive?(owner), do: finish(s, key, newest)
+    s
   end
 
   # A pid of another node can only come from a row written without a Writer.
   defp alive?(pid), do: node(pid) == node() and Process.alive?(pid)
 
-  defp evict_records(%{retained: n, max_retained: max} = s) when n <= max, do: s
+  defp evict(%{retained: n, max_retained: max} = s) when n <= max, do: s
 
-  defp evict_records(%{producer: p} = s) do
+  defp evict(%{producer: p} = s) do
     {index, row, key} =
       case :ets.first(s.finished) do
-        {_, key} = first ->
+        {_, _, key} = first ->
           {s.finished, first, key}
 
         # Every retained record belongs to an open request.
@@ -502,7 +515,7 @@ defmodule Telelem.Receipts.Store do
         true = :ets.insert(s.by_key, {key, left, owner, conflict?, true})
     end
 
-    evict_records(%{s | retained: s.retained - 1})
+    evict(%{s | retained: s.retained - 1})
   end
 
   defp read(s, key) do

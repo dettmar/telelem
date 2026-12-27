@@ -13,6 +13,7 @@ defmodule Telelem.Receipts.StoreTest do
   Rerun: scripts/mix test test/telelem/receipts --seed 0 --warnings-as-errors
   """
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Telelem.Receipts.{Producer, Receipt, Store, Writer}
 
@@ -110,6 +111,30 @@ defmodule Telelem.Receipts.StoreTest do
     |> ok(:dispatch, exposure: :possible)
     |> ok(:commit)
     |> ok(:terminal)
+  end
+
+  # `ended` is `{id, :end | :kill}`, last first. Only for the property on retention.
+  defp check_retention(store, lanes, ended) do
+    assert %{retained: retained, overflow: 0} = Store.stats(store)
+    assert retained <= 12
+
+    for {_, {_, id, events}} <- lanes do
+      assert {:ok, %{gaps: [:no_terminal], events: found}} = lookup(store, id)
+      assert length(found) == events
+    end
+
+    # From the last end backwards: once one receipt has lost events, all that ended before
+    # it are gone. A death may count as earlier than an end just before it, never as later.
+    Enum.reduce(ended, false, fn {id, how}, later_lost? ->
+      state =
+        case lookup(store, id) do
+          {:error, :not_found} -> :gone
+          {:ok, %{gaps: gaps}} -> if :evicted in gaps, do: :lost, else: :whole
+        end
+
+      if later_lost?, do: assert(state == :gone)
+      later_lost? or (how == :end and state != :whole)
+    end)
   end
 
   defp req({_, _, %Writer{key: {_, request}}}), do: request
@@ -880,29 +905,117 @@ defmodule Telelem.Receipts.StoreTest do
       assert {:ok, %{completeness: :complete}} = lookup(store, "new")
     end
 
-    test "a request whose coordinator died without a terminal ages too, never complete" do
+    test "a request whose coordinator died without a terminal ages from its death" do
       {store, p} = start(max_retained: 6)
       {pid, _, _} = c = coordinator(p, "died")
       assert :ok = step(pid, ev("died", :ingress))
       assert :ok = step(pid, ev("died", :dispatch))
-      kill(c)
-      gaps = [:no_terminal]
-      assert {:ok, %{gaps: ^gaps, completeness: :incomplete}} = lookup(store, "died")
-
-      # Seven records: the death is found now, after "q1" finished, so "q1" goes first.
       short(p, "q1")
       Store.stats(store)
+      kill(c)
+
+      # "q1" finished before the death, so it goes first.
       _ = open(p, "q2") |> ok(:ingress)
       assert %{retained: 6, evicted: 1} = Store.stats(store)
-      assert {:ok, %{gaps: ^gaps}} = lookup(store, "died")
+      assert {:ok, %{gaps: [:no_terminal], completeness: :incomplete}} = lookup(store, "died")
 
-      # Its turn comes: it does not stay as an open one would.
-      short(p, "q3")
-      short(p, "q4")
-      assert %{retained: 6} = Store.stats(store)
+      # "q3" finished after it: the rest of "q1" goes, then "died", then no more.
+      _ = open(p, "q3") |> ok(:ingress) |> ok(:dispatch) |> ok(:commit)
+      Store.stats(store)
+      _ = open(p, "q4") |> ok(:ingress) |> ok(:terminal)
+      assert %{retained: 6, evicted: 6} = Store.stats(store)
+      assert {:error, :not_found} = lookup(store, "q1")
       assert {:error, :not_found} = lookup(store, "died")
-      # Its writer lives, so this one is open.
-      assert {:ok, %{gaps: [:no_terminal]}} = lookup(store, "q2")
+      assert {:ok, %{completeness: :complete}} = lookup(store, "q4")
+      # Their writer lives, so these are open.
+      for id <- ["q2", "q3"], do: assert({:ok, %{gaps: [:no_terminal]}} = lookup(store, id))
+    end
+
+    # Regression (review of 851da25): deaths found while evicting got the stamp of the
+    # newest record, here the long request's terminal, and the request id decided.
+    test "at the ceiling a long request outlasts all coordinators that died before it ended" do
+      for long <- ["a-long", "z-long"], late <- [0, 300] do
+        opts = [mode: :sandbox, max_pending: 1_024, max_retained: 32_768]
+        store = start_supervised!({Store, opts}, id: {long, late})
+        p = Store.producer(store)
+        w = open(p, long) |> ok(:ingress) |> ok(:dispatch, exposure: :possible)
+
+        dead = fn n ->
+          {pid, _, _} = c = coordinator(p, "m#{n}")
+          assert :ok = step(pid, ev("m#{n}", :ingress))
+          assert :ok = step(pid, ev("m#{n}", :dispatch))
+          kill(c)
+        end
+
+        for n <- 1..(16_383 - late) do
+          dead.(n)
+          if rem(n, 200) == 0, do: Store.stats(store)
+        end
+
+        assert %{evicted: 0} = Store.stats(store)
+
+        # The last `late` deaths and the long request's end reach the store in one sweep.
+        :ok = :sys.suspend(store)
+        for n <- (16_384 - late)..16_383//1, do: dead.(n)
+        _ = w |> ok(:commit) |> ok(:terminal)
+        :ok = :sys.resume(store)
+
+        assert %{retained: 32_768, evicted: 2, overflow: 0} = Store.stats(store)
+        assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, long)
+        assert {:error, :not_found} = lookup(store, "m1")
+        :ok = stop_supervised({long, late})
+      end
+    end
+
+    # Three lanes, each with one open request at a time. Ids are in no useful order.
+    property "open receipts lose nothing, and finished ones go in the order of their ends" do
+      op =
+        StreamData.tuple({StreamData.integer(1..3), StreamData.member_of([:event, :end, :kill])})
+
+      ops = StreamData.list_of(StreamData.one_of([op, StreamData.constant(:sweep)]), length: 80)
+
+      check all(ops <- ops, max_runs: 60) do
+        {:ok, store} = Store.start_link(mode: :sandbox, max_retained: 12)
+        p = Store.producer(store)
+        id = fn n -> "r#{:erlang.phash2(n)}" end
+
+        fresh = fn lane, n ->
+          {pid, _, _} = c = coordinator(p, id.(n))
+          assert :ok = step(pid, ev(id.(n), :ingress))
+          {lane, {c, id.(n), 1}}
+        end
+
+        lanes = Map.new(1..3, &fresh.(&1, &1))
+
+        {lanes, ended, _} =
+          Enum.reduce(ops, {lanes, [], 4}, fn
+            :sweep, {lanes, ended, n} ->
+              check_retention(store, lanes, ended)
+              {lanes, ended, n}
+
+            {lane, action}, {lanes, ended, n} ->
+              {{pid, _, _} = c, id, events} = lanes[lane]
+
+              case action do
+                :event when events < 3 ->
+                  assert :ok = step(pid, ev(id, :dispatch))
+                  {%{lanes | lane => {c, id, events + 1}}, ended, n}
+
+                :event ->
+                  {lanes, ended, n}
+
+                _ ->
+                  if action == :end, do: assert(:ok = step(pid, ev(id, :terminal)))
+                  kill(c)
+                  {_, new} = fresh.(lane, n)
+                  {%{lanes | lane => new}, [{id, action} | ended], n + 1}
+              end
+          end)
+
+        check_retention(store, lanes, ended)
+        for {_, {c, _, _}} <- lanes, do: kill(c)
+        GenServer.stop(store)
+      end
     end
 
     test "any number of dead coordinators leaves room for finished receipts" do
