@@ -89,7 +89,7 @@ By default the OpenAI SDKs can repeat a failed request. If the request may alrea
 
 A stream carries its request ID in the `x-telelem-rid` header. So does an error answer to a request that can have a receipt. A request refused earlier, for example for its key, has no receipt and no ID.
 
-Read a receipt at `GET /v1/receipts/ID` with the client key. It says whether its own evidence is complete, and never contains message content or keys. Receipts are kept in memory and are gone after a restart. When the store is full, it drops the oldest events, not whole receipts: the `completeness` of an old receipt first becomes `incomplete`, and the receipt is not found once all its events are gone.
+Read a receipt at `GET /v1/receipts/ID` with the client key. It says whether its own evidence is complete, and never contains message content or keys. Receipts are kept in memory and are gone after a restart. When the store is full, it drops events of finished requests, roughly in the order in which they finished, one by one and not as whole receipts: the `completeness` of such a receipt first becomes `incomplete`, and the receipt is not found once all its events are gone. A request that is still open keeps its events as long as there is a finished one to drop.
 
 The [contracts](docs/m2a-contracts.md) have the exact rules.
 

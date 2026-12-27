@@ -451,7 +451,8 @@ defmodule RouteStore.Foreground.Composition do
   @authority_restarts 3
   @authority_restart_s 5
   # The receipts store's limits, at the contract §2 ceilings. An event past the first is
-  # dropped and marked, and the request goes on; past the second, the oldest event goes.
+  # dropped and marked, and the request goes on; past the second, finished
+  # requests lose their events, before any open one does.
   @receipt_limits [max_pending: 1_024, max_retained: 32_768]
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]

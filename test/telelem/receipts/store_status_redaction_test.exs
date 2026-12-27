@@ -266,22 +266,22 @@ defmodule Telelem.Receipts.StoreStatusRedactionTest do
     table
   end
 
-  # The marker is in both of the store's tables, not in its state, and no other process can
+  # The marker is in the store's tables, not in its state, and no other process can
   # read the tables. The function runs in the store, also while that is suspended.
   defp assert_private_marker!(store) do
     test = self()
 
     state =
       :sys.replace_state(store, fn s ->
-        send(test, {:tables, for(t <- [s.records, s.by_key], do: :ets.tab2list(t))})
+        send(test, {:tables, for(t <- [s.records, s.by_key, s.queue], do: :ets.tab2list(t))})
         s
       end)
 
-    assert_receive {:tables, [records, by_key]}
-    assert raw?(records) and raw?(by_key)
+    assert_receive {:tables, [records, by_key, queue]}
+    assert raw?(records) and raw?(by_key) and raw?(queue)
     refute raw?(state)
 
-    for t <- [state.records, state.by_key],
+    for t <- [state.records, state.by_key, state.queue],
         do: assert_raise(ArgumentError, fn -> :ets.tab2list(t) end)
   end
 

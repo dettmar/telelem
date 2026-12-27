@@ -20,16 +20,18 @@ defmodule Telelem.Receipts.Store do
   ## Limits (options and their defaults)
 
     * `max_pending: 256` – pending slots (hard bound on unswept records)
-    * `max_retained: 1024` – retained records; the oldest published record is
-      evicted first. Eviction is counted (`evicted`) and recorded only on the
-      receipt's own entry: a partly evicted receipt reports `:evicted` (plus
-      the resulting sequence gaps), a fully evicted one is not found. It never
-      sets a shared loss slot, so routine retention cannot make other
-      receipts incomplete. If the same live writer publishes again after its
-      receipt was fully evicted, the new entry starts above sequence one and
-      reads `:missing_sequence`/`:no_ingress`. Request-ID reuse by another
-      writer after full eviction is forbidden by the contract and is not
-      detected (the earlier owner is forgotten with the entry).
+    * `max_retained: 1024` – retained records; above it, finished requests lose
+      theirs first ("Retention" below). Eviction is counted (`evicted`) and
+      recorded only on the receipt's own entry: a partly evicted receipt
+      reports `:evicted` (plus the resulting sequence gaps), a fully evicted
+      one is not found. It never sets a shared loss slot, so routine retention
+      cannot make other receipts incomplete. If the same live writer publishes
+      again after its receipt was fully evicted, the new entry starts above
+      sequence one and reads `:missing_sequence`/`:no_ingress`. A record that
+      the evicting sweep missed can also start a new entry, which is never
+      complete ("Retention"). Request-ID reuse by another writer after full
+      eviction is forbidden by the contract and is not detected (the earlier
+      owner is forgotten with the entry).
     * `max_event_bytes: 512` – canonical encoding per event
     * `loss_slots: 1024` – fixed number of per-receipt loss flags
     * `sweep_ms: 10` – pending sweep interval while the store is awake
@@ -38,12 +40,57 @@ defmodule Telelem.Receipts.Store do
   the contract ceilings (`Telelem.Receipts.Producer.within_ceilings?/1`).
 
   These bound event storage, not VM or process memory. Retained records and
-  the per-request index are in two private ETS tables of this process, so its
-  garbage collections do not copy them; the rows of a sweep and the receipt
-  built for a reply are ordinary heap data.
+  the per-request index and queue are in private ETS tables of this process,
+  so its garbage collections do not copy them; the rows of a sweep and the
+  receipt built for a reply are ordinary heap data.
 
   The required option `mode: :sandbox | :serving` is the store's binding
   mode; readers must have the same mode.
+
+  ## Retention
+
+  The store keeps its requests in one queue. Above `max_retained`, the request
+  at the front loses its oldest record, until the limit holds:
+
+    1. finished requests, in the order of the sweeps that first counted them as
+       finished;
+    2. then open requests, the one that began first at the front.
+
+  A request counts as finished once a sweep has retained its terminal or found
+  its writer's process dead, and as open until then. Once its last retained
+  record is evicted it is forgotten, and so is whether it had finished.
+
+  Guaranteed, whatever the timing:
+
+    * An open request loses nothing while one that counts as finished has a
+      record left. So a stream may stay open while any number of others come
+      and go.
+    * A request that counts as finished by its terminal loses nothing until all
+      that an earlier sweep counted as finished by theirs are forgotten. So its
+      receipt ages from its end, not from its beginning.
+    * No sweep leaves more than `max_retained` records, even if all are of open
+      requests. Serving does not get there at the contract ceilings: its
+      connections bound the open requests.
+    * A receipt that lost a record is never complete. A coordinator's terminal
+      is its last record, so either a number before it is missing or there is
+      no terminal.
+
+  Best effort:
+
+    * The order within one sweep: first those found dead, then by the stamps of
+      the terminals. A writer can be held up between taking its stamp and
+      publishing, so that is not always the order in which they finished.
+      Stamps of different sweeps are never compared.
+    * The place of a request whose process was found dead before its terminal
+      was retained: it was killed, or its terminal was dropped or missed. A
+      sweep takes the slots one after another, so it misses a record published
+      into one that it has passed; the next sweep takes it. So this can also be
+      a request that ended normally.
+    * The place of any request that is forgotten in the sweep that missed a
+      record of it. The next sweep takes that record in like one of a new
+      request, so the receipt may be found again, never complete, if the
+      record survives eviction. Requests that finished later can then lose
+      records first.
 
   ## Reads
 
@@ -175,10 +222,16 @@ defmodule Telelem.Receipts.Store do
        max_retained: opts[:max_retained],
        retained: 0,
        # Private tables, not heap data: garbage collection would copy up to 32,768 records.
-       # {{stamp, key}, {seq, dropped_before, event}}, oldest published first
-       records: :ets.new(__MODULE__.Records, [:ordered_set, :private]),
-       # {key, stamps of its retained records, owner, writer_conflict?, evicted?}
-       by_key: :ets.new(__MODULE__.ByKey, [:set, :private])
+       # {{stamp, key}, {seq, dropped_before, event}}
+       records: :ets.new(__MODULE__.Records, [:set, :private]),
+       # {key, place in `queue`, stamps of its retained records, owner, writer_conflict?,
+       # evicted?}
+       by_key: :ets.new(__MODULE__.ByKey, [:set, :private]),
+       # {{sweep | :open, stamp, key}, owner}, one for each key in `by_key`, first to go first
+       # ("Retention"). Atoms sort after integers, so open requests come last.
+       queue: :ets.new(__MODULE__.Queue, [:ordered_set, :private]),
+       # Those that took records.
+       sweeps: 0
      }}
   end
 
@@ -365,19 +418,21 @@ defmodule Telelem.Receipts.Store do
   defp permitted?(_), do: false
 
   # Take every occupied slot, then ingest in publication-stamp order (slot
-  # order is meaningless). Reads order by sequence, not by this order.
+  # order is meaningless). Reads order by sequence, not by this order. A record
+  # published meanwhile into a slot already passed waits for the next sweep.
   defp sweep(%{producer: p} = s) do
     if :ets.info(p.table, :size) == 0 do
       s
     else
       # A read can get here before the producers' `:wake`. Slots are freed only awake, which
       # bounds those messages.
-      s = wake(s)
+      s = wake(%{s | sweeps: s.sweeps + 1})
 
       1..p.max_pending
       |> Enum.flat_map(&:ets.take(p.table, &1))
       |> Enum.sort_by(&elem(&1, 1))
       |> Enum.reduce(s, &ingest(&2, &1))
+      |> finish_dead()
       |> evict()
     end
   end
@@ -410,34 +465,68 @@ defmodule Telelem.Receipts.Store do
     s
   end
 
-  defp retain(s, stamp, key, owner, record) do
-    entry =
+  defp retain(s, stamp, key, owner, {_seq, _dropped, event} = record) do
+    {_, place, _, _, _, _} =
+      entry =
       case :ets.lookup(s.by_key, key) do
-        [{_, stamps, first, conflict?, evicted?}] ->
-          {key, [stamp | stamps], first, conflict? or first != owner, evicted?}
+        [{_, place, stamps, first, conflict?, evicted?}] ->
+          {key, place, [stamp | stamps], first, conflict? or first != owner, evicted?}
 
         [] ->
-          {key, [stamp], owner, false, false}
+          place = {:open, stamp, key}
+          true = :ets.insert(s.queue, {place, owner})
+          {key, place, [stamp], owner, false, false}
       end
 
     true = :ets.insert(s.by_key, entry)
     true = :ets.insert(s.records, {{stamp, key}, record})
+    if event.kind == :terminal, do: finish(s, place, stamp)
     %{s | retained: s.retained + 1}
   end
+
+  defp finish(s, {:open, _, key} = place, stamp) do
+    [{_, owner}] = :ets.take(s.queue, place)
+    place = {s.sweeps, stamp, key}
+    true = :ets.insert(s.queue, {place, owner})
+    true = :ets.update_element(s.by_key, key, {2, place})
+  end
+
+  # Only the first finish counts, so a later record does not make a receipt younger, unless
+  # the request was forgotten in between.
+  defp finish(_s, _place, _stamp), do: true
+
+  # In every sweep, not only when there is something to evict: else requests that died long
+  # ago would go after one that has just finished. Stamps start at 1, so 0 is before them.
+  # Best effort: a record of the dead writer, also its terminal, may still be pending.
+  defp finish_dead(s) do
+    for {place, owner} <- :ets.match_object(s.queue, {{:open, :_, :_}, :_}),
+        not alive?(owner),
+        do: finish(s, place, 0)
+
+    s
+  end
+
+  # A pid of another node can only come from a row written without a Writer.
+  defp alive?(pid), do: node(pid) == node() and Process.alive?(pid)
 
   defp evict(%{retained: n, max_retained: max} = s) when n <= max, do: s
 
   defp evict(%{producer: p} = s) do
-    {stamp, key} = oldest = :ets.first(s.records)
-    true = :ets.delete(s.records, oldest)
-    [{_, stamps, owner, conflict?, _}] = :ets.lookup(s.by_key, key)
+    {_, _, key} = place = :ets.first(s.queue)
+    [{_, _, stamps, owner, conflict?, _}] = :ets.lookup(s.by_key, key)
+    stamp = Enum.min(stamps)
+    true = :ets.delete(s.records, {stamp, key})
 
     # Counted, but no shared loss slot (see moduledoc): entry-local only.
     Producer.count(p, :evicted)
 
     case List.delete(stamps, stamp) do
-      [] -> :ets.delete(s.by_key, key)
-      left -> :ets.insert(s.by_key, {key, left, owner, conflict?, true})
+      [] ->
+        true = :ets.delete(s.by_key, key)
+        true = :ets.delete(s.queue, place)
+
+      left ->
+        true = :ets.insert(s.by_key, {key, place, left, owner, conflict?, true})
     end
 
     evict(%{s | retained: s.retained - 1})
@@ -445,7 +534,7 @@ defmodule Telelem.Receipts.Store do
 
   defp read(s, key) do
     case :ets.lookup(s.by_key, key) do
-      [{_, stamps, _owner, conflict?, evicted?}] ->
+      [{_, _, stamps, _owner, conflict?, evicted?}] ->
         ctx = %{
           lost?: Producer.lost?(s.producer, key),
           evicted?: evicted?,
