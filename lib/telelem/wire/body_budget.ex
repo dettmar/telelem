@@ -7,7 +7,8 @@ defmodule Telelem.Wire.BodyBudget do
       take(pid, bytes, client_socket) -> {:ok, share} | :full | :error
       hand_over(share, pid) -> :ok      # before that process gets the body
       sending(share, upstream_socket) -> :ok   # by the attempt, before it sends
-      arrived?(upstream_socket) -> boolean     # by the attempt, before it reports a success
+      sent(upstream_socket) -> bytes           # by the attempt, directly after it sent
+      arrived(upstream_socket, bytes) -> :yes | :no | :gone   # before it reports a success
 
   `Telelem.Serve.HTTP` takes a share of the announced length after authentication and
   routing and **before it reads any of the body**. Without room the request is refused
@@ -38,11 +39,11 @@ defmodule Telelem.Wire.BodyBudget do
   read therefore holds a share no longer than our own processes live.
 
   **Not after a success.** Thrown away must never be a part of a request that ends as a
-  success. So the attempt first asks `arrived?/1`: whether the upstream's TCP has
+  success. So the attempt first asks `arrived/2`: whether the upstream's TCP has
   acknowledged every byte. Only then can it succeed, and only then is the socket set back
-  to an ordinary close, without a reset. Nothing is queued any more at that moment, here or
-  in the kernel, and nothing but TLS's own closing message follows, so such a port cannot
-  stay either.
+  to an ordinary close, without a reset. Nothing of the request is queued any more at that
+  moment, here or in the kernel, and nothing but TLS's own closing message follows, so such
+  a port cannot stay either.
 
   When an attempt is gone and its port is not, the port is also ended at once, since its
   TLS processes would try for about 10 s to close in an orderly way. That is only ever the
@@ -76,9 +77,11 @@ defmodule Telelem.Wire.BodyBudget do
   @call_ms 1_000
   # When to look again for a port that was still there when everything else had gone.
   @look_ms 20
-  # IPPROTO_TCP and TCP_INFO.
+  # IPPROTO_TCP, TCP_INFO, and two of the kernel's TCP states.
   @tcp 6
   @tcp_info 11
+  @established 1
+  @close_wait 8
 
   @opaque share :: {pid(), reference()}
 
@@ -146,25 +149,62 @@ defmodule Telelem.Wire.BodyBudget do
   end
 
   @doc """
-  Whether the other side's TCP has acknowledged everything that was sent on this `:ssl`
-  socket. Then the socket also closes in the ordinary way again (`sending/2` changed that).
-  Says nothing about whether the other side's program has read it. `false` if that is not
-  known, as for a socket that is closed already.
-
-  The two counts in the kernel's `struct tcp_info` (Linux 4.6 or later, whose layout only
-  ever grows at its end): packets sent and not acknowledged, and bytes not sent yet.
+  Every byte that this `:ssl` socket's TCP connection was given to send since it was opened:
+  the handshake, what TLS adds, and earlier requests too, and also what is still queued.
+  `ssl` answers a send only once its bytes are counted here. `:infinity`, which nothing
+  reaches, if it cannot be asked.
   """
-  @spec arrived?(term()) :: boolean()
-  def arrived?(sock) do
-    # The queue here first: what leaves it is in the kernel's counts afterwards.
+  @spec sent(term()) :: non_neg_integer() | :infinity
+  def sent(sock) do
     with {:ok, _pids, port} <- parts(sock),
-         {:ok, [send_pend: 0]} <- :inet.getstat(port, [:send_pend]),
-         {:ok, [{:raw, @tcp, @tcp_info, info}]} <-
-           :inet.getopts(port, [{:raw, @tcp, @tcp_info, 148}]),
-         <<_::binary-size(24), 0::32, _::binary-size(116), 0::32>> <- info do
-      :inet.setopts(port, linger: {false, 0}) == :ok
+         {:ok, [send_oct: n]} <- :inet.getstat(port, [:send_oct]) do
+      n
     else
-      _ -> false
+      _ -> :infinity
+    end
+  end
+
+  @doc """
+  Whether the other side's TCP has acknowledged the first `sent` bytes of this connection
+  (`sent/1`, asked directly after a request was written). It says nothing about whether the
+  other side's program has read them.
+
+    * `:yes`: they are acknowledged, and the connection is alive. The socket then also closes
+      in the ordinary way again (`sending/2` changed that).
+    * `:no`: they are not, or the connection was reset.
+    * `:gone`: the socket is closed here, or the kernel does not say. Nobody can tell any
+      more. It takes nothing back from an earlier `:yes`.
+
+  Two fields of one read of the kernel's `struct tcp_info`, whose layout only ever grows at
+  its end:
+
+    * `tcpi_bytes_acked` (Linux 4.1). Only a cumulative acknowledgement raises it, by what
+      it covers. A reset, a close, a selective acknowledgement, a retransmission or a closed
+      window does not. It covers the whole life of the connection, as `sent/1` does. It also
+      counts this side's SYN as one byte, so it must be **more** than `sent`: with as many,
+      the last byte is still missing.
+    * `tcpi_state`: ESTABLISHED, or CLOSE_WAIT if the other side has ended its sending only.
+
+  What is still outstanding is no proof: a reset empties that queue, and then its count is
+  zero as well.
+  """
+  @spec arrived(term(), non_neg_integer() | :infinity) :: :yes | :no | :gone
+  def arrived(sock, sent) do
+    with {:ok, _pids, port} <- parts(sock),
+         {:ok, [{:raw, @tcp, @tcp_info, info}]} <-
+           :inet.getopts(port, [{:raw, @tcp, @tcp_info, 128}]) do
+      case info do
+        # Any integer is less than `:infinity`, an atom.
+        <<state, _::binary-size(119), acked::native-64>>
+        when state in [@established, @close_wait] and acked > sent ->
+          _ = :inet.setopts(port, linger: {false, 0})
+          :yes
+
+        _ ->
+          :no
+      end
+    else
+      _ -> :gone
     end
   end
 

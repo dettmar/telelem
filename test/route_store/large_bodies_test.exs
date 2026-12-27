@@ -313,6 +313,53 @@ defmodule RouteStore.LargeBodiesTest do
     end
   end
 
+  for {name, how} <- [{"a reset", :resets}, {"its FIN, which closes the socket here", :ends}] do
+    test "a complete early answer, then #{name}: never a success, whenever that comes", ctx do
+      # Milliseconds before the answer, and from there to the end. With 60 the request has been
+      # written; then an end at once is often there before the gateway can ask anything.
+      times = [{0, 0}, {0, 5}, {0, 100}, {60, 0}, {60, 0}, {60, 0}, {60, 0}, {60, 1}, {60, 30}]
+
+      for bytes <- [@mib + 1, 12 * @mib], time <- times do
+        g = gateway!(ctx, a: {unquote(how), IO.iodata_to_binary(whole()), time})
+        raw = chat!(g, body(bytes))
+        refute status(raw) == 200
+        refute raw =~ "[DONE]"
+        # Either the answer had started, or the end came first and it is an error.
+        assert outcome!(g, raw) in ["incomplete", "failed"]
+        assert_receive :unread_connection, @t
+        refute_received :unread_connection
+        empty!(g)
+        stopped!(g)
+      end
+    end
+  end
+
+  test "a complete early answer on a kept connection: what an earlier request sent does not count for this one",
+       ctx do
+    g = gateway!(ctx)
+    script(g, whole() ++ [:freeze])
+    sock = connect!(g)
+    RawClient.send!(sock, post(body(900_000)))
+    assert %{status: 200} = RawClient.response!(sock)
+    kept!(g)
+
+    # The upstream does not read any more, but still answers. Not before the request is on
+    # its way: the kept connection is among these ports, and the next client's is not.
+    ports = Port.list()
+    client = Task.async(fn -> chat!(g, body(12 * @mib)) end)
+    until!(fn -> Enum.any?(ports, &(pend(&1) > @mib)) end)
+    Peer.tell(conns(), 1, [IO.iodata_to_binary(whole())])
+    raw = Task.await(client, @t)
+    # On that connection, and on no other.
+    refute_received {:a, {:conn, 2, _}}
+    assert [{_, :a}] = arrivals()
+    assert RawClient.parse(raw) == :more
+    refute raw =~ "[DONE]"
+    assert outcome!(g, raw) == "incomplete"
+    empty!(g)
+    stopped!(g)
+  end
+
   test "a complete answer before the upstream reads, but after it has the whole body: a success that gets there whole",
        ctx do
     # Longer than `ssl` waits for the other side to close (5 s).
@@ -844,6 +891,25 @@ defmodule RouteStore.LargeBodiesTest do
     :ok = :inet.setopts(port, active: true)
     true = :erlang.resume_process(tls)
     send(test, {:read_later, all_of(s, [])})
+  end
+
+  # Reads nothing, answers, and then resets the connection or ends its sending.
+  defp unread(l, test, {how, bytes, {before, ms}} = does) when how in [:resets, :ends] do
+    with {:ok, t} <- :ssl.transport_accept(l), {:ok, s} <- :ssl.handshake(t, 5_000) do
+      true = s |> elem(2) |> :erlang.suspend_process()
+      :ok = s |> elem(1) |> :inet.setopts(active: false, linger: {true, 0})
+      send(test, :unread_connection)
+      Process.sleep(before)
+      :ok = :ssl.send(s, bytes)
+      if ms > 0, do: Process.sleep(ms)
+      port = elem(s, 1)
+
+      if how == :resets,
+        do: true = Process.exit(port, :kill),
+        else: :ok = :gen_tcp.shutdown(port, :write)
+
+      unread(l, test, does)
+    end
   end
 
   defp unread(l, test, does) do

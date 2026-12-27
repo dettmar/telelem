@@ -223,22 +223,113 @@ defmodule Telelem.WireBodyBudgetTest do
       assert B.sending({budget!([]), make_ref()}, sock) == :ok
       :ok = :gen_tcp.send(port, :binary.copy("x", bytes))
       assert queued(port) > 0 == queued?
-      refute B.arrived?(sock)
+      sent = B.sent(sock)
+      # What is still queued here counts as sent.
+      assert sent == bytes
+      assert B.arrived(sock, sent) == :no
       assert :inet.getopts(port, [:linger]) == {:ok, linger: {true, 0}}
 
-      # All but the last bytes, which are more than fits into the other side's buffer.
+      # All but the last bytes, which are more than fits into the other side's buffer: its
+      # window is closed.
       left = div(@mib, 2)
       {:ok, _} = :gen_tcp.recv(far, bytes - left, @t)
       assert queued(port) == 0
-      refute B.arrived?(sock)
+      Process.sleep(50)
+      assert B.arrived(sock, sent) == :no
       {:ok, _} = :gen_tcp.recv(far, left, @t)
-      # The last acknowledgement can take a moment.
-      assert Enum.any?(1..200, fn _ -> B.arrived?(sock) or Process.sleep(10) != :ok end)
+      yes!(sock, sent)
       assert :inet.getopts(port, [:linger]) == {:ok, linger: {false, 0}}
       :ok = :gen_tcp.close(port)
       assert :gen_tcp.recv(far, 0, @t) == {:error, :closed}
-      refute B.arrived?(sock)
+      assert B.arrived(sock, sent) == :gone
     end
+  end
+
+  test "arrived: a reset is no acknowledgement, although it leaves nothing outstanding" do
+    # The other side delays its acknowledgement by 40 ms or more, normally: long enough for
+    # a reset before it. If one comes all the same, that try shows nothing.
+    shown =
+      for _ <- 1..20 do
+        {port, far, sock} = pair!()
+        # An early answer, which nobody here has read yet.
+        :ok = :gen_tcp.send(far, "answer")
+        # Traffic before the request, all of it acknowledged: a handshake, or a request.
+        :ok = :gen_tcp.send(port, String.duplicate("h", 3_000))
+        yes!(sock, B.sent(sock))
+        :ok = B.sending({budget!([]), make_ref()}, sock)
+
+        # One byte: the SYN, which the kernel counts too, must not stand in for it.
+        :ok = :inet.setopts(far, [{:raw, 6, 12, <<0::32>>}])
+        :ok = :gen_tcp.send(port, "x")
+        sent = B.sent(sock)
+        assert sent == 3_001
+        before = info(port)
+        answer = B.arrived(sock, sent)
+        reset!(far, port)
+        later = info(port)
+
+        if before.unacked == 1 and later.acked == before.acked do
+          assert answer == :no
+          # What the check asked before: nothing outstanding, nothing unsent, nothing here.
+          assert %{state: 7, unacked: 0, unsent: 0} = later
+          assert queued(port) == 0
+          assert B.arrived(sock, sent) == :no
+          assert :inet.getopts(port, [:linger]) == {:ok, linger: {true, 0}}
+          :shown
+        end
+      end
+
+    assert :shown in shown
+  end
+
+  test "arrived: no yes from a connection that was reset, also if all was acknowledged before" do
+    {port, far, sock} = pair!()
+    :ok = :gen_tcp.send(port, "all of it")
+    sent = B.sent(sock)
+    yes!(sock, sent)
+    reset!(far, port)
+    assert info(port).acked > sent
+    assert B.arrived(sock, sent) == :no
+  end
+
+  test "arrived: the other side's FIN alone says nothing, and does not hide an acknowledgement" do
+    # It ends its sending first, and reads on.
+    {port, far, sock} = pair!(recbuf: 4096)
+    :ok = :gen_tcp.shutdown(far, :write)
+    until_state!(port, 8)
+    :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
+    sent = B.sent(sock)
+    assert B.arrived(sock, sent) == :no
+    {:ok, _} = :gen_tcp.recv(far, @mib, @t)
+    yes!(sock, sent)
+    assert info(port).state == 8
+
+    # It reads all, and then closes.
+    {port, far, sock} = pair!()
+    :ok = :gen_tcp.send(port, "all of it")
+    {:ok, "all of it"} = :gen_tcp.recv(far, 9, @t)
+    :ok = :gen_tcp.close(far)
+    until_state!(port, 8)
+    assert B.arrived(sock, B.sent(sock)) == :yes
+
+    # It closes with a part unread: Linux then sends a reset.
+    {port, far, sock} = pair!(recbuf: 4096)
+    :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
+    :ok = :gen_tcp.close(far)
+    until_state!(port, 7)
+    assert B.arrived(sock, B.sent(sock)) == :no
+  end
+
+  test "arrived: this side's own FIN does not count for a byte of the request" do
+    {port, far, sock} = pair!(recbuf: 4096)
+    :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
+    sent = B.sent(sock)
+    :ok = :gen_tcp.shutdown(port, :write)
+    assert B.arrived(sock, sent) == :no
+    {:ok, _} = :gen_tcp.recv(far, @mib, @t)
+    {:error, :closed} = :gen_tcp.recv(far, 0, @t)
+    # All of it is there, and so is the FIN, but this side has closed: not asked again.
+    assert B.arrived(sock, sent) == :no
   end
 
   test "arrived: a close before that is a reset, and no form or port that is unknown is a yes" do
@@ -252,10 +343,55 @@ defmodule Telelem.WireBodyBudgetTest do
     :ok = :gen_tcp.close(port)
     assert {:error, :econnreset} = drained(far)
 
-    for bad <- [nil, {}, {:other, 1, 2, 3}, sock(idle!(), idle!())], do: refute(B.arrived?(bad))
+    for bad <- [nil, {}, {:other, 1, 2, 3}, sock(idle!(), idle!())] do
+      assert B.sent(bad) == :infinity
+      assert B.arrived(bad, 0) == :gone
+    end
+
+    # A count that could not be read is never reached.
+    {_port, _far, live} = pair!()
+    assert B.arrived(live, 0) == :yes
+    assert B.arrived(live, :infinity) == :no
   end
 
   # ── helpers ─────────────────────────────────────────────────────────────
+
+  # A connection: this side's port, the other side, and this side's port as `ssl` has it.
+  defp pair!(opts \\ []) do
+    {:ok, l} = :gen_tcp.listen(0, [ip: {127, 0, 0, 1}, active: false, mode: :binary] ++ opts)
+    {:ok, at} = :inet.port(l)
+
+    {:ok, port} =
+      :gen_tcp.connect({127, 0, 0, 1}, at, active: false, nodelay: true, sndbuf: 4 * @mib)
+
+    {:ok, far} = :gen_tcp.accept(l)
+    {port, far, sock(idle!(), idle!(), port)}
+  end
+
+  # The last acknowledgement can take a moment.
+  defp yes!(sock, sent),
+    do: assert(Enum.any?(1..200, fn _ -> B.arrived(sock, sent) == :yes or pause() end))
+
+  defp pause, do: Process.sleep(10) != :ok
+
+  # The kernel's own view, with the counts that a reset sets to zero.
+  defp info(port) do
+    {:ok, [{:raw, 6, 11, bin}]} = :inet.getopts(port, [{:raw, 6, 11, 148}])
+
+    <<state, _::binary-size(23), unacked::native-32, _::binary-size(92), acked::native-64,
+      _::binary-size(16), unsent::native-32>> = bin
+
+    %{state: state, unacked: unacked, unsent: unsent, acked: acked}
+  end
+
+  defp until_state!(port, state),
+    do: assert(Enum.any?(1..200, fn _ -> info(port).state == state or pause() end))
+
+  defp reset!(far, port) do
+    :ok = :inet.setopts(far, linger: {true, 0})
+    :ok = :gen_tcp.close(far)
+    until_state!(port, 7)
+  end
 
   defp drained(far) do
     with {:ok, _} <- :gen_tcp.recv(far, 0, @t), do: drained(far)

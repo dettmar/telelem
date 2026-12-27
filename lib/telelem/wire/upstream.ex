@@ -273,14 +273,19 @@ defmodule Telelem.Wire.Upstream do
   the attempt then ends with `{:protocol_violation, :too_early}` and the claim `:possible`,
   and not as a success: the `[DONE]` is not passed on.
 
-    * It asks `BodyBudget.arrived?/1`, for a request with a share, and for any other one
-      that was not all taken by the kernel at once. It asks every 20 ms and with each
-      delivery until the answer is yes, and a last time before the success.
+    * This is asked for a request with a share, and for any other one that was not all taken
+      by the kernel at once. Directly after the write the attempt notes how much the
+      connection was given to send so far (`BodyBudget.sent/1`), and `BodyBudget.arrived/2`
+      says whether all of that is acknowledged. It asks every 20 ms and with each delivery
+      until the answer is yes, and a last time before the success.
+    * Only an acknowledgement is a yes. No answer, a reset, or a count that cannot be read is
+      none, and without one there is no success.
     * An upstream that has read the whole request before it ends its answer has
       acknowledged it with that answer, at the latest. So it gets its success, but for
       the next point.
-    * Once the upstream has closed the connection, nobody can tell any more. If the attempt
-      has no yes by then, it is no success. That takes an upstream that sends its whole
+    * Once the connection is closed here, because the upstream closed or reset it, nobody can
+      tell any more. An earlier yes then still counts: what was acknowledged did arrive. If
+      there is none, it is no success. That takes an upstream that sends its whole
       answer and closes in one burst, within about 20 ms after the end of the request.
     * Every other end stays what it was: a 413 or 429 that comes early is passed on.
     * A small request that the kernel took at once is not asked about. The kernel sends the
@@ -714,9 +719,10 @@ defmodule Telelem.Wire.Upstream do
       long: gate != nil and Keyword.get(opts, :long, false),
       # When the queued rest of the request must have left, or nil if none is known.
       send_by: nil,
-      # Whether the upstream is known to have the whole request, as far as that matters
-      # ("An answer that is too early").
-      arrived: true,
+      # See "An answer that is too early". `sent`: what the upstream must have acknowledged
+      # before a success, or nil if that is not asked. `arrived`: whether it once had.
+      sent: nil,
+      arrived: false,
       # When the wait for a byte began, if a look at that queue interrupted it, else nil.
       idle_from: nil,
       since_ms: nil,
@@ -1119,9 +1125,9 @@ defmodule Telelem.Wire.Upstream do
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
         by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
-        s = %{s | send_by: by, arrived: s.share == nil and not sending?}
-        unless s.arrived, do: Process.send_after(self(), @look, @look_ms)
-        loop(s)
+        ask? = s.share != nil or sending?
+        if ask?, do: Process.send_after(self(), @look, @look_ms)
+        loop(%{s | send_by: by, sent: if(ask?, do: BodyBudget.sent(s.sock))})
 
       {:error, conn, reason} ->
         # Bytes may or may not have left: possible arrival, never fail over.
@@ -1259,9 +1265,21 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  # See "An answer that is too early" in the moduledoc. Nothing is asked once it is known.
+  # See "An answer that is too early" in the moduledoc.
+  defp arrived(%{sent: nil} = s), do: s
   defp arrived(%{arrived: true} = s), do: s
-  defp arrived(s), do: %{s | arrived: BodyBudget.arrived?(s.sock)}
+  defp arrived(s), do: %{s | arrived: BodyBudget.arrived(s.sock, s.sent) == :yes}
+
+  # The last question, directly before a success. An earlier yes counts only if nobody can
+  # answer any more: a connection that is seen to be reset has none.
+  defp arrived?(%{sent: nil}), do: true
+
+  defp arrived?(s) do
+    case BodyBudget.arrived(s.sock, s.sent) do
+      :gone -> s.arrived
+      answer -> answer == :yes
+    end
+  end
 
   # An ordinary close waits until the queue is empty.
   defp close(s) do
@@ -1591,8 +1609,7 @@ defmodule Telelem.Wire.Upstream do
         s
 
       success?(s) ->
-        s = arrived(s)
-        if s.arrived, do: authorize_done(s), else: stop(s, {:protocol_violation, :too_early})
+        if arrived?(s), do: authorize_done(s), else: stop(s, {:protocol_violation, :too_early})
 
       # End without finish: the coordinator reports incomplete.
       true ->
