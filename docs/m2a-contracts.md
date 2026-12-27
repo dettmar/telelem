@@ -69,9 +69,9 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | The whole request | `deadline_ms` | `deadline_ms`, at most 65 minutes |
 
 - *Output* on a long route is what starts a response (below, "What starts the response"). Comment lines, events without output, a part of an event and `[DONE]` do not extend a limit. So an upstream that sends only heartbeats is ended like a silent one. Comments that come after the first output are still passed on.
-- *A slow client.* The 5 minutes stand still while the gateway does not read from the upstream because the client has yet to take what is there.
+- *A slow client.* The 5 minutes stand still while the gateway does not read from the upstream because the client has yet to take events that are there. They do not if an unfinished part of the upstream's own answer is what stops the reading.
 - *What the client gets.* A body that takes too long: 408, with nothing sent upstream. A limit on the upstream before the response starts: 504, with `x-should-retry: false` if the request may have been sent. After the start: a cut stream, and the receipt says `incomplete`. Nothing is sent again, and no backup is opened.
-- *Sending* is over when the kernel has taken the whole request, whether or not the upstream reads it. On other routes this limit is checked only when something arrives from the upstream; if nothing does, the 30 seconds without a byte end the request.
+- *Sending* is over when the kernel has taken the whole request, whether or not the upstream reads it. Nothing that the upstream sends meanwhile extends this limit.
 
 *Known limits.* A dead upstream is noticed later on a long route. So is a client that leaves: the gateway notices it at its next write, so the slot and the upstream's work can go on for up to 10 minutes before the first output, and up to 5 minutes after it. A stop of the gateway cuts every open answer after about a second, however long it has been running. On other routes, the time to read the client's body counts toward the deadline, so a client that sends slowly can leave the upstream too little time, and that timeout can count as a failure of the deployment in the rule above (D-064). This must be decided before any real provider is connected.
 

@@ -169,6 +169,24 @@ defmodule RouteStore.LongRoutesTest do
     stopped!(g)
   end
 
+  # Bytes that are no part of an event yet. Over `high_water` of them, so the attempt stops
+  # reading, and nothing waits for the client.
+  for {part, start} <- [{"chunk header", "5;"}, {"trailer", "0\r\nx-part: "}] do
+    test "long: an unfinished #{part} that fills the attempt after output does not stop the silence limit",
+         ctx do
+      g = gateway!(ctx, @long, %{silence_ms: 600})
+      part = unquote(start) <> String.duplicate("e", 200_000)
+      script(g, [@head, chunk(event("one")), part, :hold])
+      {ms, raw} = timed(fn -> chat!(g) end)
+      assert raw =~ "one"
+      assert RawClient.parse(raw) == :more
+      assert ms in 600..@soon
+      assert {"incomplete", _} = receipt!(g, raw)
+      once!(g)
+      stopped!(g)
+    end
+  end
+
   # ── other routes ────────────────────────────────────────────────────────
 
   test "60 s is not a long route: any byte counts, silence is response_timeout_ms, and the switch is asked",
@@ -222,6 +240,33 @@ defmodule RouteStore.LongRoutesTest do
       assert arrivals() == []
       stopped!(g)
     end
+  end
+
+  test "other: one heartbeat just before send_timeout_ms does not put the limit off", ctx do
+    limits = %{send_timeout_ms: 800, response_timeout_ms: 5_000}
+    g = gateway!(ctx, 60_000, limits, a: :deaf_one_beat)
+    body = unique() <> String.duplicate("x", @large - 100)
+    {ms, raw} = timed(fn -> chat!(g, body) end)
+    assert %{status: 504} = parsed(raw)
+    # The heartbeat comes after 500 ms or more, so the other limit is past 5.5 s.
+    assert ms in 800..4_500
+    assert {"failed", ["ingress", "dispatch", "terminal"]} = receipt!(g, raw)
+    assert_received :deaf_connection
+    refute_received :deaf_connection
+    stopped!(g)
+  end
+
+  test "other: a look at the queue that finds it empty does not extend the wait for a byte",
+       ctx do
+    limits = %{send_timeout_ms: 2_500, response_timeout_ms: 3_000}
+    g = gateway!(ctx, 60_000, limits, a: :late_reader)
+    body = unique() <> String.duplicate("x", @large - 100)
+    {ms, raw} = timed(fn -> chat!(g, body) end)
+    assert %{status: 504} = parsed(raw)
+    # A wait that began again at the look would end after 5.5 s.
+    assert ms in 3_000..5_000
+    assert_receive {:read, n} when n > @large - 100, @t
+    stopped!(g)
   end
 
   test "a body that comes slowly ends at body_ms in all, not per receive, and nothing is sent",
@@ -395,7 +440,7 @@ defmodule RouteStore.LongRoutesTest do
   defp script(g, steps), do: true = :ets.insert(g.does, {:steps, steps})
 
   # `limits` replaces fields of `Telelem.Wire.Limits`. `lanes`: `:refusing` for one that
-  # refuses every connect, `:deaf` or `:deaf_beating` for one that never reads a request.
+  # refuses every connect; the others are at `deaf_port/2`.
   defp gateway!(%{tmp_dir: dir}, deadline_ms, limits, lanes \\ [], body_ms \\ nil) do
     pki = pki()
     does = :ets.new(:does, [:public])
@@ -408,11 +453,8 @@ defmodule RouteStore.LongRoutesTest do
             :refusing ->
               refusing_port()
 
-            :deaf ->
-              deaf_port(pki, false)
-
-            :deaf_beating ->
-              deaf_port(pki, true)
+            deaf when deaf != nil ->
+              deaf_port(pki, deaf)
 
             nil ->
               Peer.start(pki, fn _ -> :ets.lookup_element(does, :steps, 2) end, &{lane, &1}).port
@@ -472,7 +514,7 @@ defmodule RouteStore.LongRoutesTest do
     on_exit(fn -> C.stop(c) end)
 
     c = update_in(c.http.primary.limits, &struct!(&1, limits))
-    deaf? = Enum.any?(lanes, fn {_, does} -> does in [:deaf, :deaf_beating] end)
+    deaf? = Enum.any?(lanes, fn {_, does} -> does != :refusing end)
     c = if deaf?, do: large_bodies(c), else: c
     c = if body_ms, do: put_in(c.http.primary.ingress.body_ms, body_ms), else: c
 
@@ -528,14 +570,19 @@ defmodule RouteStore.LongRoutesTest do
     port
   end
 
-  # Completes each handshake and reads nothing after it. With `beat?` it starts an answer
-  # all the same, and sends a comment every 100 ms.
-  defp deaf_port(pki, beat?) do
+  # Completes each handshake and reads nothing after it.
+  #
+  #   * `:deaf`: nor does it send anything.
+  #   * `:deaf_beating`: it starts an answer all the same, and sends a comment every 100 ms.
+  #   * `:deaf_one_beat`: the same with a single comment, after 500 ms.
+  #   * `:late_reader`: after 400 ms it does read all of the request, and says nothing.
+  defp deaf_port(pki, does) do
     test = self()
-    opts = [ip: {127, 0, 0, 1}, mode: :binary, active: false, recbuf: 4096, log_level: :none]
+    opts = [ip: {127, 0, 0, 1}, mode: :binary, active: false, log_level: :none]
+    opts = if does == :late_reader, do: opts, else: [recbuf: 4096] ++ opts
     {:ok, l} = :ssl.listen(0, opts ++ Keyword.take(pki.server, [:cert, :key]))
     {:ok, {_, port}} = :ssl.sockname(l)
-    pid = spawn(fn -> deaf(l, test, beat?) end)
+    pid = spawn(fn -> deaf(l, test, does) end)
 
     on_exit(fn ->
       :ssl.close(l)
@@ -545,15 +592,39 @@ defmodule RouteStore.LongRoutesTest do
     port
   end
 
-  defp deaf(l, test, beat?) do
+  defp deaf(l, test, does) do
     with {:ok, t} <- :ssl.transport_accept(l), {:ok, s} <- :ssl.handshake(t, 5_000) do
       # The socket's first two fields are its TCP port and its TLS process, which would
       # read ahead.
       true = s |> elem(2) |> :erlang.suspend_process()
-      :ok = s |> elem(1) |> :inet.setopts(active: false)
+      if does != :late_reader, do: :ok = s |> elem(1) |> :inet.setopts(active: false)
       send(test, :deaf_connection)
-      if beat?, do: spawn_link(fn -> beats(s, @head) end)
-      deaf(l, test, beat?)
+
+      case does do
+        :deaf ->
+          :ok
+
+        :deaf_beating ->
+          spawn_link(fn -> beats(s, @head) end)
+
+        :deaf_one_beat ->
+          pause(500)
+          :ok = :ssl.send(s, @head <> chunk(@comment))
+
+        :late_reader ->
+          pause(400)
+          true = s |> elem(2) |> :erlang.resume_process()
+          send(test, {:read, read_all(s, 0)})
+      end
+
+      deaf(l, test, does)
+    end
+  end
+
+  defp read_all(s, n) do
+    case :ssl.recv(s, 0, @t) do
+      {:ok, bytes} -> read_all(s, n + byte_size(bytes))
+      {:error, _} -> n
     end
   end
 

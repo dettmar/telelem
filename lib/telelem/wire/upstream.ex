@@ -259,9 +259,8 @@ defmodule Telelem.Wire.Upstream do
 
     * What the kernel has taken counts as sent, also if the upstream never reads it.
       The limits on waiting for an answer cover that.
-    * On a route that is not long, the second look comes with the next event after
-      `send_timeout_ms`, for example a byte from the upstream. Without any,
-      `response_timeout_ms` ends the attempt as before.
+    * The second look has its own time, on every route. Nothing that arrives puts it
+      off, and it does not extend the wait for a byte or for output.
     * An ordinary close waits for the queue, for minutes if the upstream does not
       read. So an attempt that ends with a queue that is not empty first has the socket
       give it up. Such a connection is never kept.
@@ -280,9 +279,10 @@ defmodule Telelem.Wire.Upstream do
   an event, no `[DONE]`. A model that is working can be silent for minutes; an
   upstream that sends only heartbeats must not hold a slot until the deadline.
 
-  While the attempt does not wait for the upstream (it holds too much, and the
-  client has yet to take it), `silence_ms` stands still. Once the read side has ended
-  neither limit applies: the upstream has nothing more to say.
+  While the attempt does not read because it holds whole events that the client has yet
+  to take, `silence_ms` stands still. If it stopped reading for another reason, such as
+  an unfinished chunk header that fills it, the limit goes on. Once the read side has
+  ended neither limit applies: the upstream has nothing more to say.
 
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
@@ -669,10 +669,12 @@ defmodule Telelem.Wire.Upstream do
       # nil, or %{holder:, key:} (see "Kept connections").
       reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
       # See "Long routes". `since_ms`: when sending began, then the last output.
-      # `stalled_ms`: since when the attempt does not wait for the upstream, or nil.
+      # `stalled_ms`: since when the attempt does not read because of the client, or nil.
       long: gate != nil and Keyword.get(opts, :long, false),
       # When the queued rest of the request must have left, or nil if none is known.
       send_by: nil,
+      # When the wait for a byte began, if a look at that queue interrupted it, else nil.
+      idle_from: nil,
       since_ms: nil,
       stalled_ms: nil,
       # Of `conn`: whether it came from the holder, when it was opened, and how
@@ -1091,6 +1093,9 @@ defmodule Telelem.Wire.Upstream do
     # nil outside a guarded owner: the clause below never matches then.
     stop_tok = s.stop_token
     ended? = s.ended != nil
+    now = now_ms()
+    idle_from = s.idle_from || now
+    s = if s.idle_from, do: %{s | idle_from: nil}, else: s
 
     receive do
       {@stop_tag, t} when t === stop_tok and stop_tok != nil ->
@@ -1140,11 +1145,13 @@ defmodule Telelem.Wire.Upstream do
         send(from, {ref, snapshot(s)})
         loop(s)
     after
-      idle_timeout(s) ->
+      idle_timeout(s, now, idle_from) ->
         cond do
           expired?(s) -> stop(s, :deadline)
           # The next turn decides.
           s.long -> loop(s)
+          # So does it here, and the wait for a byte goes on as if it had not ended.
+          s.send_by != nil and now_ms() >= s.send_by -> loop(%{s | idle_from: idle_from})
           true -> stop(s, {:upstream_timeout, s.limits.response_timeout_ms})
         end
     end
@@ -1152,22 +1159,18 @@ defmodule Telelem.Wire.Upstream do
 
   # Only time out while waiting for the upstream; waiting for credit is the
   # downstream's business (its send timeout ends it). Gated: both waits are
-  # also bounded by the time left to the deadline.
-  defp idle_timeout(%{gate: %{deadline: d}} = s) do
-    now = now_ms()
-
-    base =
-      cond do
-        not s.long -> legacy_idle_timeout(s)
-        s.send_by == nil -> output_left(s)
-        # An atom is more than any integer.
-        true -> min(output_left(s), max(s.send_by - now, 0))
-      end
-
+  # also bounded by the time left to the deadline, and to the look at the send queue.
+  defp idle_timeout(%{gate: %{deadline: d}} = s, now, idle_from) do
+    base = if s.long, do: output_left(s), else: idle_left(legacy_idle_timeout(s), now - idle_from)
+    # :infinity, an atom, is more than any integer.
+    base = if s.send_by, do: min(base, max(s.send_by - now, 0)), else: base
     wait_clamp(base, d, now)
   end
 
-  defp idle_timeout(s), do: legacy_idle_timeout(s)
+  defp idle_timeout(s, _now, _idle_from), do: legacy_idle_timeout(s)
+
+  defp idle_left(:infinity, _waited), do: :infinity
+  defp idle_left(ms, waited), do: max(ms - waited, 0)
 
   # Deliveries can still be due when the attempt would no longer ask for one.
   defp legacy_idle_timeout(s),
@@ -1214,10 +1217,12 @@ defmodule Telelem.Wire.Upstream do
   defp output_limit(%{role: :candidate, limits: l}), do: l.first_output_ms
   defp output_limit(%{limits: l}), do: l.silence_ms
 
-  # Time in which the attempt did not wait for the upstream is no silence: `since_ms`
-  # moves by it. Before the first output it is the upstream's own doing, and counts.
+  # Time in which the attempt does not read because the client has yet to take events is no
+  # silence: `since_ms` moves by it. This runs after `forward/1`, so events still pending
+  # lack credit. Without any, what fills the attempt is an unfinished part of the
+  # upstream's answer, which only the upstream can end: that time counts.
   defp stalled(%{long: true, role: :winner, ended: nil} = s) do
-    case {waiting?(s), s.stalled_ms} do
+    case {waiting?(s) or :queue.is_empty(s.pending), s.stalled_ms} do
       {false, nil} ->
         %{s | stalled_ms: now_ms()}
 
