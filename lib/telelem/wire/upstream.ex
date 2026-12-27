@@ -266,6 +266,26 @@ defmodule Telelem.Wire.Upstream do
       read. So an attempt that ends with a queue that is not empty first has the socket
       give it up. Such a connection is never kept.
 
+  ## An answer that is too early
+
+  An upstream can send a complete answer before it has the whole request. That answer
+  cannot be one to the whole request, and the close that follows would cut the rest off. So
+  the attempt then ends with `{:protocol_violation, :too_early}` and the claim `:possible`,
+  and not as a success: the `[DONE]` is not passed on.
+
+    * It asks `BodyBudget.arrived?/1`, for a request with a share, and for any other one
+      that was not all taken by the kernel at once. It asks every 20 ms and with each
+      delivery until the answer is yes, and a last time before the success.
+    * An upstream that has read the whole request before it ends its answer has
+      acknowledged it with that answer, at the latest. So it gets its success, but for
+      the next point.
+    * Once the upstream has closed the connection, nobody can tell any more. If the attempt
+      has no yes by then, it is no success. That takes an upstream that sends its whole
+      answer and closes in one burst, within about 20 ms after the end of the request.
+    * Every other end stays what it was: a 413 or 429 that comes early is passed on.
+    * A small request that the kernel took at once is not asked about. The kernel sends the
+      rest of it after an ordinary close too.
+
   ## Long routes (`long: true`, D-062)
 
   `Telelem.Serve.Primary` sets it for a route with a deadline above 60 s. Then
@@ -290,7 +310,8 @@ defmodule Telelem.Wire.Upstream do
   A body above `BodyBudget.free_bytes/0` (1 MiB) comes with its share of
   `Telelem.Wire.BodyBudget`. `Telelem.Wire.OwnerGuard` names this process there before the
   GO. The attempt itself names its connection's TLS processes and port directly before it
-  sends, which also makes every later close of that socket throw away what is still queued.
+  sends, which also makes every close of that socket throw away what is still queued, until
+  the upstream has the whole request ("An answer that is too early").
   If that fails, nothing is sent and the attempt ends, with the claim `:possible`. After
   such a body the connection is always closed, whatever the end: its TLS processes would
   keep copies. It may have come from the holder.
@@ -383,6 +404,9 @@ defmodule Telelem.Wire.Upstream do
   alias Telelem.Wire.{BodyBudget, Holder, Limits, Recorder, SSE}
 
   @tag :telelem_handoff
+  # How often an attempt asks whether the request has arrived ("An answer that is too early").
+  @look :telelem_wire_look
+  @look_ms 20
   # The most TLS deliveries asked for at once ("Several deliveries").
   @deliveries 4
 
@@ -690,6 +714,9 @@ defmodule Telelem.Wire.Upstream do
       long: gate != nil and Keyword.get(opts, :long, false),
       # When the queued rest of the request must have left, or nil if none is known.
       send_by: nil,
+      # Whether the upstream is known to have the whole request, as far as that matters
+      # ("An answer that is too early").
+      arrived: true,
       # When the wait for a byte began, if a look at that queue interrupted it, else nil.
       idle_from: nil,
       since_ms: nil,
@@ -1091,7 +1118,10 @@ defmodule Telelem.Wire.Upstream do
         note(s, {:dispatched, s.lane.name, byte_size(s.body)})
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
-        loop(%{s | send_by: if(sending?, do: s.since_ms + s.limits.send_timeout_ms)})
+        by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
+        s = %{s | send_by: by, arrived: s.share == nil and not sending?}
+        unless s.arrived, do: Process.send_after(self(), @look, @look_ms)
+        loop(s)
 
       {:error, conn, reason} ->
         # Bytes may or may not have left: possible arrival, never fail over.
@@ -1140,6 +1170,8 @@ defmodule Telelem.Wire.Upstream do
         }
 
         left = s.left - 1
+        # First: the upstream's close may be next, and then nobody can tell any more.
+        s = arrived(s)
         on_socket(%{s | stats: st, left: left, armed: left > 0} |> sniff_version(data), msg)
 
       # Follows the last of several deliveries; `left` knows that already.
@@ -1164,6 +1196,12 @@ defmodule Telelem.Wire.Upstream do
       {:telelem_wire_probe, from, ref} ->
         send(from, {ref, snapshot(s)})
         loop(s)
+
+      @look ->
+        s = arrived(s)
+        unless s.arrived, do: Process.send_after(self(), @look, @look_ms)
+        # The wait for a byte goes on.
+        loop(%{s | idle_from: idle_from})
     after
       idle_timeout(s, now, idle_from) ->
         cond do
@@ -1220,6 +1258,10 @@ defmodule Telelem.Wire.Upstream do
       _ -> false
     end
   end
+
+  # See "An answer that is too early" in the moduledoc. Nothing is asked once it is known.
+  defp arrived(%{arrived: true} = s), do: s
+  defp arrived(s), do: %{s | arrived: BodyBudget.arrived?(s.sock)}
 
   # An ordinary close waits until the queue is empty.
   defp close(s) do
@@ -1549,7 +1591,8 @@ defmodule Telelem.Wire.Upstream do
         s
 
       success?(s) ->
-        authorize_done(s)
+        s = arrived(s)
+        if s.arrived, do: authorize_done(s), else: stop(s, {:protocol_violation, :too_early})
 
       # End without finish: the coordinator reports incomplete.
       true ->
@@ -1895,7 +1938,8 @@ defmodule Telelem.Wire.Upstream do
     :event_after_done,
     :unparsed_after_done,
     :bad_sentinel,
-    :unsupported
+    :unsupported,
+    :too_early
   ]
   @stages [:after_attach, :after_connect, :before_request]
 

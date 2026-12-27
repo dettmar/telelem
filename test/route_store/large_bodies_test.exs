@@ -296,6 +296,59 @@ defmodule RouteStore.LargeBodiesTest do
     end
   end
 
+  for {name, bytes} <- [{"12 MiB", 12 * @mib}, {"a byte above 1 MiB", @mib + 1}] do
+    test "a complete answer before the upstream has the whole body, #{name}: no success, and the share comes back",
+         ctx do
+      g = gateway!(ctx, a: {:answers_unread, IO.iodata_to_binary(whole())})
+      raw = chat!(g, body(unquote(bytes)))
+      # What came was passed on, without the `[DONE]` that says it was whole.
+      assert RawClient.parse(raw) == :more
+      assert raw =~ "answer"
+      refute raw =~ "[DONE]"
+      assert outcome!(g, raw) == "incomplete"
+      assert_receive :unread_connection, @t
+      refute_received :unread_connection
+      empty!(g)
+      stopped!(g)
+    end
+  end
+
+  test "a complete answer before the upstream reads, but after it has the whole body: a success that gets there whole",
+       ctx do
+    # Longer than `ssl` waits for the other side to close (5 s).
+    g = gateway!(ctx, a: {:reads_later, IO.iodata_to_binary(whole()), 6_000})
+    body = body(2 * @mib)
+    raw = chat!(g, body)
+    assert %{status: 200} = r = parsed(raw)
+    assert r.body =~ "[DONE]"
+    assert outcome!(g, raw) == "done"
+    assert_receive {:read_later, got}, @t
+    assert String.ends_with?(got, body)
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "an upstream that closes in one burst with its whole answer: the body had arrived, so the answer counts",
+       ctx do
+    g = gateway!(ctx)
+    script(g, [:hold])
+
+    # With a close_notify, and without one.
+    for ending <- [:close, :cut], _ <- 1..5 do
+      client = Task.async(fn -> chat!(g, body(4 * @mib)) end)
+      assert_receive {:a, {:holding, n}}, @t
+      # What a server needs at least to begin an answer to so much.
+      Process.sleep(100)
+      Peer.tell(conns(), n, [IO.iodata_to_binary(whole()), ending])
+      assert %{status: 200} = r = parsed(Task.await(client, @t))
+      assert r.body =~ "[DONE]"
+    end
+
+    once!()
+    empty!(g)
+    stopped!(g)
+  end
+
   test "after a refused connect: the backup gets the body, once", ctx do
     g = gateway!(ctx, a: :refusing)
     script(g, [@head, chunk(event("one")), :hold])
@@ -510,6 +563,17 @@ defmodule RouteStore.LargeBodiesTest do
       {:ok, %{status: status}} -> status
       :more -> :cut
     end
+  end
+
+  # What the receipt of this answer says.
+  defp outcome!(g, raw) do
+    assert [_, id] = Regex.run(~r/\r\nx-telelem-rid: ([A-Za-z0-9_-]+)\r\n/i, raw)
+    sock = connect!(g)
+    auth = [{"authorization", "Bearer " <> @token}]
+    RawClient.send!(sock, RawClient.request("GET", "/v1/receipts/" <> id, auth))
+    assert %{status: 200, body: body} = answer!(sock)
+    assert %{"completeness" => "complete", "observed_outcome" => outcome} = JSON.decode!(body)
+    outcome
   end
 
   # The head of a request, and nothing of its body.
@@ -766,6 +830,22 @@ defmodule RouteStore.LargeBodiesTest do
     port
   end
 
+  # Its kernel takes the whole body, and it reads that only `ms` after its answer.
+  defp unread(l, test, {:reads_later, bytes, ms}) do
+    {:ok, t} = :ssl.transport_accept(l)
+    {:ok, s} = :ssl.handshake(t, 5_000)
+    {:sslsocket, port, tls, _} = List.to_tuple(for i <- 0..3, do: elem(s, i))
+    true = :erlang.suspend_process(tls)
+    :ok = :inet.setopts(port, active: false, recbuf: 4 * @mib)
+    # Until everything has come: the answer must not be early.
+    Process.sleep(1_000)
+    :ok = :ssl.send(s, bytes)
+    Process.sleep(ms)
+    :ok = :inet.setopts(port, active: true)
+    true = :erlang.resume_process(tls)
+    send(test, {:read_later, all_of(s, [])})
+  end
+
   defp unread(l, test, does) do
     with {:ok, t} <- :ssl.transport_accept(l), {:ok, s} <- :ssl.handshake(t, 5_000) do
       # Its TLS process would read ahead.
@@ -774,6 +854,13 @@ defmodule RouteStore.LargeBodiesTest do
       send(test, :unread_connection)
       with {:answers_unread, bytes} <- does, do: :ok = :ssl.send(s, bytes)
       unread(l, test, does)
+    end
+  end
+
+  defp all_of(s, acc) do
+    case :ssl.recv(s, 0, 5_000) do
+      {:ok, data} -> all_of(s, [acc | data])
+      _ -> IO.iodata_to_binary(acc)
     end
   end
 

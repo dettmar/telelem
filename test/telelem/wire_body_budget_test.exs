@@ -206,7 +206,60 @@ defmodule Telelem.WireBodyBudgetTest do
     gone_port!(a2.port)
   end
 
+  # ── arrived?/1, on real TCP ─────────────────────────────────────────────
+
+  test "arrived: not while a byte is queued here or in the kernel; then yes, and the close is ordinary again" do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false, recbuf: 4096)
+    {:ok, at} = :inet.port(l)
+    show = [show_econnreset: true]
+
+    # What the kernel takes at once, and what it does not.
+    for {bytes, queued?} <- [{@mib, false}, {12 * @mib, true}] do
+      opts = [:binary, active: false, sndbuf: 4 * @mib, high_watermark: 64 * @mib]
+      {:ok, port} = :gen_tcp.connect({127, 0, 0, 1}, at, opts)
+      {:ok, far} = :gen_tcp.accept(l)
+      :ok = :inet.setopts(far, show)
+      sock = sock(idle!(), idle!(), port)
+      assert B.sending({budget!([]), make_ref()}, sock) == :ok
+      :ok = :gen_tcp.send(port, :binary.copy("x", bytes))
+      assert queued(port) > 0 == queued?
+      refute B.arrived?(sock)
+      assert :inet.getopts(port, [:linger]) == {:ok, linger: {true, 0}}
+
+      # All but the last bytes, which are more than fits into the other side's buffer.
+      left = div(@mib, 2)
+      {:ok, _} = :gen_tcp.recv(far, bytes - left, @t)
+      assert queued(port) == 0
+      refute B.arrived?(sock)
+      {:ok, _} = :gen_tcp.recv(far, left, @t)
+      # The last acknowledgement can take a moment.
+      assert Enum.any?(1..200, fn _ -> B.arrived?(sock) or Process.sleep(10) != :ok end)
+      assert :inet.getopts(port, [:linger]) == {:ok, linger: {false, 0}}
+      :ok = :gen_tcp.close(port)
+      assert :gen_tcp.recv(far, 0, @t) == {:error, :closed}
+      refute B.arrived?(sock)
+    end
+  end
+
+  test "arrived: a close before that is a reset, and no form or port that is unknown is a yes" do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false, recbuf: 4096)
+    {:ok, at} = :inet.port(l)
+    {:ok, port} = :gen_tcp.connect({127, 0, 0, 1}, at, active: false, sndbuf: 4 * @mib)
+    {:ok, far} = :gen_tcp.accept(l)
+    :ok = :inet.setopts(far, show_econnreset: true)
+    :ok = B.sending({budget!([]), make_ref()}, sock(idle!(), idle!(), port))
+    :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
+    :ok = :gen_tcp.close(port)
+    assert {:error, :econnreset} = drained(far)
+
+    for bad <- [nil, {}, {:other, 1, 2, 3}, sock(idle!(), idle!())], do: refute(B.arrived?(bad))
+  end
+
   # ── helpers ─────────────────────────────────────────────────────────────
+
+  defp drained(far) do
+    with {:ok, _} <- :gen_tcp.recv(far, 0, @t), do: drained(far)
+  end
 
   defp budget!(opts) do
     {:ok, b} = B.start_link(opts)
