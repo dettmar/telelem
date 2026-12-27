@@ -1,0 +1,803 @@
+for f <- ~w(store_lock boot_check foreground),
+    do: Code.require_file("../../scripts/route-store/#{f}.ex", __DIR__)
+
+defmodule RouteStore.LargeBodiesTest do
+  @moduledoc """
+  Request bodies above 1 MiB through the shipped `RouteStore.Foreground.Composition`, end
+  to end over real TLS on loopback:
+
+      raw TLS client --> Bandit with the `ListenerSpec` policy --> the composition's own
+      HTTP options --> guarded attempt --> scripted TLS upstreams "a" (preferred) and "b"
+
+  What is tested: which bodies are accepted, that a refusal comes before any of the body is
+  read, that both connections end, and that `Telelem.Wire.BodyBudget` gets every share back,
+  but only once the processes that can hold a copy are gone: after a success, each kind of
+  failure, a killed process, and with a client or an upstream that ignores the close.
+
+  Every body is unique, and no body may arrive twice, over both upstreams together.
+
+  Not covered: how much memory the VM uses, a real network, and the real SDK.
+
+      scripts/mix test test/route_store/large_bodies_test.exs --seed 0
+  """
+  use ExUnit.Case, async: false
+
+  alias RouteStore.Foreground.Composition, as: C
+  alias Telelem.Ops.FileStore
+  alias Telelem.Route.Revision
+  alias Telelem.Sandbox.Bootstrap
+  alias Telelem.Serve.{HTTP, ListenerSpec}
+  alias Telelem.Test.Serve.RawClient
+  alias Telelem.Test.Wire.Peer
+  alias Telelem.Wire.BodyBudget
+
+  @moduletag :tmp_dir
+  @moduletag :capture_log
+  @t 15_000
+  @tenant "local"
+  @route "chat"
+  @token "synthetic-rehearsal-token-0001"
+  @long 3_900_000
+  @mib 1_048_576
+  @head "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+  @last "0\r\n\r\n"
+  @close [{"connection", "close"}]
+  @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
+
+  # ── what is accepted ────────────────────────────────────────────────────
+
+  test "long: 16 MiB arrives unchanged, once; both connections end and the share comes back",
+       ctx do
+    g = gateway!(ctx)
+    body = body(16 * @mib)
+    sock = connect!(g)
+    RawClient.send!(sock, post(body))
+    r = sock |> RawClient.until_closed!() |> parsed()
+    assert r.status == 200 and r.body =~ "[DONE]"
+    assert RawClient.values(r, "connection") == ["close"]
+    assert_receive {:a, {:closed, 1}}, @t
+    assert arrivals() == [{body, :a}]
+    empty!(g)
+
+    # The upstream's connection was not kept: the next request opens another.
+    assert %{status: 200} = parsed(chat!(g))
+    assert_receive {:a, {:conn, 2, _}}, @t
+    once!()
+    stopped!(g)
+  end
+
+  test "1 MiB takes no share and keeps both connections, also without a budget", ctx do
+    g = gateway!(ctx)
+    true = :erlang.suspend_process(g.c.bodies)
+    sock = connect!(g)
+
+    for _ <- 1..3 do
+      RawClient.send!(sock, post(body(@mib)))
+      r = RawClient.response!(sock)
+      assert r.status == 200
+      assert RawClient.values(r, "connection") == []
+    end
+
+    assert_received {:a, {:conn, 1, _}}
+    refute_received {:a, {:conn, 2, _}}
+    true = :erlang.resume_process(g.c.bodies)
+    empty!(g)
+    once!()
+    stopped!(g)
+  end
+
+  test "a kept upstream connection can carry a large body, and is then closed", ctx do
+    g = gateway!(ctx)
+    sock = connect!(g)
+    RawClient.send!(sock, post(body(100)))
+    assert %{status: 200} = RawClient.response!(sock)
+    kept!(g)
+    RawClient.send!(sock, post(body(2 * @mib)))
+    assert %{status: 200} = sock |> RawClient.until_closed!() |> parsed()
+    assert_receive {:a, {:closed, 1}}, @t
+    refute_received {:a, {:conn, 2, _}}
+    empty!(g)
+    once!()
+    stopped!(g)
+  end
+
+  test "too large for any route, or for this one: 413, with nothing taken and nothing sent",
+       ctx do
+    g = gateway!(ctx)
+    assert %{status: 413} = g |> announce!(16 * @mib + 1) |> answer!()
+    assert %{status: 413} = g |> announce!(9_999_999_999_999_999) |> answer!()
+    assert taken(g) == 0
+    stopped!(g)
+
+    g = gateway!(ctx, deadline_ms: 60_000)
+    assert %{status: 413} = g |> announce!(@mib + 1) |> answer!()
+    assert taken(g) == 0
+    assert %{status: 200} = parsed(chat!(g, body(@mib)))
+    assert [{_, :a}] = arrivals()
+    stopped!(g)
+  end
+
+  # ── the announced length ────────────────────────────────────────────────
+
+  test "chunked, with or without a length, is refused unread, however large", ctx do
+    g = gateway!(ctx)
+    chunked = {"transfer-encoding", "chunked"}
+
+    for extra <- [
+          [chunked],
+          [chunked, {"content-length", "#{4 * @mib}"}],
+          [{"content-length", "#{4 * @mib}"}, chunked]
+        ] do
+      sock = connect!(g)
+      # The first chunk only: there is no end to wait for.
+      RawClient.send!(sock, request(extra) <> chunk(String.duplicate("x", 1_000)))
+      assert %{status: 400} = answer!(sock)
+    end
+
+    assert taken(g) == 0
+    assert arrivals() == []
+    stopped!(g)
+  end
+
+  test "two lengths, or one that is no number, are refused, and bytes past the length are not read",
+       ctx do
+    g = gateway!(ctx)
+
+    for lengths <- [["10", "#{4 * @mib}"], ["#{4 * @mib}, 10"], ["-1"], ["4e6"], ["+4194304"]] do
+      sock = connect!(g)
+      RawClient.send!(sock, request(for n <- lengths, do: {"content-length", n}))
+      assert %{status: 400} = answer!(sock)
+    end
+
+    assert taken(g) == 0
+
+    # Announces 2 MiB and sends more. The rest is not part of it, nor another request.
+    body = body(2 * @mib)
+    sock = connect!(g)
+    RawClient.send!(sock, post(body) <> post(body(100)))
+    assert %{status: 200} = sock |> RawClient.until_closed!() |> parsed()
+    assert arrivals() == [{body, :a}]
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "a length counts from the start: a body that never comes holds its share until its limit or the client's end",
+       ctx do
+    g = gateway!(ctx, body_ms: 700)
+    slow = announce!(g, 8 * @mib)
+    until!(fn -> taken(g) == 8 * @mib end)
+    assert %{status: 408} = answer!(slow)
+    empty!(g)
+
+    gone = announce!(g, 8 * @mib)
+    RawClient.send!(gone, String.duplicate("x", 3 * @mib))
+    until!(fn -> taken(g) == 8 * @mib end)
+    :ssl.close(gone)
+    empty!(g)
+    assert arrivals() == []
+    stopped!(g)
+  end
+
+  test "without a valid key nothing is taken", ctx do
+    g = gateway!(ctx)
+
+    for auth <- ["Bearer wrong-token-of-enough-length", "Basic x"] do
+      sock = connect!(g)
+      length = {"content-length", "#{16 * @mib}"}
+
+      RawClient.send!(
+        sock,
+        RawClient.request("POST", "/v1/chat/completions", [{"authorization", auth}, length])
+      )
+
+      assert %{status: 401} = answer!(sock)
+    end
+
+    assert taken(g) == 0
+    stopped!(g)
+  end
+
+  # ── no room ─────────────────────────────────────────────────────────────
+
+  test "full: 503 before any of the body, nothing sent, small bodies served, and room again afterwards",
+       ctx do
+    g = gateway!(ctx, limit: 5 * @mib)
+    script(g, [@head, chunk(event("one")), :hold])
+    first = Task.async(fn -> chat!(g, body(3 * @mib)) end)
+    assert_receive {:a, {:holding, n}}, @t
+    assert taken(g) == 3 * @mib
+    script(g, whole())
+
+    # Only heads are sent, so an answer means that nobody waited for a body.
+    r = g |> announce!(2 * @mib + 1) |> answer!()
+    assert r.status == 503 and r.body == ~s({"error":"unavailable"})
+    assert RawClient.values(r, "connection") == ["close"]
+    # Nothing was sent, so the client may try again.
+    assert RawClient.values(r, "x-should-retry") == []
+    assert taken(g) == 3 * @mib
+
+    # Exactly the rest still fits, and small ones need none of it.
+    assert %{status: 200} = parsed(chat!(g, body(2 * @mib)))
+    for _ <- 1..3, do: assert(%{status: 200} = parsed(chat!(g, body(@mib))))
+
+    Peer.tell(conns(), n, [chunk(all("two")), @last])
+    assert %{status: 200} = parsed(Task.await(first, @t))
+    empty!(g)
+    assert %{status: 200} = parsed(chat!(g, body(5 * @mib)))
+    assert length(arrivals()) == 6
+    once!()
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "a budget that is gone or does not answer: 503 for large bodies, others as before", ctx do
+    g = gateway!(ctx)
+    script(g, [@head, chunk(event("one")), :hold])
+    running = Task.async(fn -> chat!(g, body(2 * @mib)) end)
+    assert_receive {:a, {:holding, n}}, @t
+    script(g, whole())
+
+    true = :erlang.suspend_process(g.c.bodies)
+    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+    Process.exit(g.c.bodies, :kill)
+    until!(fn -> not Process.alive?(g.c.bodies) end)
+    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+    assert %{status: 200} = parsed(chat!(g, body(@mib)))
+
+    # One that has its share goes on to its end.
+    Peer.tell(conns(), n, [chunk(all("two")), @last])
+    assert %{status: 200} = parsed(Task.await(running, @t))
+    once!()
+    stopped!(g)
+  end
+
+  # ── the share comes back after every ending ─────────────────────────────
+
+  test "after an upstream error, a cut answer, a rate limit and an answer that does not wait for the body",
+       ctx do
+    g = gateway!(ctx)
+
+    for {steps, status} <- [
+          {["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502},
+          {["HTTP/1.1 429 Slow\r\nretry-after: 7\r\ncontent-length: 2\r\n\r\n{}"], 429},
+          {[@head, chunk(event("one")), :close], :cut},
+          {["nonsense\r\n\r\n", :close], 502}
+        ] do
+      script(g, steps)
+      raw = chat!(g, body(4 * @mib))
+
+      if status == :cut,
+        do: assert(RawClient.parse(raw) == :more and raw =~ "one"),
+        else: assert(%{status: ^status} = parsed(raw))
+
+      empty!(g)
+    end
+
+    once!()
+    stopped!(g)
+  end
+
+  for {status, want} <- [{413, 502}, {429, 429}] do
+    test "an upstream that answers #{status} and never reads the body: a truthful answer, sent once",
+         ctx do
+      answer = "HTTP/1.1 #{unquote(status)} No\r\ncontent-length: 2\r\n\r\n{}"
+      g = gateway!(ctx, a: {:answers_unread, answer})
+      raw = chat!(g, body(12 * @mib))
+      assert %{status: unquote(want)} = r = parsed(raw)
+      assert JSON.decode!(r.body)["error"]["upstream_status"] == unquote(status)
+      assert_receive :unread_connection, @t
+      refute_received :unread_connection
+      assert arrivals() == []
+      # It had megabytes queued for that upstream.
+      empty!(g)
+      stopped!(g)
+    end
+  end
+
+  test "after a refused connect: the backup gets the body, once", ctx do
+    g = gateway!(ctx, a: :refusing)
+    script(g, [@head, chunk(event("one")), :hold])
+    body = body(4 * @mib)
+    client = Task.async(fn -> chat!(g, body) end)
+    assert_receive {:b, {:holding, n}}, @t
+    # One share for both attempts.
+    assert taken(g) == 4 * @mib
+    Peer.tell(conns(:b), n, [chunk(all("two")), @last])
+    assert %{status: 200} = parsed(Task.await(client, @t))
+    assert arrivals() == [{body, :b}]
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "after the client's process, or the attempt, was killed during the answer", ctx do
+    g = gateway!(ctx)
+    script(g, [@head, chunk(event("one")), :hold])
+
+    for victim <- [:connection, :attempt] do
+      sock = connect!(g)
+      RawClient.send!(sock, post(body(4 * @mib)))
+      seen = one!(sock)
+      assert taken(g) == 4 * @mib
+      Process.exit(process!(g, victim), :kill)
+      assert sock |> RawClient.until_closed!(seen) |> RawClient.parse() == :more
+      empty!(g)
+    end
+
+    once!()
+    stopped!(g)
+  end
+
+  test "an attempt killed while the upstream does not read: its queue does not outlive the share",
+       ctx do
+    g = gateway!(ctx, a: :deaf)
+    client = Task.async(fn -> chat!(g, body(12 * @mib)) end)
+    assert_receive :unread_connection, @t
+    queued = fn -> for p <- Port.list(), pend(p) > @mib, do: p end
+    until!(fn -> match?([_], queued.()) end)
+    [port] = queued.()
+    Process.exit(process!(g, :attempt), :kill)
+    until!(fn -> taken(g) == 0 end)
+    assert :erlang.port_info(port) == :undefined
+    assert %{status: 502} = parsed(Task.await(client, @t))
+    refute_received :unread_connection
+    stopped!(g)
+  end
+
+  # ── peers that ignore the close ─────────────────────────────────────────
+
+  test "a client that ignores the close keeps its share taken until its processes are gone",
+       ctx do
+    g = gateway!(ctx, limit: 5 * @mib)
+    script(g, [@head, chunk(event("one")), :hold])
+    sock = connect!(g)
+    RawClient.send!(sock, post(body(4 * @mib)))
+    assert_receive {:a, {:holding, n}}, @t
+    one!(sock)
+    [_ | _] = held = holders(g)
+
+    # Neither its TLS process nor its port reads or closes from here on.
+    true = sock |> elem(2) |> :erlang.suspend_process()
+    :ok = sock |> elem(1) |> :inet.setopts(active: false)
+    Peer.tell(conns(), n, [chunk(all("two")), @last])
+    assert_receive {:a, {:closed, ^n}}, @t
+    script(g, whole())
+
+    # The request has ended: its slot is free. Its share is not.
+    until!(fn -> attempts(g) == [] end)
+    assert Enum.any?(held, &Process.alive?/1)
+    assert taken(g) == 4 * @mib
+    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+    assert %{status: 200} = parsed(chat!(g, body(@mib)))
+
+    until!(fn -> taken(g) == 0 end)
+    refute Enum.any?(held, &Process.alive?/1)
+    assert %{status: 200} = parsed(chat!(g, body(4 * @mib)))
+    empty!(g)
+    once!()
+    stopped!(g)
+  end
+
+  test "an upstream that ignores the close keeps the share taken until its processes are gone",
+       ctx do
+    g = gateway!(ctx, limit: 5 * @mib)
+    script(g, [@head, chunk(all("one")), @last, :freeze])
+    raw = chat!(g, body(4 * @mib))
+    assert %{status: 200} = parsed(raw)
+    script(g, whole())
+    assert [_ | _] = held = holders(g)
+    assert taken(g) == 4 * @mib
+    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+    until!(fn -> taken(g) == 0 end)
+    refute Enum.any?(held, &Process.alive?/1)
+    once!()
+    stopped!(g)
+  end
+
+  # ── all of it at once ───────────────────────────────────────────────────
+
+  test "many clients, failing upstreams, too little room and killed processes: never above the limit, never twice, and empty at the end",
+       ctx do
+    limit = 16 * @mib
+    g = gateway!(ctx, limit: limit)
+    test = self()
+
+    watcher =
+      spawn_link(fn ->
+        watch = fn watch, most ->
+          receive do
+            :stop -> send(test, {:most, most})
+          after
+            1 -> watch.(watch, max(most, taken(g)))
+          end
+        end
+
+        watch.(watch, 0)
+      end)
+
+    faults = [
+      whole(),
+      whole(),
+      ["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"],
+      [@head, chunk(event("x")), :close],
+      [:close]
+    ]
+
+    mixer =
+      spawn_link(fn ->
+        mix = fn mix ->
+          script(g, Enum.random(faults))
+          Process.sleep(3)
+          mix.(mix)
+        end
+
+        mix.(mix)
+      end)
+
+    killer =
+      spawn_link(fn ->
+        kill = fn kill ->
+          Process.sleep(60)
+          with [_ | _] = pids <- attempts(g), do: Process.exit(Enum.random(pids), :kill)
+          kill.(kill)
+        end
+
+        kill.(kill)
+      end)
+
+    statuses =
+      1..160
+      |> Task.async_stream(fn i -> status(quiet_chat(g, body(rem(i, 5) * @mib + 100_000))) end,
+        max_concurrency: 24,
+        timeout: 60_000
+      )
+      |> Enum.map(fn {:ok, s} -> s end)
+      |> Enum.frequencies()
+
+    for pid <- [mixer, killer] do
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    empty!(g)
+    send(watcher, :stop)
+    assert_receive {:most, most}, @t
+    assert most <= limit
+    assert most > 8 * @mib
+    assert Map.get(statuses, 200, 0) > 0
+    assert Map.get(statuses, 503, 0) > 0, inspect(statuses)
+    once!()
+
+    script(g, whole())
+    assert %{status: 200} = parsed(chat!(g, body(limit)))
+    empty!(g)
+    stopped!(g)
+  end
+
+  # ── requests ────────────────────────────────────────────────────────────
+
+  defp connect!(g), do: RawClient.connect!(g.port, [g.ca])
+
+  # The client asks for a close, since a small body does not end the connection. Tests of
+  # who closes it use `post/2` themselves.
+  defp chat!(g, body \\ nil) do
+    sock = connect!(g)
+    RawClient.send!(sock, post(body || body(100), @close))
+    raw = RawClient.until_closed!(sock)
+    :ssl.close(sock)
+    raw
+  end
+
+  # For a gateway that may answer and close while the client still sends.
+  defp quiet_chat(g, body) do
+    sock = connect!(g)
+    _ = :ssl.send(sock, post(body, @close))
+    raw = RawClient.until_closed!(sock)
+    :ssl.close(sock)
+    raw
+  end
+
+  defp status(raw) do
+    case RawClient.parse(raw) do
+      {:ok, %{status: status}} -> status
+      :more -> :cut
+    end
+  end
+
+  # The head of a request, and nothing of its body.
+  defp announce!(g, bytes) do
+    sock = connect!(g)
+    RawClient.send!(sock, request([{"content-length", "#{bytes}"}]))
+    sock
+  end
+
+  defp answer!(sock), do: sock |> RawClient.until_closed!() |> parsed()
+
+  defp request(headers) do
+    auth = {"authorization", "Bearer " <> @token}
+    RawClient.request("POST", "/v1/chat/completions", [auth | headers])
+  end
+
+  defp post(body, extra \\ []),
+    do: RawClient.post("/v1/chat/completions", "Bearer " <> @token, body, extra)
+
+  # What the client got, once it has the text "one".
+  defp one!(sock, acc \\ "") do
+    if acc =~ "one" do
+      acc
+    else
+      assert {:ok, data} = :ssl.recv(sock, 0, @t)
+      one!(sock, acc <> data)
+    end
+  end
+
+  # Unique, and not all the same byte: a part that is lost or moved would show.
+  defp body(bytes) do
+    start = "marker-#{System.unique_integer([:positive])}-"
+    line = for i <- 1..1_024, into: "", do: <<rem(i * 7, 251)>>
+    rest = bytes - byte_size(start)
+    start <> binary_part(:binary.copy(line, div(rest, 1_024) + 1), 0, rest)
+  end
+
+  defp parsed(raw) do
+    assert {:ok, response} = RawClient.parse(raw)
+    response
+  end
+
+  # ── the gateway's processes ─────────────────────────────────────────────
+
+  defp taken(g), do: BodyBudget.counts(g.c.bodies).used
+
+  defp empty!(g) do
+    until!(fn -> BodyBudget.counts(g.c.bodies) == %{used: 0, shares: 0} end)
+    assert %{monitors: m} = :sys.get_state(g.c.bodies)
+    assert m == %{}
+  end
+
+  defp holders(g) do
+    {:monitors, ms} = Process.info(g.c.bodies, :monitors)
+    for {:process, pid} <- ms, do: pid
+  end
+
+  defp attempts(g) do
+    for {_, guard, _, _} <- DynamicSupervisor.which_children(g.c.tree.guards),
+        is_pid(guard),
+        {:links, links} <- [Process.info(guard, :links)],
+        pid <- links,
+        is_pid(pid) and pid != g.c.tree.guards,
+        do: pid
+  end
+
+  defp process!(g, :attempt) do
+    assert [pid] = attempts(g)
+    pid
+  end
+
+  # The one holder that is a connection's process and no `ssl` process or attempt.
+  defp process!(g, :connection) do
+    assert [pid] =
+             Enum.filter(
+               holders(g),
+               &(:proc_lib.translate_initial_call(&1) == {Bandit.HTTP1.Handler, :init, 1} or
+                   :proc_lib.translate_initial_call(&1) == {Bandit.DelegatingHandler, :init, 1})
+             )
+
+    pid
+  end
+
+  defp kept!(g) do
+    holder = Telelem.Wire.Holder.current(g.c.holder)
+    until!(fn -> Telelem.Wire.Holder.counts(holder).idle == 1 end)
+  end
+
+  defp pend(port) do
+    case :inet.getstat(port, [:send_pend]) do
+      {:ok, [send_pend: n]} -> n
+      _ -> 0
+    end
+  catch
+    _, _ -> 0
+  end
+
+  # ── what the upstreams saw ──────────────────────────────────────────────
+
+  defp once! do
+    bodies = for {body, _lane} <- arrivals(), do: body
+    assert bodies != []
+    assert length(bodies) == length(Enum.uniq(bodies))
+  end
+
+  # Leaves the messages, so that a later call sees everything again.
+  defp arrivals do
+    {:messages, ms} = Process.info(self(), :messages)
+    for {lane, {:request, _, _, body}} <- ms, do: {body, lane}
+  end
+
+  defp conns(lane \\ :a) do
+    {:messages, ms} = Process.info(self(), :messages)
+    for {^lane, {:conn, n, pid}} <- ms, into: %{}, do: {n, pid}
+  end
+
+  # ── gateway ─────────────────────────────────────────────────────────────
+
+  # What both lanes do with their next requests.
+  defp script(g, steps), do: true = :ets.insert(g.does, {:steps, steps})
+  defp whole, do: [@head, chunk(all("answer")), @last]
+
+  # Options: `deadline_ms`, `body_ms`, `limit` of the budget, and for a lane `:refusing`,
+  # `:deaf` or `{:answers_unread, bytes}`.
+  defp gateway!(%{tmp_dir: dir}, opts \\ []) do
+    dir = Path.join(dir, "#{System.unique_integer([:positive])}")
+    pki = pki()
+    does = :ets.new(:does, [:public])
+    :ets.insert(does, {:steps, whole()})
+
+    ports =
+      for lane <- [:a, :b], into: %{} do
+        port =
+          case opts[lane] do
+            nil ->
+              Peer.start(pki, fn _ -> :ets.lookup_element(does, :steps, 2) end, &{lane, &1}).port
+
+            :refusing ->
+              refusing_port()
+
+            unread ->
+              unread_port(pki, unread)
+          end
+
+        {"#{lane}", port}
+      end
+
+    sb = Path.join(dir, "sbx")
+    store_dir = Path.join(sb, "store")
+    fx = Path.join(dir, "fx")
+    for d <- [fx, store_dir], do: File.mkdir_p!(d)
+    File.chmod!(store_dir, 0o700)
+
+    rev =
+      Revision.new!(
+        route_id: @route,
+        rev: 1,
+        deployments: ["a", "b"],
+        preferred: "a",
+        fallback_on_refusal: true,
+        deadline_ms: opts[:deadline_ms] || @long,
+        max_attempts: 2
+      )
+
+    :ok = FileStore.provision(store_dir, @tenant, rev)
+
+    {:ok, store} =
+      FileStore.start(
+        name: :"telelem_large_bodies_#{System.unique_integer([:positive])}",
+        dir: store_dir,
+        tenant_id: @tenant,
+        route_id: @route
+      )
+
+    on_exit(fn -> if Process.alive?(store), do: FileStore.stop(store) end)
+    ca_pem = :public_key.pem_encode([{:Certificate, pki.ca, :not_encrypted}])
+
+    targets =
+      for {lane, port} <- ports,
+          into: %{},
+          do: {lane, %{"host" => "127.0.0.1", "port" => port, "ca_pem" => ca_pem}}
+
+    doc = %{
+      "version" => 2,
+      "tenant_id" => @tenant,
+      "mode" => "sandbox",
+      "fixture_targets" => targets,
+      "sandbox_store_root" => store_dir,
+      "sandbox_signer_ref" => "sandbox:local-fixture"
+    }
+
+    {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
+    auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
+    spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
+
+    starters =
+      if limit = opts[:limit],
+        do: %{C.starters() | bodies: fn [] -> BodyBudget.start_link(limit: limit) end},
+        else: C.starters()
+
+    {:ok, c} = C.start(spec, starters)
+    on_exit(fn -> C.stop(c) end)
+    c = if ms = opts[:body_ms], do: put_in(c.http.primary.ingress.body_ms, ms), else: c
+    %{c: c, ca: pki.ca, does: does, port: listen!(pki, c.http)}
+  end
+
+  # The gateway's own policy. `Telelem.Serve.Listener` is not used: its fence would halt
+  # this VM with a failed test.
+  defp listen!(pki, http) do
+    options =
+      ListenerSpec.options()
+      |> Keyword.update!(:thousand_island_options, fn policy ->
+        Keyword.put(policy, :transport_options, Keyword.take(pki.server, [:cert, :key]))
+      end)
+      |> Keyword.merge(plug: {&HTTP.call/2, http}, ip: {127, 0, 0, 1}, port: 0)
+
+    {:ok, {_, port}} =
+      %{id: :listener, start: {Bandit, :start_link, [options]}, restart: :temporary}
+      |> start_supervised!()
+      |> ThousandIsland.listener_info()
+
+    port
+  end
+
+  defp stopped!(g) do
+    refute C.lost?(g.c)
+    :ok = stop_supervised(:listener)
+    assert C.stop(g.c) == :ok
+  end
+
+  # Bound and never listening: the kernel refuses every connect. The on_exit closure keeps
+  # the socket referenced.
+  defp refusing_port do
+    {:ok, s} = :socket.open(:inet, :stream, :tcp)
+    :ok = :socket.bind(s, %{family: :inet, addr: {127, 0, 0, 1}, port: 0})
+    {:ok, %{port: port}} = :socket.sockname(s)
+    on_exit(fn -> :socket.close(s) end)
+    port
+  end
+
+  # Completes each handshake and reads nothing after it; sends `bytes` all the same.
+  defp unread_port(pki, does) do
+    test = self()
+    opts = [ip: {127, 0, 0, 1}, mode: :binary, active: false, log_level: :none, recbuf: 4096]
+    {:ok, l} = :ssl.listen(0, opts ++ Keyword.take(pki.server, [:cert, :key]))
+    {:ok, {_, port}} = :ssl.sockname(l)
+    pid = spawn(fn -> unread(l, test, does) end)
+
+    on_exit(fn ->
+      :ssl.close(l)
+      Process.exit(pid, :kill)
+    end)
+
+    port
+  end
+
+  defp unread(l, test, does) do
+    with {:ok, t} <- :ssl.transport_accept(l), {:ok, s} <- :ssl.handshake(t, 5_000) do
+      # Its TLS process would read ahead.
+      true = s |> elem(2) |> :erlang.suspend_process()
+      :ok = s |> elem(1) |> :inet.setopts(active: false)
+      send(test, :unread_connection)
+      with {:answers_unread, bytes} <- does, do: :ok = :ssl.send(s, bytes)
+      unread(l, test, does)
+    end
+  end
+
+  defp pki do
+    opts = [digest: :sha256, key: {:namedCurve, :secp256r1}]
+
+    %{server_config: server, client_config: client} =
+      :public_key.pkix_test_data(%{
+        server_chain: %{root: opts, peer: [{:extensions, [@san]} | opts]},
+        client_chain: %{root: opts, peer: opts}
+      })
+
+    [ca] = for c <- client[:cacerts], :public_key.pkix_is_issuer(server[:cert], c), do: c
+    %{server: server, ca: ca}
+  end
+
+  # ── bytes and time ──────────────────────────────────────────────────────
+
+  defp all(text), do: event(text) <> sse(%{}, "stop") <> "data: [DONE]\n\n"
+  defp chunk(b), do: Integer.to_string(byte_size(b), 16) <> "\r\n" <> b <> "\r\n"
+  defp event(text), do: sse(%{"content" => text}, nil)
+
+  defp sse(delta, finish) do
+    choice = %{"index" => 0, "delta" => delta, "finish_reason" => finish}
+    "data: " <> JSON.encode!(%{"choices" => [choice]}) <> "\n\n"
+  end
+
+  # Longer than a peer that ignores the close can hold our processes.
+  defp until!(fun, tries \\ 1_000) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("it did not happen within 20 s")
+      true -> Process.sleep(20) && until!(fun, tries - 1)
+    end
+  end
+end

@@ -15,6 +15,9 @@ defmodule Telelem.Serve.HTTP.Opts do
   diagnostics (for example Bandit's error-log metadata names the plug and its
   options).
 
+  `max_body` is the larger of the ingress's two bounds, for a check before the route is
+  known. `bodies` is the `Primary.Config`'s `Telelem.Wire.BodyBudget`, or `nil`.
+
   `receipts` is `nil` (the default: no receipt read) or, when opted in at
   `init/1`, `%{prefix: prefix, store: pid}` with the exact `store` pid of
   the `Primary.Config`, confirmed once by `Producer.binding/2`.
@@ -31,13 +34,14 @@ defmodule Telelem.Serve.HTTP.Opts do
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys ++ [receipts: nil, ops: nil, mcp: nil, ui: nil]
+  defstruct @enforce_keys ++ [bodies: nil, receipts: nil, ops: nil, mcp: nil, ui: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
           path: String.t(),
           requester: keyword(),
           max_body: pos_integer(),
+          bodies: nil | pid(),
           receipts: nil | %{prefix: String.t(), store: pid()},
           ops: nil | String.t(),
           mcp: nil | String.t(),
@@ -93,7 +97,7 @@ defmodule Telelem.Serve.HTTP.Writer do
 
   defp send_header(key, slot, request_id) do
     HTTP.slot_put(key, %{slot | header: :called})
-    conn = Plug.Conn.send_chunked(HTTP.stream_conn(slot.conn, request_id), 200)
+    conn = Plug.Conn.send_chunked(HTTP.stream_conn(slot, request_id), 200)
 
     # Pinned Plug 1.21.0: `send_chunked/2` returns a conn or raises (also for any
     # adapter reply but `{:ok, _, _}`), which Requester treats as unconfirmed.
@@ -307,8 +311,9 @@ defmodule Telelem.Serve.HTTP do
        `:bad_request`.
     6. Exactly one `content-length` header whose value is 1 to 16 ASCII
        digits (`n`): missing is `:length_required`, anything else
-       `:bad_request`; `n` above the ingress `max_body_bytes` is
-       `:payload_too_large`.
+       `:bad_request`; `n` above both of the ingress's bounds (`max_body_bytes`,
+       `long_body_bytes`) is `:payload_too_large`. The bound of the request's own route
+       is checked by the body reader, after authentication, with the same answer.
     7. Exactly one `authorization` header, else `:unauthenticated`. Its value
        is the `auth_input`, passed unchanged and never inspected or kept.
 
@@ -343,6 +348,13 @@ defmodule Telelem.Serve.HTTP do
       `{:error, :timeout}` (Ingress: `:body_timeout`).
     * Anything else returned, raised, thrown or exited:
       `{:error, :unavailable}`.
+
+  **Large bodies (D-065).** For `n` above `BodyBudget.free_bytes/0` (1 MiB) the reader
+  first takes a share of `n` bytes from the config's `Telelem.Wire.BodyBudget`. Without
+  one (no room, no budget, no answer, or a conn that is not the pinned Bandit's over
+  `:ssl`) it reads nothing: `{:error, :no_room}` (Ingress: `:body_no_room`), which is
+  `:unavailable`, with nothing sent upstream. With one it returns `{:ok, body, share}`,
+  and the client's connection is closed after the answer, also after a complete stream.
 
   **Actual limits are per receive, not total.** `read_timeout` bounds each
   server-side receive. With pinned Bandit 1.14.1 over HTTP/1.1 and a
@@ -460,7 +472,8 @@ defmodule Telelem.Serve.HTTP do
   ## Connection reuse
 
   The client's connection is kept only after a complete stream: the `:complete`
-  case above, last chunk included. The stream's headers then say nothing about
+  case above, last chunk included, and not after a large body ("The body reader"),
+  whose stream has `connection: close`. Any other stream's headers then say nothing about
   the connection, which in HTTP/1.1 means that it stays open. Every other ending
   closes it: `connection: close` on every other response, and an abort. The
   server closes it too if the client asked for that, and at its own limits
@@ -508,6 +521,7 @@ defmodule Telelem.Serve.HTTP do
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
   alias Telelem.Serve.{Ingress, Primary, Requester}
+  alias Telelem.Wire.BodyBudget
 
   @sentinel {:plug_conn, :sent}
   @requester_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
@@ -675,7 +689,8 @@ defmodule Telelem.Serve.HTTP do
         primary: cfg,
         path: path,
         requester: req,
-        max_body: max,
+        max_body: max(max, cfg.ingress.long_body_bytes || max),
+        bodies: cfg.bodies,
         receipts: receipts,
         ops: ops,
         mcp: mcp,
@@ -1122,7 +1137,8 @@ defmodule Telelem.Serve.HTTP do
       try do
         result =
           contained(fn ->
-            runner.(opts.primary, auth, reader(key, n), {Writer, key}, opts.requester)
+            reader = reader(key, n, opts.bodies)
+            runner.(opts.primary, auth, reader, {Writer, key}, opts.requester)
           end)
 
         {result, Process.get(key)}
@@ -1250,9 +1266,10 @@ defmodule Telelem.Serve.HTTP do
 
   # ── Body reader ─────────────────────────────────────────────────────────
 
-  defp reader(key, n), do: fn max, remaining -> read(key, n, max, remaining) end
+  defp reader(key, n, bodies),
+    do: fn max, remaining -> read(key, n, bodies, max, remaining) end
 
-  defp read(key, n, max, remaining) do
+  defp read(key, n, bodies, max, remaining) do
     case Process.get(key) do
       %{read: :not_called} = slot ->
         slot = %{slot | read: :called}
@@ -1261,7 +1278,8 @@ defmodule Telelem.Serve.HTTP do
         cond do
           not (is_integer(max) and n <= max) -> read_failed(key, slot, :too_large)
           not (is_integer(remaining) and remaining > 0) -> read_failed(key, slot, :unavailable)
-          true -> read_once(key, slot, n, remaining)
+          n <= BodyBudget.free_bytes() -> read_once(key, slot, n, remaining)
+          true -> read_large(key, slot, n, bodies, remaining)
         end
 
       _ ->
@@ -1269,11 +1287,25 @@ defmodule Telelem.Serve.HTTP do
     end
   end
 
+  # Nothing of the body is read without a share.
+  defp read_large(key, slot, n, bodies, remaining) do
+    case BodyBudget.take(bodies, n, client_socket(slot.conn)) do
+      {:ok, share} -> read_once(key, %{slot | share: share}, n, remaining)
+      _ -> read_failed(key, slot, :no_room)
+    end
+  end
+
+  # The `:ssl` socket inside the pinned Bandit's and Thousand Island's own structs, or nil.
+  defp client_socket(%Plug.Conn{adapter: {_, %{transport: %{socket: %{socket: sock}}}}}),
+    do: sock
+
+  defp client_socket(_conn), do: nil
+
   defp read_once(key, slot, n, remaining) do
     case read_exact(slot.conn, n, remaining) do
       {:ok, body, conn} ->
         Process.put(key, %{slot | conn: conn, read: :ok})
-        {:ok, body}
+        if slot.share, do: {:ok, body, slot.share}, else: {:ok, body}
 
       {:error, reason, conn} ->
         read_failed(key, %{slot | conn: conn}, reason)
@@ -1324,6 +1356,8 @@ defmodule Telelem.Serve.HTTP do
       adapter: mod,
       owner: owner,
       read: :not_called,
+      # Of the BodyBudget, for a large body.
+      share: nil,
       header: :not_called,
       calls: 0,
       ok_calls: 0
@@ -1354,9 +1388,12 @@ defmodule Telelem.Serve.HTTP do
 
   @doc false
   # The conn the stream header is sent from: adapter-owned headers only, the
-  # request id (already checked by the writer) exactly once.
-  def stream_conn(conn, request_id),
-    do: owned(conn, @stream_headers ++ [{"x-telelem-rid", request_id}])
+  # request id (already checked by the writer) exactly once, and the close after a large
+  # body ("Large bodies" in the moduledoc).
+  def stream_conn(%{conn: conn, share: share}, request_id) do
+    close = if share, do: [{"connection", "close"}], else: []
+    owned(conn, @stream_headers ++ [{"x-telelem-rid", request_id} | close])
+  end
 
   defp owned(%Plug.Conn{} = conn, headers) do
     %{

@@ -149,6 +149,14 @@ defmodule RouteStore.CompositionTest do
     # So does the switch. Ingress has its table.
     assert c.switch not in pins
     assert c.http.primary.ingress.switch == Switch.table(c.switch)
+
+    # And the budget for large bodies, with the shipped sizes.
+    assert c.bodies not in pins
+    assert %{limit: 536_870_912, used: 0} = :sys.get_state(c.bodies)
+    assert c.http.bodies == c.bodies and c.http.primary.bodies == c.bodies
+    assert c.http.primary.ingress.max_body_bytes == 1_048_576
+    assert c.http.primary.ingress.long_body_bytes == 16_777_216
+    assert c.http.primary.limits.max_request_body == 16_777_216
     authority = authority(c)
     assert :proc_lib.translate_initial_call(authority) == {Authority, :init, 1}
 
@@ -191,7 +199,7 @@ defmodule RouteStore.CompositionTest do
 
     # PID ownership: no link to any component, trap_exit restored, nothing queued.
     {:links, links} = Process.info(self(), :links)
-    assert Enum.all?([c.holder, c.switch | pins], &(&1 not in links))
+    assert Enum.all?([c.holder, c.switch, c.bodies | pins], &(&1 not in links))
     assert Process.info(self(), :trap_exit) == {:trap_exit, false}
     assert mailbox() == []
 
@@ -221,7 +229,7 @@ defmodule RouteStore.CompositionTest do
   test "C2: stop is bounded, stops every pin, leaves the FileStore open and the mailbox empty",
        ctx do
     {:ok, c} = C.start(spec(ctx))
-    spare = [c.holder, Holder.current(c.holder), c.switch]
+    spare = [c.holder, Holder.current(c.holder), c.switch, c.bodies]
     pins = spare ++ Map.values(c.monitors)
 
     {us, r} = :timer.tc(fn -> C.stop(c) end)
@@ -328,6 +336,21 @@ defmodule RouteStore.CompositionTest do
     stop_hangs!(ctx, :switch)
   end
 
+  test "C3e: a lost body budget is no loss, and nothing restarts it; one that hangs is still stopped",
+       ctx do
+    {:ok, c} = C.start(spec(ctx))
+    kill!(c.bodies)
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+    assert mailbox() == []
+
+    {:ok, c} = C.start(spec(ctx))
+    true = :erlang.suspend_process(c.bodies)
+    assert C.stop(c) == :ok
+    refute Process.alive?(c.bodies)
+    assert mailbox() == []
+  end
+
   defp stop_hangs!(ctx, key) do
     {:ok, c} = C.start(spec(ctx))
     pins = Map.values(c.monitors)
@@ -395,13 +418,15 @@ defmodule RouteStore.CompositionTest do
       {%{instance: bare_sup}, [:bare]},
       {%{receipts: fn _ -> {:error, :nope} end}, [:instance]},
       {%{receipts: fn _ -> exit(:boom) end}, [:instance]},
-      {%{receipts: serving_store}, [:holder, :instance, :serving_store, :switch, :tree]},
+      {%{receipts: serving_store}, [:bodies, :holder, :instance, :serving_store, :switch, :tree]},
       {%{holder: fn _ -> {:error, :nope} end}, [:instance, :receipts]},
-      {%{holder: bare_sup}, [:bare, :instance, :receipts, :switch, :tree]},
+      {%{holder: bare_sup}, [:bare, :bodies, :instance, :receipts, :switch, :tree]},
       {%{switch: fn _ -> {:error, :nope} end}, [:holder, :instance, :receipts]},
-      {%{switch: bare_sup}, [:bare, :holder, :instance, :receipts, :tree]},
-      {%{tree: fn _ -> throw(:boom) end}, [:holder, :instance, :receipts, :switch]},
-      {%{tree: fn _ -> {:ok, :not_a_pid} end}, [:holder, :instance, :receipts, :switch]}
+      {%{switch: bare_sup}, [:bare, :bodies, :holder, :instance, :receipts, :tree]},
+      {%{bodies: fn _ -> {:error, :nope} end}, [:holder, :instance, :receipts, :switch]},
+      {%{bodies: bare_sup}, [:bare, :holder, :instance, :receipts, :switch, :tree]},
+      {%{tree: fn _ -> throw(:boom) end}, [:bodies, :holder, :instance, :receipts, :switch]},
+      {%{tree: fn _ -> {:ok, :not_a_pid} end}, [:bodies, :holder, :instance, :receipts, :switch]}
     ]
 
     for {over, want} <- cases do

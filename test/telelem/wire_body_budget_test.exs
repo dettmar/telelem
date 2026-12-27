@@ -1,0 +1,295 @@
+defmodule Telelem.WireBodyBudgetTest do
+  @moduledoc """
+  `Telelem.Wire.BodyBudget` on its own: what it counts, for how long, and what happens when
+  processes die in an unlucky order. The sockets are tuples of the form that `ssl` uses,
+  with plain processes and real TCP ports in them.
+
+  The same over real TLS, through the shipped composition:
+  `test/route_store/large_bodies_test.exs`.
+
+      scripts/mix test test/telelem/wire_body_budget_test.exs --seed 0
+  """
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Telelem.Wire.BodyBudget, as: B
+
+  @t 5_000
+  @mib 1_048_576
+
+  test "the declared sizes, and no larger ones" do
+    assert B.free_bytes() == @mib
+    assert B.limit() == 512 * @mib
+    assert :sys.get_state(budget!([])).limit == 512 * @mib
+
+    for opts <- [[limit: 512 * @mib + 1], [limit: 0], [limit: 1.0], [size: 1]],
+        do: assert_raise(ArgumentError, fn -> B.start_link(opts) end)
+  end
+
+  test "exactly full is not too full, one byte more is, and a refusal takes nothing" do
+    b = budget!(limit: 10)
+    one = holder!(b, 6)
+    assert take(b, 5) == :full
+    two = holder!(b, 4)
+    assert take(b, 1) == :full
+    assert B.counts(b) == %{used: 10, shares: 2}
+    gone!(one)
+    until!(b, 4)
+    three = holder!(b, 6)
+    for h <- [two, three], do: gone!(h)
+    until!(b, 0)
+  end
+
+  property "a share is returned when the last of its processes is gone, in whatever order" do
+    check all(
+            order <- StreamData.constant([:caller, :tls, :sender, :attempt, :up, :up_sender]),
+            seed <- StreamData.integer(),
+            max_runs: 60
+          ) do
+      b = budget!(limit: 100)
+      h = holder!(b, 70)
+      attempt = attempt!(h)
+      all = Map.merge(h.pids, attempt.pids)
+      order = Enum.sort_by(order, &:erlang.phash2({&1, seed}))
+      {last, before} = List.pop_at(order, -1)
+
+      for who <- before do
+        kill!(all[who])
+        assert B.counts(b) == %{used: 70, shares: 1}
+        assert take(b, 31) == :full
+      end
+
+      kill!(all[last])
+      until!(b, 0)
+    end
+  end
+
+  test "no gap: a process that hands the body over and dies at once leaves its share taken" do
+    b = budget!(limit: 100)
+
+    for _ <- 1..300 do
+      next = idle!()
+      test = self()
+      sock = sock(idle!(), idle!())
+
+      {caller, mon} =
+        spawn_monitor(fn ->
+          {:ok, share} = B.take(b, 60, sock)
+          for i <- [2, 3], do: Process.exit(elem(sock, i), :kill)
+          send(test, {:share, share})
+          B.hand_over(share, next)
+          Process.exit(self(), :kill)
+        end)
+
+      assert_receive {:DOWN, ^mon, :process, ^caller, :killed}, @t
+      assert B.counts(b).used == 60
+      kill!(next)
+      until!(b, 0)
+    end
+  end
+
+  test "no budget, no answer or no such socket is an error; a late answer's share ends with its caller" do
+    good = sock(idle!(), idle!())
+    b = budget!(limit: 100)
+    assert B.take(nil, 1, good) == :error
+
+    for bad <- [
+          nil,
+          {},
+          {:sslsocket, 1, 2, 3},
+          put_elem(good, 0, :other),
+          put_elem(good, 1, nil),
+          put_elem(good, 3, nil)
+        ],
+        do: assert(B.take(b, 1, bad) == :error)
+
+    assert B.counts(b) == %{used: 0, shares: 0}
+
+    true = :erlang.suspend_process(b)
+    {caller, mon} = spawn_monitor(fn -> exit({:got, B.take(b, 50, good)}) end)
+    assert_receive {:DOWN, ^mon, :process, ^caller, {:got, :error}}, @t
+    true = :erlang.resume_process(b)
+    assert B.counts(b).used == 50
+    for i <- [2, 3], do: kill!(elem(good, i))
+    until!(b, 0)
+
+    Process.unlink(b)
+    kill!(b)
+    assert B.take(b, 1, good) == :error
+    assert B.hand_over({b, make_ref()}, self()) == :ok
+  end
+
+  test "nothing is sent uncounted: a socket of another form raises" do
+    b = budget!(limit: 100)
+    assert_raise MatchError, fn -> B.sending({b, make_ref()}, {:other, 1, 2, 3}) end
+    assert B.sending(nil, {:other, 1, 2, 3}) == :ok
+  end
+
+  test "requests that are not in the budget cannot change it" do
+    b = budget!(limit: 100)
+    B.hand_over({b, make_ref()}, self())
+    send(b, {:look, make_ref()})
+    send(b, {:DOWN, make_ref(), :process, self(), :normal})
+    assert B.counts(b) == %{used: 0, shares: 0}
+  end
+
+  # ── the upstream's port ─────────────────────────────────────────────────
+
+  test "an attempt that is killed takes its port with it, with everything still queued" do
+    b = budget!(limit: 100)
+    h = holder!(b, 50)
+    a = attempt!(h, stuck_port!())
+    assert queued(a.port) > @mib
+    kill!(a.pids.attempt)
+    gone_port!(a.port)
+    for {_, pid} <- a.pids, do: kill!(pid)
+    gone!(h)
+    until!(b, 0)
+  end
+
+  test "a port that outlives every process keeps the share until the upstream lets go" do
+    b = budget!(limit: 100)
+    h = holder!(b, 50)
+    {port, owner, far} = stuck_port!()
+    a = attempt!(h, {port, owner, far})
+    assert B.counts(b).used == 50
+
+    # The budget is too slow to end the port: it is closing by itself already.
+    true = :erlang.suspend_process(b)
+    for {_, pid} <- a.pids, do: kill!(pid)
+    gone!(h)
+    true = :erlang.resume_process(b)
+    Process.sleep(500)
+    assert :erlang.port_info(port) != :undefined
+    assert B.counts(b).used == 50
+
+    :ok = :gen_tcp.close(far)
+    until!(b, 0)
+    assert :erlang.port_info(port) == :undefined
+  end
+
+  # ── helpers ─────────────────────────────────────────────────────────────
+
+  defp budget!(opts) do
+    {:ok, b} = B.start_link(opts)
+    b
+  end
+
+  # From this test process, which holds nothing afterwards if it is refused.
+  defp take(b, bytes), do: B.take(b, bytes, sock(idle!(), idle!()))
+
+  # A connection's process with a share, and its two TLS processes.
+  defp holder!(b, bytes) do
+    test = self()
+    {tls, sender} = {idle!(), idle!()}
+    sock = sock(tls, sender)
+
+    caller =
+      spawn(fn ->
+        send(test, {self(), B.take(b, bytes, sock)})
+        runs()
+      end)
+
+    assert_receive {^caller, {:ok, share}}, @t
+    assert B.share?(share)
+    %{share: share, pids: %{caller: caller, tls: tls, sender: sender}}
+  end
+
+  # An attempt that was handed the body and is sending it.
+  defp attempt!(h, stuck \\ nil) do
+    test = self()
+    {port, owner} = with {port, owner, _} <- stuck, do: {port, owner}, else: (_ -> {nil, idle!()})
+    sender = idle!()
+    sock = sock(owner, sender, port)
+    pid = spawn(&runs/0)
+    run(h.pids.caller, fn -> B.hand_over(h.share, pid) end)
+
+    run(pid, fn ->
+      B.sending(h.share, sock)
+      send(test, {:sending, pid})
+    end)
+
+    assert_receive {:sending, ^pid}, @t
+    %{port: port, pids: %{attempt: pid, up: owner, up_sender: sender}}
+  end
+
+  defp runs do
+    receive do
+      {:run, from, f} ->
+        f.()
+        send(from, {:ran, self()})
+        runs()
+    end
+  end
+
+  defp run(pid, f) do
+    send(pid, {:run, self(), f})
+    assert_receive {:ran, ^pid}, @t
+  end
+
+  defp gone!(h), do: for({_, pid} <- h.pids, do: kill!(pid))
+
+  defp idle!, do: spawn(fn -> Process.sleep(:infinity) end)
+
+  defp kill!(pid) do
+    mon = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^mon, :process, ^pid, _}, @t
+  end
+
+  # A port that has gone already, unless one is given.
+  defp sock(tls, sender, port \\ nil),
+    do: {:sslsocket, port || closed_port(), tls, sender, :gen_tcp, :cb, :tab, [self()]}
+
+  defp closed_port do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    :ok = :gen_tcp.close(l)
+    l
+  end
+
+  # A connected port whose other side does not read, with megabytes in its queue, its
+  # owner, and that other side.
+  defp stuck_port! do
+    test = self()
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false, recbuf: 4096)
+    {:ok, at} = :inet.port(l)
+
+    owner =
+      spawn(fn ->
+        {:ok, port} =
+          :gen_tcp.connect({127, 0, 0, 1}, at, active: false, high_watermark: 64 * @mib)
+
+        send(test, {:port, port})
+        :ok = :gen_tcp.send(port, :binary.copy("x", 12 * @mib))
+        send(test, :queued)
+        Process.sleep(:infinity)
+      end)
+
+    {:ok, far} = :gen_tcp.accept(l)
+    assert_receive {:port, port}, @t
+    assert_receive :queued, @t
+    :ok = :gen_tcp.close(l)
+    {port, owner, far}
+  end
+
+  defp queued(port) do
+    {:ok, [send_pend: n]} = :inet.getstat(port, [:send_pend])
+    n
+  end
+
+  defp gone_port!(port, tries \\ 100) do
+    cond do
+      :erlang.port_info(port) == :undefined -> :ok
+      tries == 0 -> flunk("the port is still there")
+      true -> Process.sleep(20) && gone_port!(port, tries - 1)
+    end
+  end
+
+  defp until!(b, used, tries \\ 250) do
+    cond do
+      B.counts(b).used == used -> :ok
+      tries == 0 -> flunk("#{inspect(B.counts(b))}, not #{used}")
+      true -> Process.sleep(20) && until!(b, used, tries - 1)
+    end
+  end
+end

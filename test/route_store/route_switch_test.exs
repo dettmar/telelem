@@ -304,16 +304,27 @@ defmodule RouteStore.RouteSwitchTest do
 
   # ── bodies, deadlines and revisions ─────────────────────────────────────
 
-  test "a body that is too large is refused before the switch; one that breaks off ends a trial without a result",
+  test "a body that is too large for every route is refused before the switch; too large for this one, or broken off, it ends a trial without a result",
        ctx do
     g = gateway!(ctx)
     away!(g)
     due!(g)
     %{due: due} = health(g)
 
-    large = String.duplicate("x", g.c.http.max_body + 1)
-    assert %{status: 413} = parsed(chat!(g, large))
+    # Only the head, so nothing can be read.
+    sock = RawClient.connect!(g.port, [g.ca])
+    RawClient.send!(sock, announced(g.c.http.max_body + 1))
+    assert %{status: 413} = parsed(RawClient.until_closed!(sock))
     assert SwitchLog.take(g.log) == []
+
+    large = String.duplicate("x", g.c.http.primary.ingress.max_body_bytes + 1)
+    assert %{status: 413} = parsed(chat!(g, large))
+    assert [{:choose, {:trial, _} = trial}, {trial, :none}] = SwitchLog.take(g.log)
+    assert %{on: :backup, due: ^due, trial: nil} = health(g)
+    # The rule allows another trial only after ten more requests, so start again.
+    away!(g)
+    due!(g)
+    %{due: due} = health(g)
 
     sock = RawClient.connect!(g.port, [g.ca])
     RawClient.send!(sock, unfinished("y"))
@@ -406,6 +417,12 @@ defmodule RouteStore.RouteSwitchTest do
   defp post(body) do
     close = [{"connection", "close"}]
     RawClient.post("/v1/chat/completions", "Bearer " <> @token, body, close)
+  end
+
+  # The head of a request with a body of `bytes`.
+  defp announced(bytes) do
+    headers = [{"authorization", "Bearer " <> @token}, {"content-length", "#{bytes}"}]
+    RawClient.request("POST", "/v1/chat/completions", headers)
   end
 
   # A request without the last 100 bytes of its body.

@@ -355,6 +355,7 @@ defmodule Telelem.Serve.Requester do
     :unsupported_attempt_policy,
     :no_eligible_deployment,
     :body_too_large,
+    :body_no_room,
     :body_timeout,
     :body_unavailable,
     :gateway_id_unavailable

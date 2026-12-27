@@ -146,8 +146,9 @@ defmodule Telelem.Wire.Upstream do
   `max` being `2^32 - 1` for the `*_ms` timeouts and `2^31 - 1` for the byte
   counts and socket buffer sizes, and whose relations `Limits.new/1`
   accepts), `:gate`, and optionally `:terminal_deadline` equal to the gate's
-  deadline, `:reuse` ("Kept connections") and `:long`, a boolean ("Long routes"); each
-  once. Legacy attempts and
+  deadline, `:reuse` ("Kept connections"), `:long`, a boolean ("Long routes"), and
+  `:share` ("Large bodies"), without which a body above `BodyBudget.free_bytes/0` is
+  refused; each once. Legacy attempts and
   the `Limits` defaults are not affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
   any other key are refused: the destination, trust and transport options
   come only from the target and the limits (plus a fixed `nodelay: true`),
@@ -284,6 +285,14 @@ defmodule Telelem.Wire.Upstream do
   an unfinished chunk header that fills it, the limit goes on. Once the read side has
   ended neither limit applies: the upstream has nothing more to say.
 
+  ## Large bodies (`share:`, D-065)
+
+  A body above `BodyBudget.free_bytes/0` (1 MiB) comes with its share of
+  `Telelem.Wire.BodyBudget`. `Telelem.Wire.OwnerGuard` names this process there before the
+  GO. The attempt itself names its connection's TLS processes and port directly before it
+  sends. After such a body the connection is always closed, whatever the end: its TLS
+  processes would keep copies. It may have come from the holder.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -297,7 +306,7 @@ defmodule Telelem.Wire.Upstream do
 
   **Give back**, instead of the close, before `cleaned/3`. Only after
   `:finished` (so the end of the chunked body was read and `finish` accepted),
-  and only if Mint has the connection open (`Connection: close` closes it) with
+  not after a large body, and only if Mint has the connection open (`Connection: close` closes it) with
   no request and nothing buffered in either direction, no partial event is left, the socket is
   passive (made so first, if deliveries were still due) with nothing delivered since
   the end of the body, and no cancel, stop, coordinator loss or
@@ -369,7 +378,7 @@ defmodule Telelem.Wire.Upstream do
 
   alias Telelem.Handoff
   alias Telelem.Sandbox.{Id, VerifiedTarget}
-  alias Telelem.Wire.{Holder, Limits, Recorder, SSE}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits, Recorder, SSE}
 
   @tag :telelem_handoff
   # The most TLS deliveries asked for at once ("Several deliveries").
@@ -436,7 +445,7 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  @gate_optional [:terminal_deadline, :reuse, :long]
+  @gate_optional [:terminal_deadline, :reuse, :long, :share]
   @gate_required [:handoff, :id, :controller, :body, :limits, :gate]
   @gate_keys @gate_required ++ @gate_optional
 
@@ -554,6 +563,10 @@ defmodule Telelem.Wire.Upstream do
     unless is_binary(body) and byte_size(body) <= limits.max_request_body,
       do: gate_error(":body must be a binary of at most max_request_body bytes")
 
+    unless BodyBudget.share?(opts[:share]) or
+             (opts[:share] == nil and byte_size(body) <= BodyBudget.free_bytes()),
+           do: gate_error(":share must be a BodyBudget share, and a large body needs one")
+
     %{target: target, deadline: deadline}
   end
 
@@ -666,6 +679,8 @@ defmodule Telelem.Wire.Upstream do
       stop_token: if(guard, do: guard.token),
       # nil, or the guarded owner's activation limit A.
       until: if(guard, do: guard.until),
+      # nil, or a share of the BodyBudget (see "Large bodies").
+      share: if(gate, do: opts[:share]),
       # nil, or %{holder:, key:} (see "Kept connections").
       reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
       # See "Long routes". `since_ms`: when sending began, then the last output.
@@ -865,7 +880,8 @@ defmodule Telelem.Wire.Upstream do
   defp given_back?(%{reuse: r} = s, :finished) when r != nil do
     # Passive last: `touched?/1` below then sees everything that was delivered.
     clean? =
-      not s.late and s.rest == "" and Mint.HTTP.open?(s.conn) and
+      byte_size(s.body) <= BodyBudget.free_bytes() and not s.late and s.rest == "" and
+        Mint.HTTP.open?(s.conn) and
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
         not unsent?(s) and (not s.armed or Holder.passive?(s.sock))
 
@@ -1064,6 +1080,7 @@ defmodule Telelem.Wire.Upstream do
       {"user-agent", "telelem-wire-gateway/0 (TEL-005 test gateway)"}
     ]
 
+    BodyBudget.sending(s.share, s.sock)
     s = %{s | since_ms: now_ms()}
 
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do

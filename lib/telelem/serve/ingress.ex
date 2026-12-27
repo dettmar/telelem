@@ -17,7 +17,7 @@ defmodule Telelem.Serve.Ingress.Config do
     :new_gateway_id
   ]
   @derive {Inspect, only: [:route_id, :max_attempts, :deadline_ceiling_ms, :max_body_bytes]}
-  defstruct @enforce_keys ++ [switch: nil, body_ms: 60_000]
+  defstruct @enforce_keys ++ [long_body_bytes: nil, switch: nil, body_ms: 60_000]
 
   @type t :: %__MODULE__{
           authenticate: (term() -> term()),
@@ -27,6 +27,7 @@ defmodule Telelem.Serve.Ingress.Config do
           max_attempts: 1 | 2,
           deadline_ceiling_ms: pos_integer(),
           max_body_bytes: pos_integer(),
+          long_body_bytes: pos_integer() | nil,
           clock: {module(), term()},
           new_gateway_id: (-> String.t()),
           switch: Telelem.Serve.Switch.table() | nil,
@@ -55,6 +56,8 @@ defmodule Telelem.Serve.Ingress.Prepared do
       `min(t0 + ceiling, plan.absolute_deadline_ms)`. The runtime must recheck
       it (and the pinned authority) before dispatch.
     * `body` — the bounded request body, uninspected.
+    * `share` — of `Telelem.Wire.BodyBudget`, as the body reader gave it, or `nil`.
+      Whoever passes the body to another process names that process there first.
     * `ticket` — from `Telelem.Serve.Switch`, or `nil`. Whoever ends this
       request reports its one verdict for it.
 
@@ -77,7 +80,7 @@ defmodule Telelem.Serve.Ingress.Prepared do
     :body
   ]
   @derive {Inspect, except: [:body]}
-  defstruct @enforce_keys ++ [backup_target: nil, ticket: nil]
+  defstruct @enforce_keys ++ [share: nil, backup_target: nil, ticket: nil]
 
   @type t :: %__MODULE__{
           gateway_id: String.t(),
@@ -93,6 +96,7 @@ defmodule Telelem.Serve.Ingress.Prepared do
           accepted_at_ms: integer(),
           deadline_ms: integer(),
           body: binary(),
+          share: Telelem.Wire.BodyBudget.share() | nil,
           ticket: Telelem.Serve.Switch.ticket() | nil
         }
 end
@@ -164,7 +168,8 @@ defmodule Telelem.Serve.Ingress do
       backup, are resolved again (they must verify) and pinned together. An
       accepted two-attempt revision with only one bound lane gives a plan with
       no backup: one attempt, no fallback.
-   7. The bounded body reader runs once with `(max_body_bytes, remaining_ms)`:
+   7. The bounded body reader runs once with `(max_bytes, remaining_ms)`:
+      `long_body_bytes` on a long route (`Revision.long?/1`), else `max_body_bytes`; and
       the time left to the deadline, but at most `body_ms` (60 s). No slot is held
       yet, so a slow client must not keep its body here for a long route's deadline.
    8. The gateway ID is generated.
@@ -236,6 +241,7 @@ defmodule Telelem.Serve.Ingress do
   | `{:target_denied, denial}`        | sandbox resolve denied the request outright  |
   | `{:deadline_exceeded, stage}`     | deadline passed at a boundary                |
   | `:body_too_large`                 | reader said so, or returned > bound          |
+  | `:body_no_room`                   | reader had no memory for it, and read nothing |
   | `:body_timeout`                   | reader reported its own timeout              |
   | `:body_unavailable`               | reader failed in any other way               |
   | `:gateway_id_unavailable`         | ID source failed or returned an invalid ID   |
@@ -281,13 +287,15 @@ defmodule Telelem.Serve.Ingress do
           | {:target_denied, Sandbox.denial()}
           | {:deadline_exceeded, stage()}
           | :body_too_large
+          | :body_no_room
           | :body_timeout
           | :body_unavailable
           | :gateway_id_unavailable
 
   @typedoc """
-  Called once, as `reader.(max_body_bytes, remaining_ms)`. Must return
-  `{:ok, binary}` of at most `max_body_bytes`, `{:error, :too_large}`,
+  Called once, as `reader.(max_bytes, remaining_ms)`. Must return
+  `{:ok, binary}` of at most `max_bytes`, or `{:ok, binary, share}` with its share of
+  `Telelem.Wire.BodyBudget`, `{:error, :too_large}`, `{:error, :no_room}`,
   `{:error, :timeout}` or any other failure. It must enforce `remaining_ms`
   as a total budget itself; this module cannot interrupt it.
   """
@@ -317,7 +325,8 @@ defmodule Telelem.Serve.Ingress do
   `Telelem.Serve.Switch`, for this tenant and route only. Its table is read here,
   once; no request talks to that process. It needs `Telelem.Instance.SystemClock` as
   the clock, which is the switch's own. `:body_ms` (`1..60_000`, default 60_000): the
-  most time that reading one body may take.
+  most time that reading one body may take. `:long_body_bytes` (as `:max_body_bytes`, and
+  not below it, which is the default): the bound on a long route.
 
   A `:serving` context is `{:error, {:unsupported, :serving}}`: this slice has
   no serving resolver (`Telelem.Sandbox.resolve/3` denies serving principals).
@@ -337,7 +346,8 @@ defmodule Telelem.Serve.Ingress do
       :clock,
       :new_gateway_id,
       :switch,
-      :body_ms
+      :body_ms,
+      :long_body_bytes
     ]
 
     with :ok <- only_keys(opts, known),
@@ -352,6 +362,7 @@ defmodule Telelem.Serve.Ingress do
          {:ok, clock} <- req(opts, :clock, &clock?/1),
          {:ok, new_id} <- opt(opts, :new_gateway_id, &is_function(&1, 0), &random_id/0),
          {:ok, body_ms} <- opt(opts, :body_ms, &in_range?(&1, @max_body_ms), @max_body_ms),
+         {:ok, long_body} <- opt(opts, :long_body_bytes, &long_body?(&1, max_body), max_body),
          {:ok, switch} <- switch(opts[:switch], clock) do
       {:ok,
        %Config{
@@ -362,6 +373,7 @@ defmodule Telelem.Serve.Ingress do
          max_attempts: Map.fetch!(opts, :max_attempts),
          deadline_ceiling_ms: ceiling,
          max_body_bytes: max_body,
+         long_body_bytes: long_body,
          clock: clock,
          new_gateway_id: new_id,
          switch: switch,
@@ -438,7 +450,7 @@ defmodule Telelem.Serve.Ingress do
     with {:ok, plan, target, backup_target} <- select(cfg, principal, revision, eligible, t0),
          deadline = min(ceiling_deadline, plan.absolute_deadline_ms),
          :ok <- in_time(cfg, deadline, :select),
-         {:ok, body} <- read_body(cfg, body_reader, deadline),
+         {:ok, body, share} <- read_body(cfg, revision, body_reader, deadline),
          :ok <- in_time(cfg, deadline, :body),
          {:ok, gateway_id} <- gateway_id(cfg),
          :ok <- in_time(cfg, deadline, :gateway_id) do
@@ -457,6 +469,7 @@ defmodule Telelem.Serve.Ingress do
          accepted_at_ms: t0,
          deadline_ms: deadline,
          body: body,
+         share: share,
          ticket: ticket
        }}
     end
@@ -612,25 +625,28 @@ defmodule Telelem.Serve.Ingress do
     end)
   end
 
-  defp read_body(cfg, reader, deadline) do
-    with {:ok, n} <- now(cfg), do: read_bounded(cfg, reader, deadline - n)
+  defp read_body(cfg, revision, reader, deadline) do
+    max = if Revision.long?(revision), do: cfg.long_body_bytes, else: cfg.max_body_bytes
+    with {:ok, n} <- now(cfg), do: read_bounded(cfg, max, reader, deadline - n)
   end
 
-  defp read_bounded(cfg, reader, remaining) do
-    max = cfg.max_body_bytes
-
+  defp read_bounded(cfg, max, reader, remaining) do
     if remaining <= 0 do
       {:error, {:deadline_exceeded, :select}}
     else
       case contained(fn -> reader.(max, min(remaining, cfg.body_ms)) end) do
-        {:returned, {:ok, body}} when is_binary(body) and byte_size(body) <= max -> {:ok, body}
-        {:returned, {:ok, body}} when is_binary(body) -> {:error, :body_too_large}
+        {:returned, {:ok, body}} when is_binary(body) -> bounded(body, nil, max)
+        {:returned, {:ok, body, share}} when is_binary(body) -> bounded(body, share, max)
         {:returned, {:error, :too_large}} -> {:error, :body_too_large}
+        {:returned, {:error, :no_room}} -> {:error, :body_no_room}
         {:returned, {:error, :timeout}} -> {:error, :body_timeout}
         _ -> {:error, :body_unavailable}
       end
     end
   end
+
+  defp bounded(body, share, max) when byte_size(body) <= max, do: {:ok, body, share}
+  defp bounded(_body, _share, _max), do: {:error, :body_too_large}
 
   defp gateway_id(cfg) do
     case contained(cfg.new_gateway_id) do
@@ -682,7 +698,7 @@ defmodule Telelem.Serve.Ingress do
       Revision.id?(c.route_id) and c.max_attempts in [1, 2] and
       in_range?(c.deadline_ceiling_ms, @max_ceiling_ms) and
       in_range?(c.max_body_bytes, @max_body_limit) and clock?(c.clock) and
-      in_range?(c.body_ms, @max_body_ms) and
+      in_range?(c.long_body_bytes, @max_body_limit) and in_range?(c.body_ms, @max_body_ms) and
       is_function(c.new_gateway_id, 0) and
       (c.switch == nil or (is_reference(c.switch) and system_clock?(c.clock)))
   end
@@ -717,6 +733,7 @@ defmodule Telelem.Serve.Ingress do
   defp system_clock?({mod, _arg}), do: mod == Telelem.Instance.SystemClock
 
   defp in_range?(n, max), do: is_integer(n) and n > 0 and n <= max
+  defp long_body?(n, max_body), do: in_range?(n, @max_body_limit) and n >= max_body
 
   defp only_keys(opts, known) do
     case Map.keys(opts) -- known do
