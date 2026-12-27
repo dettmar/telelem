@@ -226,7 +226,7 @@ defmodule Telelem.WireBodyBudgetTest do
       sent = B.sent(sock)
       # What is still queued here counts as sent.
       assert sent == bytes
-      assert B.arrived(sock, sent) == :no
+      refute B.arrived?(sock, sent)
       assert :inet.getopts(port, [:linger]) == {:ok, linger: {true, 0}}
 
       # All but the last bytes, which are more than fits into the other side's buffer: its
@@ -235,13 +235,13 @@ defmodule Telelem.WireBodyBudgetTest do
       {:ok, _} = :gen_tcp.recv(far, bytes - left, @t)
       assert queued(port) == 0
       Process.sleep(50)
-      assert B.arrived(sock, sent) == :no
+      refute B.arrived?(sock, sent)
       {:ok, _} = :gen_tcp.recv(far, left, @t)
       yes!(sock, sent)
       assert :inet.getopts(port, [:linger]) == {:ok, linger: {false, 0}}
       :ok = :gen_tcp.close(port)
       assert :gen_tcp.recv(far, 0, @t) == {:error, :closed}
-      assert B.arrived(sock, sent) == :gone
+      refute B.arrived?(sock, sent)
     end
   end
 
@@ -264,16 +264,16 @@ defmodule Telelem.WireBodyBudgetTest do
         sent = B.sent(sock)
         assert sent == 3_001
         before = info(port)
-        answer = B.arrived(sock, sent)
+        yes? = B.arrived?(sock, sent)
         reset!(far, port)
         later = info(port)
 
         if before.unacked == 1 and later.acked == before.acked do
-          assert answer == :no
+          refute yes?
           # What the check asked before: nothing outstanding, nothing unsent, nothing here.
           assert %{state: 7, unacked: 0, unsent: 0} = later
           assert queued(port) == 0
-          assert B.arrived(sock, sent) == :no
+          refute B.arrived?(sock, sent)
           assert :inet.getopts(port, [:linger]) == {:ok, linger: {true, 0}}
           :shown
         end
@@ -289,7 +289,7 @@ defmodule Telelem.WireBodyBudgetTest do
     yes!(sock, sent)
     reset!(far, port)
     assert info(port).acked > sent
-    assert B.arrived(sock, sent) == :no
+    refute B.arrived?(sock, sent)
   end
 
   test "arrived: the other side's FIN alone says nothing, and does not hide an acknowledgement" do
@@ -299,7 +299,7 @@ defmodule Telelem.WireBodyBudgetTest do
     until_state!(port, 8)
     :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
     sent = B.sent(sock)
-    assert B.arrived(sock, sent) == :no
+    refute B.arrived?(sock, sent)
     {:ok, _} = :gen_tcp.recv(far, @mib, @t)
     yes!(sock, sent)
     assert info(port).state == 8
@@ -310,14 +310,14 @@ defmodule Telelem.WireBodyBudgetTest do
     {:ok, "all of it"} = :gen_tcp.recv(far, 9, @t)
     :ok = :gen_tcp.close(far)
     until_state!(port, 8)
-    assert B.arrived(sock, B.sent(sock)) == :yes
+    assert B.arrived?(sock, B.sent(sock))
 
     # It closes with a part unread: Linux then sends a reset.
     {port, far, sock} = pair!(recbuf: 4096)
     :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
     :ok = :gen_tcp.close(far)
     until_state!(port, 7)
-    assert B.arrived(sock, B.sent(sock)) == :no
+    refute B.arrived?(sock, B.sent(sock))
   end
 
   test "arrived: this side's own FIN does not count for a byte of the request" do
@@ -325,11 +325,11 @@ defmodule Telelem.WireBodyBudgetTest do
     :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
     sent = B.sent(sock)
     :ok = :gen_tcp.shutdown(port, :write)
-    assert B.arrived(sock, sent) == :no
+    refute B.arrived?(sock, sent)
     {:ok, _} = :gen_tcp.recv(far, @mib, @t)
     {:error, :closed} = :gen_tcp.recv(far, 0, @t)
     # All of it is there, and so is the FIN, but this side has closed: not asked again.
-    assert B.arrived(sock, sent) == :no
+    refute B.arrived?(sock, sent)
   end
 
   test "arrived: a close before that is a reset, and no form or port that is unknown is a yes" do
@@ -345,13 +345,13 @@ defmodule Telelem.WireBodyBudgetTest do
 
     for bad <- [nil, {}, {:other, 1, 2, 3}, sock(idle!(), idle!())] do
       assert B.sent(bad) == :infinity
-      assert B.arrived(bad, 0) == :gone
+      refute B.arrived?(bad, 0)
     end
 
     # A count that could not be read is never reached.
     {_port, _far, live} = pair!()
-    assert B.arrived(live, 0) == :yes
-    assert B.arrived(live, :infinity) == :no
+    assert B.arrived?(live, 0)
+    refute B.arrived?(live, :infinity)
   end
 
   # ── helpers ─────────────────────────────────────────────────────────────
@@ -370,7 +370,7 @@ defmodule Telelem.WireBodyBudgetTest do
 
   # The last acknowledgement can take a moment.
   defp yes!(sock, sent),
-    do: assert(Enum.any?(1..200, fn _ -> B.arrived(sock, sent) == :yes or pause() end))
+    do: assert(Enum.any?(1..200, fn _ -> B.arrived?(sock, sent) or pause() end))
 
   defp pause, do: Process.sleep(10) != :ok
 

@@ -275,18 +275,20 @@ defmodule Telelem.Wire.Upstream do
 
     * This is asked for a request with a share, and for any other one that was not all taken
       by the kernel at once. Directly after the write the attempt notes how much the
-      connection was given to send so far (`BodyBudget.sent/1`), and `BodyBudget.arrived/2`
+      connection was given to send so far (`BodyBudget.sent/1`), and `BodyBudget.arrived?/2`
       says whether all of that is acknowledged. It asks every 20 ms and with each delivery
       until the answer is yes, and a last time before the success.
     * Only an acknowledgement is a yes. No answer, a reset, or a count that cannot be read is
       none, and without one there is no success.
+    * After a yes it does not ask again. An acknowledgement cannot be taken back, and once
+      both sides close in an orderly way, the kernel's state is that of a dead connection.
     * An upstream that has read the whole request before it ends its answer has
       acknowledged it with that answer, at the latest. So it gets its success, but for
       the next point.
     * Once the connection is closed here, because the upstream closed or reset it, nobody can
-      tell any more. An earlier yes then still counts: what was acknowledged did arrive. If
-      there is none, it is no success. That takes an upstream that sends its whole
-      answer and closes in one burst, within about 20 ms after the end of the request.
+      tell any more. Without a yes by then it is no success. That takes an upstream that
+      sends its whole answer and closes in one burst, within about 20 ms after the end of the
+      request.
     * Every other end stays what it was: a 413 or 429 that comes early is passed on.
     * A small request that the kernel took at once is not asked about. The kernel sends the
       rest of it after an ordinary close too.
@@ -1268,18 +1270,11 @@ defmodule Telelem.Wire.Upstream do
   # See "An answer that is too early" in the moduledoc.
   defp arrived(%{sent: nil} = s), do: s
   defp arrived(%{arrived: true} = s), do: s
-  defp arrived(s), do: %{s | arrived: BodyBudget.arrived(s.sock, s.sent) == :yes}
+  defp arrived(s), do: %{s | arrived: BodyBudget.arrived?(s.sock, s.sent)}
 
-  # The last question, directly before a success. An earlier yes counts only if nobody can
-  # answer any more: a connection that is seen to be reset has none.
+  # The last question, directly before a success.
   defp arrived?(%{sent: nil}), do: true
-
-  defp arrived?(s) do
-    case BodyBudget.arrived(s.sock, s.sent) do
-      :gone -> s.arrived
-      answer -> answer == :yes
-    end
-  end
+  defp arrived?(s), do: arrived(s).arrived
 
   # An ordinary close waits until the queue is empty.
   defp close(s) do

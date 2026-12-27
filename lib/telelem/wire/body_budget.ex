@@ -8,7 +8,7 @@ defmodule Telelem.Wire.BodyBudget do
       hand_over(share, pid) -> :ok      # before that process gets the body
       sending(share, upstream_socket) -> :ok   # by the attempt, before it sends
       sent(upstream_socket) -> bytes           # by the attempt, directly after it sent
-      arrived(upstream_socket, bytes) -> :yes | :no | :gone   # before it reports a success
+      arrived?(upstream_socket, bytes) -> boolean   # before it reports a success
 
   `Telelem.Serve.HTTP` takes a share of the announced length after authentication and
   routing and **before it reads any of the body**. Without room the request is refused
@@ -39,7 +39,7 @@ defmodule Telelem.Wire.BodyBudget do
   read therefore holds a share no longer than our own processes live.
 
   **Not after a success.** Thrown away must never be a part of a request that ends as a
-  success. So the attempt first asks `arrived/2`: whether the upstream's TCP has
+  success. So the attempt first asks `arrived?/2`: whether the upstream's TCP has
   acknowledged every byte. Only then can it succeed, and only then is the socket set back
   to an ordinary close, without a reset. Nothing of the request is queued any more at that
   moment, here or in the kernel, and nothing but TLS's own closing message follows, so such
@@ -167,13 +167,11 @@ defmodule Telelem.Wire.BodyBudget do
   @doc """
   Whether the other side's TCP has acknowledged the first `sent` bytes of this connection
   (`sent/1`, asked directly after a request was written). It says nothing about whether the
-  other side's program has read them.
+  other side's program has read them. If so, the socket also closes in the ordinary way
+  again (`sending/2` changed that).
 
-    * `:yes`: they are acknowledged, and the connection is alive. The socket then also closes
-      in the ordinary way again (`sending/2` changed that).
-    * `:no`: they are not, or the connection was reset.
-    * `:gone`: the socket is closed here, or the kernel does not say. Nobody can tell any
-      more. It takes nothing back from an earlier `:yes`.
+  `false` also if the connection is reset or closed by now, or if the kernel does not say:
+  then nobody can tell. That takes nothing back from an earlier `true`.
 
   Two fields of one read of the kernel's `struct tcp_info`, whose layout only ever grows at
   its end:
@@ -188,23 +186,18 @@ defmodule Telelem.Wire.BodyBudget do
   What is still outstanding is no proof: a reset empties that queue, and then its count is
   zero as well.
   """
-  @spec arrived(term(), non_neg_integer() | :infinity) :: :yes | :no | :gone
-  def arrived(sock, sent) do
+  @spec arrived?(term(), non_neg_integer() | :infinity) :: boolean()
+  def arrived?(sock, sent) do
+    # Any integer is less than `:infinity`, an atom.
     with {:ok, _pids, port} <- parts(sock),
          {:ok, [{:raw, @tcp, @tcp_info, info}]} <-
-           :inet.getopts(port, [{:raw, @tcp, @tcp_info, 128}]) do
-      case info do
-        # Any integer is less than `:infinity`, an atom.
-        <<state, _::binary-size(119), acked::native-64>>
-        when state in [@established, @close_wait] and acked > sent ->
-          _ = :inet.setopts(port, linger: {false, 0})
-          :yes
-
-        _ ->
-          :no
-      end
+           :inet.getopts(port, [{:raw, @tcp, @tcp_info, 128}]),
+         <<state, _::binary-size(119), acked::native-64>>
+         when state in [@established, @close_wait] and acked > sent <- info do
+      _ = :inet.setopts(port, linger: {false, 0})
+      true
     else
-      _ -> :gone
+      _ -> false
     end
   end
 
