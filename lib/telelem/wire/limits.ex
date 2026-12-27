@@ -50,6 +50,18 @@ defmodule Telelem.Wire.Limits do
   downstream ends `failed` (before commit) or `incomplete` (after commit).
   Nothing is dropped silently and the stream never resumes.
 
+  ## Times of a gated attempt
+
+    * `send_timeout_ms`: until the kernel has taken the whole request, on every
+      route (`Telelem.Wire.Upstream`, "Sending the request").
+    * `response_timeout_ms`: without any byte from the upstream, on a route that is
+      not long (`Telelem.Route.Revision.long?/1`).
+    * `first_output_ms`: on a long route instead, from the start of sending to the
+      first output.
+    * `silence_ms`: on a long route, from one output to the next.
+
+  Only output counts for the last two (the same module, "Long routes").
+
   Kernel socket buffers are separate and not counted here; `upstream_recbuf`
   and `downstream_sndbuf` only pin the gateway's side of them (Linux doubles
   the value it is given). The client's receive buffer and the fixture's send
@@ -67,6 +79,9 @@ defmodule Telelem.Wire.Limits do
             connect_timeout_ms: 2_000,
             register_timeout_ms: 2_000,
             response_timeout_ms: 30_000,
+            send_timeout_ms: 30_000,
+            first_output_ms: 600_000,
+            silence_ms: 300_000,
             max_request_body: 1_048_576,
             upstream_recbuf: 16_384,
             upstream_read_buffer: 16_384,

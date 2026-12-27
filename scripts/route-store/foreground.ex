@@ -632,7 +632,7 @@ defmodule RouteStore.Foreground.Composition do
       bindings: b,
       route_id: route,
       max_attempts: 2,
-      deadline_ceiling_ms: 60_000,
+      deadline_ceiling_ms: Ingress.max_ceiling_ms(),
       max_body_bytes: Limits.new().max_request_body,
       clock: {Telelem.Instance.SystemClock, nil},
       switch: switch

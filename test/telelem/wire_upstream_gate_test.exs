@@ -252,6 +252,9 @@ defmodule Telelem.WireUpstreamGateTest do
              connect_timeout_ms: 2_000,
              register_timeout_ms: 2_000,
              response_timeout_ms: 30_000,
+             send_timeout_ms: 30_000,
+             first_output_ms: 600_000,
+             silence_ms: 300_000,
              max_request_body: 1_048_576,
              upstream_recbuf: 16_384,
              upstream_read_buffer: 16_384,
@@ -273,6 +276,13 @@ defmodule Telelem.WireUpstreamGateTest do
       opts = Keyword.put(good, :limits, Map.put(l, k, v))
       e = assert_raise ArgumentError, fn -> Upstream.validate_guarded!(opts) end
       assert e.message == "Upstream gate: :limits #{k} must be an integer in 1..#{max}"
+    end
+
+    for long <- [true, false], do: Upstream.validate_guarded!(good ++ [long: long])
+
+    for long <- [nil, 1, "true"] do
+      e = assert_raise ArgumentError, fn -> Upstream.validate_guarded!(good ++ [long: long]) end
+      assert e.message == "Upstream gate: :long must be a boolean"
     end
 
     # A missing field is refused too (as nil).
