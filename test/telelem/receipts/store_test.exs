@@ -114,6 +114,8 @@ defmodule Telelem.Receipts.StoreTest do
   end
 
   # Sweeps, and checks what "Retention" in the store's docs promises, for the property on it.
+  # It also checks the place of killed writers' requests. That is best effort, but sure here:
+  # nothing is published during a sweep, so none misses a record.
   # `open` is `{id, events}` of each open request, `sweeps` the same with `:end | :kill` of
   # those that finished before each sweep, the latest sweep first.
   defp check_retention(store, max, open, sweeps) do
@@ -912,8 +914,11 @@ defmodule Telelem.Receipts.StoreTest do
       assert {:ok, %{completeness: :complete}} = lookup(store, "new")
     end
 
-    test "a request whose coordinator died without a terminal ages from its death" do
-      {store, p} = start(max_retained: 6)
+    # In the tests on dead coordinators no sweep misses a record. If one does, their place is
+    # best effort: see "a missed record brings a forgotten request back".
+    test "best effort: a dead coordinator's request goes after those that finished before" do
+      # Only reads sweep.
+      {store, p} = start(max_retained: 6, sweep_ms: 60_000)
       {pid, _, _} = c = coordinator(p, "died")
       assert :ok = step(pid, ev("died", :ingress))
       assert :ok = step(pid, ev("died", :dispatch))
@@ -940,7 +945,7 @@ defmodule Telelem.Receipts.StoreTest do
 
     # Regression (review of 851da25): deaths were only looked for when something had to go, so
     # they counted as later than the end of the long request.
-    test "a long request outlasts all coordinators that died before it ended" do
+    test "best effort: a long request outlasts all coordinators that died before it ended" do
       for long <- ["a-long", "z-long"], unswept <- [0, 10] do
         # Only reads sweep.
         opts = [mode: :sandbox, max_retained: 64, sweep_ms: 60_000]
@@ -969,7 +974,7 @@ defmodule Telelem.Receipts.StoreTest do
 
     # Regression (review of 1316275): a death was placed after the highest stamp swept while
     # its writer lived, which can be higher than that of a terminal published later.
-    test "a writer held up between its terminal's stamp and publication does not finish early" do
+    test "best effort: in one sweep a dead request goes before a terminal with a lower stamp" do
       {store, p} = start(max_retained: 3, sweep_ms: 60_000)
       w = open(p, "held") |> ok(:ingress) |> ok(:dispatch)
       Store.stats(store)
@@ -988,8 +993,49 @@ defmodule Telelem.Receipts.StoreTest do
       assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, "held")
     end
 
+    # Review of a8e8004. A sweep takes the slots one after another, so it can miss a record
+    # published meanwhile. Here that is a row put in after the sweep, although its writer has
+    # died, or has published its terminal: to the store it is the same.
+    test "a missed record brings a forgotten request back, and the guarantees still hold" do
+      for {id, taken, missed, gaps} <- [
+            {"died", [ingress: 1, dispatch: 2], {:terminal, 3}, [:missing_sequence, :no_ingress]},
+            {"ended", [ingress: 1, dispatch: 2, terminal: 4], {:commit, 3},
+             [:missing_sequence, :no_ingress, :no_terminal]}
+          ] do
+        # Only reads sweep.
+        opts = [mode: :sandbox, max_retained: 5, sweep_ms: 60_000]
+        store = start_supervised!({Store, opts}, id: id)
+        p = Store.producer(store)
+        _ = open(p, "long") |> ok(:ingress) |> ok(:dispatch) |> ok(:commit)
+        {later, _, _} = c = coordinator(p, "later")
+        for kind <- [:ingress, :dispatch], do: assert(:ok = step(later, ev("later", kind)))
+
+        {owner, _, _} = writer = coordinator(p, id)
+        if id == "died", do: kill(writer)
+
+        put = fn {kind, seq} ->
+          {:ok, e} = Telelem.Receipts.Event.new(ev(id, kind))
+          row = {100 + seq, :atomics.add_get(p.ref, 2, 1), {"local", id}, owner, seq, 0, e}
+          true = :ets.insert_new(p.table, row)
+        end
+
+        Enum.each(taken, put)
+        assert %{retained: 5} = Store.stats(store)
+        assert {:error, :not_found} = lookup(store, id)
+
+        # It finished before "later", but comes back in the sweep that sees "later" finished.
+        put.(missed)
+        if id == "died", do: kill(c), else: assert(:ok = step(later, ev("later", :terminal)))
+        assert %{retained: 5} = Store.stats(store)
+        assert {:ok, %{completeness: :incomplete, gaps: ^gaps, events: [_]}} = lookup(store, id)
+        assert {:ok, %{completeness: :incomplete, gaps: later_gaps}} = lookup(store, "later")
+        assert :evicted in later_gaps
+        assert {:ok, %{gaps: [:no_terminal], events: [_, _, _]}} = lookup(store, "long")
+      end
+    end
+
     # Three lanes, each with one open request at a time. Ids are in no useful order.
-    property "open requests lose nothing, finished ones go in the order of the sweeps" do
+    property "if no sweep misses a record, finished requests go in the order of the sweeps" do
       op =
         StreamData.tuple({StreamData.integer(1..3), StreamData.member_of([:event, :end, :kill])})
 
@@ -1043,6 +1089,7 @@ defmodule Telelem.Receipts.StoreTest do
       end
     end
 
+    # Each has one record, which is swept before the next begins: none can be missed.
     test "any number of dead coordinators leaves room for finished receipts" do
       {store, p} = start(max_retained: 64)
 

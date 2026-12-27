@@ -27,9 +27,11 @@ defmodule Telelem.Receipts.Store do
       one is not found. It never sets a shared loss slot, so routine retention
       cannot make other receipts incomplete. If the same live writer publishes
       again after its receipt was fully evicted, the new entry starts above
-      sequence one and reads `:missing_sequence`/`:no_ingress`. Request-ID
-      reuse by another writer after full eviction is forbidden by the contract
-      and is not detected (the earlier owner is forgotten with the entry).
+      sequence one and reads `:missing_sequence`/`:no_ingress`. A record that
+      the evicting sweep missed can also start a new entry, which is never
+      complete ("Retention"). Request-ID reuse by another writer after full
+      eviction is forbidden by the contract and is not detected (the earlier
+      owner is forgotten with the entry).
     * `max_event_bytes: 512` – canonical encoding per event
     * `loss_slots: 1024` – fixed number of per-receipt loss flags
     * `sweep_ms: 10` – pending sweep interval while the store is awake
@@ -50,27 +52,43 @@ defmodule Telelem.Receipts.Store do
   The store keeps its requests in one queue. Above `max_retained`, the request
   at the front loses its oldest record, until the limit holds:
 
-    1. finished requests, in the order of the sweeps that first saw them
-       finished: their terminal is retained, or their writer's process is dead
-       (killed, or its terminal was dropped);
+    1. finished requests, in the order of the sweeps that first counted them as
+       finished;
     2. then open requests, the one that began first at the front.
 
-  This holds whatever the timing:
+  A request counts as finished once a sweep has retained its terminal or found
+  its writer's process dead, and as open until then. Once its last retained
+  record is evicted it is forgotten, and so is whether it had finished.
 
-    * An open request loses nothing while a finished one has a record left. So
-      a stream may stay open while any number of others come and go.
-    * A finished one loses nothing while one that an earlier sweep saw finished
-      has a record left. So a receipt ages from its end, not from its beginning.
+  Guaranteed, whatever the timing:
+
+    * An open request loses nothing while one that counts as finished has a
+      record left. So a stream may stay open while any number of others come
+      and go.
+    * A request that counts as finished by its terminal loses nothing until all
+      that an earlier sweep counted as finished by theirs are forgotten. So its
+      receipt ages from its end, not from its beginning.
     * No sweep leaves more than `max_retained` records, even if all are of open
       requests. Serving does not get there at the contract ceilings: its
       connections bound the open requests.
-    * The order decides only what goes. A receipt that lost a record is never
-      complete.
+    * A receipt that lost a record is never complete. A coordinator's terminal
+      is its last record, so either a number before it is missing or there is
+      no terminal.
 
-  The order **within** one sweep is best effort: first those without a
-  terminal, then by the stamps of the terminals. That is not always the order
-  in which they finished, since a writer can be held up between taking its
-  stamp and publishing. Stamps of different sweeps are never compared.
+  Best effort:
+
+    * The order within one sweep: first those found dead, then by the stamps of
+      the terminals. A writer can be held up between taking its stamp and
+      publishing, so that is not always the order in which they finished.
+      Stamps of different sweeps are never compared.
+    * The place of a request whose process was found dead before its terminal
+      was retained: it was killed, or its terminal was dropped or missed. A
+      sweep takes the slots one after another, so it misses a record published
+      into one that it has passed; the next sweep takes it. So this can also be
+      a request that ended normally.
+    * The place of any request that is forgotten in the sweep that missed a
+      record of it. The next sweep retains that record like one of a new
+      request. Requests that finished later can then lose records first.
 
   ## Reads
 
@@ -398,7 +416,8 @@ defmodule Telelem.Receipts.Store do
   defp permitted?(_), do: false
 
   # Take every occupied slot, then ingest in publication-stamp order (slot
-  # order is meaningless). Reads order by sequence, not by this order.
+  # order is meaningless). Reads order by sequence, not by this order. A record
+  # published meanwhile into a slot already passed waits for the next sweep.
   defp sweep(%{producer: p} = s) do
     if :ets.info(p.table, :size) == 0 do
       s
@@ -470,11 +489,13 @@ defmodule Telelem.Receipts.Store do
     true = :ets.update_element(s.by_key, key, {2, place})
   end
 
-  # Only the first finish counts, so a later record does not make a receipt younger.
+  # Only the first finish counts, so a later record does not make a receipt younger, unless
+  # the request was forgotten in between.
   defp finish(_s, _place, _stamp), do: true
 
   # In every sweep, not only when there is something to evict: else requests that died long
   # ago would go after one that has just finished. Stamps start at 1, so 0 is before them.
+  # Best effort: a record of the dead writer, also its terminal, may still be pending.
   defp finish_dead(s) do
     for {place, owner} <- :ets.match_object(s.queue, {{:open, :_, :_}, :_}),
         not alive?(owner),
