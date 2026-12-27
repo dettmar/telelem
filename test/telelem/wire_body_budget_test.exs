@@ -119,9 +119,10 @@ defmodule Telelem.WireBodyBudgetTest do
     assert B.hand_over({b, make_ref()}, self()) == :ok
   end
 
-  test "nothing is sent uncounted: a socket of another form raises" do
+  test "nothing is sent uncounted, or on a port that could stay: another form, or a closed socket" do
     b = budget!(limit: 100)
-    assert_raise MatchError, fn -> B.sending({b, make_ref()}, {:other, 1, 2, 3}) end
+    assert B.sending({b, make_ref()}, {:other, 1, 2, 3}) == :error
+    assert B.sending({b, make_ref()}, sock(idle!(), idle!())) == :error
     assert B.sending(nil, {:other, 1, 2, 3}) == :ok
   end
 
@@ -147,25 +148,62 @@ defmodule Telelem.WireBodyBudgetTest do
     until!(b, 0)
   end
 
-  test "a port that outlives every process keeps the share until the upstream lets go" do
+  test "a port goes with its owner by itself, although the upstream neither reads nor closes" do
+    b = budget!(limit: 100)
+
+    left =
+      for _ <- 1..5 do
+        h = holder!(b, 100)
+        {port, _, far} = stuck = stuck_port!()
+        a = attempt!(h, stuck)
+        assert queued(port) > @mib
+
+        # The budget cannot end the port: it only looks when all is over.
+        true = :erlang.suspend_process(b)
+        for {_, pid} <- a.pids, do: kill!(pid)
+        gone!(h)
+        gone_port!(port)
+        true = :erlang.resume_process(b)
+        until!(b, 0)
+        far
+      end
+
+    # The other sides were open all the time.
+    for far <- left, do: assert(:ok = :gen_tcp.close(far))
+  end
+
+  test "a share is never returned while its port exists, whatever keeps the port" do
     b = budget!(limit: 100)
     h = holder!(b, 50)
-    {port, owner, far} = stuck_port!()
-    a = attempt!(h, {port, owner, far})
-    assert B.counts(b).used == 50
-
-    # The budget is too slow to end the port: it is closing by itself already.
+    {port, _, far} = stuck = stuck_port!()
+    a = attempt!(h, stuck)
+    # Undoes what sending/2 did, which nothing in the gateway does.
+    :ok = :inet.setopts(port, linger: {false, 0})
     true = :erlang.suspend_process(b)
     for {_, pid} <- a.pids, do: kill!(pid)
     gone!(h)
     true = :erlang.resume_process(b)
-    Process.sleep(500)
+    Process.sleep(300)
     assert :erlang.port_info(port) != :undefined
     assert B.counts(b).used == 50
-
     :ok = :gen_tcp.close(far)
     until!(b, 0)
     assert :erlang.port_info(port) == :undefined
+  end
+
+  test "an attempt that is killed never takes another request's port, or its share, with it" do
+    b = budget!(limit: 100)
+    {one, two} = {holder!(b, 40), holder!(b, 50)}
+    {a1, a2} = {attempt!(one, stuck_port!()), attempt!(two, stuck_port!())}
+    kill!(a1.pids.attempt)
+    gone_port!(a1.port)
+    for {_, pid} <- a1.pids, do: kill!(pid)
+    gone!(one)
+    until!(b, 50)
+    assert queued(a2.port) > @mib
+    assert Process.alive?(a2.pids.up)
+    kill!(a2.pids.attempt)
+    gone_port!(a2.port)
   end
 
   # ── helpers ─────────────────────────────────────────────────────────────
@@ -198,14 +236,14 @@ defmodule Telelem.WireBodyBudgetTest do
   # An attempt that was handed the body and is sending it.
   defp attempt!(h, stuck \\ nil) do
     test = self()
-    {port, owner} = with {port, owner, _} <- stuck, do: {port, owner}, else: (_ -> {nil, idle!()})
+    {port, owner, _} = stuck || open_port!()
     sender = idle!()
     sock = sock(owner, sender, port)
     pid = spawn(&runs/0)
     run(h.pids.caller, fn -> B.hand_over(h.share, pid) end)
 
     run(pid, fn ->
-      B.sending(h.share, sock)
+      :ok = B.sending(h.share, sock)
       send(test, {:sending, pid})
     end)
 
@@ -245,6 +283,22 @@ defmodule Telelem.WireBodyBudgetTest do
     {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
     :ok = :gen_tcp.close(l)
     l
+  end
+
+  # An open port, and an owner that lives on if only the port is ended.
+  defp open_port! do
+    test = self()
+
+    owner =
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        {:ok, port} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+        send(test, {:open, self(), port})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:open, ^owner, port}, @t
+    {port, owner, nil}
   end
 
   # A connected port whose other side does not read, with megabytes in its queue, its

@@ -312,8 +312,8 @@ defmodule Telelem.Serve.HTTP do
     6. Exactly one `content-length` header whose value is 1 to 16 ASCII
        digits (`n`): missing is `:length_required`, anything else
        `:bad_request`; `n` above both of the ingress's bounds (`max_body_bytes`,
-       `long_body_bytes`) is `:payload_too_large`. The bound of the request's own route
-       is checked by the body reader, after authentication, with the same answer.
+       `long_body_bytes`) is `:payload_too_large`. Ingress checks `n` against the
+       bound of the request's own route, after authentication, with the same answer.
     7. Exactly one `authorization` header, else `:unauthenticated`. Its value
        is the `auth_input`, passed unchanged and never inspected or kept.
 
@@ -1137,7 +1137,7 @@ defmodule Telelem.Serve.HTTP do
       try do
         result =
           contained(fn ->
-            reader = reader(key, n, opts.bodies)
+            reader = {n, reader(key, n, opts.bodies)}
             runner.(opts.primary, auth, reader, {Writer, key}, opts.requester)
           end)
 

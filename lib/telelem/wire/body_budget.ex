@@ -29,11 +29,17 @@ defmodule Telelem.Wire.BodyBudget do
   client's connection and does not keep the upstream's. A peer that ignores the close
   holds the share for as long as it holds our processes, normally about 5 s.
 
-  **The upstream socket's port** can outlive all of them. It has a queue of what the
-  kernel has not taken yet, and if its owner exits, it stays until the upstream has read
-  that. Nothing can end a port in that state. So when an attempt is gone and its port is
-  not, the port is ended at once, before its TLS processes give up on it: nobody is left
-  to read an answer. A share is also not returned while such a port exists.
+  **The upstream socket's port** has a queue of what the kernel has not taken yet. By
+  default a port whose owner exits stays, with that queue, until the upstream has read it,
+  which may be never, and nothing can end it then. So `sending/2` first sets the socket to
+  `linger: {true, 0}`: however it is closed later, what is still queued, here and in the
+  kernel, is thrown away at once. Without that nothing is sent. An upstream that does not
+  read therefore holds a share no longer than our own processes live.
+
+  When an attempt is gone and its port is not, the port is also ended at once, since its
+  TLS processes would try for about 10 s to close in an orderly way. That is only ever the
+  port that this attempt named, whose connection no other request gets. A port goes a
+  moment after its owner, so a share is not returned before `port_info/1` says so.
 
   ## No gap
 
@@ -60,8 +66,8 @@ defmodule Telelem.Wire.BodyBudget do
   @free 1_048_576
   @limit 512 * 1_048_576
   @call_ms 1_000
-  # How often to look for a port that is still there after everything else has gone.
-  @look_ms 200
+  # When to look again for a port that was still there when everything else had gone.
+  @look_ms 20
 
   @opaque share :: {pid(), reference()}
 
@@ -111,15 +117,21 @@ defmodule Telelem.Wire.BodyBudget do
 
   @doc """
   Names the TLS processes and the port of the connection that the calling attempt is about
-  to send the body on. Does not wait. Raises if `sock` is not an `:ssl` socket of the known
-  form, so that nothing is sent uncounted.
+  to send the body on, after it made sure that the port cannot outlive them ("When a share
+  comes back"). Does not wait. On `:error` the caller must not send: the socket is closed,
+  or not an `:ssl` socket of the known form.
   """
-  @spec sending(share() | nil, term()) :: :ok
+  @spec sending(share() | nil, term()) :: :ok | :error
   def sending(nil, _sock), do: :ok
 
   def sending({server, ref}, sock) do
-    {:ok, pids, port} = parts(sock)
-    GenServer.cast(server, {:hold, ref, pids, {self(), port}})
+    # The port itself: a TLS process could be busy.
+    with {:ok, pids, port} <- parts(sock),
+         :ok <- :inet.setopts(port, linger: {true, 0}) do
+      GenServer.cast(server, {:hold, ref, pids, {self(), port}})
+    else
+      _ -> :error
+    end
   end
 
   @doc "Whether this is a share. It says nothing about whether it was returned."

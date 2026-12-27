@@ -506,7 +506,7 @@ defmodule Telelem.Serve.Primary do
   def start(%Config{} = cfg, auth_input, body_reader, opts) do
     cond do
       not config_intact?(cfg) -> {:error, :invalid_config}
-      not is_function(body_reader, 2) -> {:error, :invalid_config}
+      not Ingress.body_reader?(body_reader) -> {:error, :invalid_config}
       true -> with {:ok, roles} <- start_opts(opts), do: run(cfg, auth_input, body_reader, roles)
     end
   end

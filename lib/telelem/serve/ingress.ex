@@ -160,7 +160,8 @@ defmodule Telelem.Serve.Ingress do
       (`:unsupported_attempt_policy`), never silently downgraded. The two mixed
       forms are always refused.
    6. Eligibility = the revision's deployments that `Telelem.Sandbox.resolve/3`
-      binds for this principal. With a `:switch`, a revision that allows a
+      binds for this principal. Then an announced length above the route's bound (step 7)
+      is `:body_too_large`. With a `:switch`, a revision that allows a
       backup and is not a long route (`Revision.long?/1`), and both lanes bound, `Telelem.Serve.Switch.choose/3` is asked once.
       If it says `:backup`, only that lane stays eligible: the request goes
       straight to it, with no second deployment behind it. Else nothing changes.
@@ -175,8 +176,8 @@ defmodule Telelem.Serve.Ingress do
    8. The gateway ID is generated.
    9. The pinned deadline is checked once more; only then is `Prepared`
       returned, with the switch's ticket. If anything after the switch's answer
-      fails, the verdict `:none` is reported for that ticket here: a body that is
-      too large or never arrives says nothing about a deployment.
+      fails, the verdict `:none` is reported for that ticket here: a body that
+      never arrives says nothing about a deployment.
 
   The deadline is rechecked after steps 2, 4, 6, 7 and 8, against the clock.
   Crossing it gives `{:error, {:deadline_exceeded, stage}}` with `stage` in
@@ -299,7 +300,14 @@ defmodule Telelem.Serve.Ingress do
   `{:error, :timeout}` or any other failure. It must enforce `remaining_ms`
   as a total budget itself; this module cannot interrupt it.
   """
-  @type body_reader :: (pos_integer(), pos_integer() -> term())
+  @type reader :: (pos_integer(), pos_integer() -> term())
+
+  @typedoc """
+  A reader, or one with the length that its body was announced to have. A length above the
+  route's bound is `:body_too_large` in step 6, before the switch is asked and without a
+  call of the reader. It is no promise: the reader's own bound still holds.
+  """
+  @type body_reader :: reader() | {non_neg_integer(), reader()}
 
   @doc "Upper bound accepted for `deadline_ceiling_ms`."
   def max_ceiling_ms, do: @max_ceiling_ms
@@ -386,13 +394,18 @@ defmodule Telelem.Serve.Ingress do
 
   @doc "Prepares one request. See the moduledoc for order, deadline and errors."
   @spec prepare(Config.t(), term(), body_reader()) :: {:ok, Prepared.t()} | {:error, reason()}
-  def prepare(%Config{} = cfg, auth_input, body_reader) when is_function(body_reader, 2) do
-    if contained(fn -> config_intact?(cfg) end) == {:returned, true},
-      do: run(cfg, auth_input, body_reader),
-      else: {:error, :invalid_config}
+  def prepare(%Config{} = cfg, auth_input, body_reader) do
+    if body_reader?(body_reader) and
+         contained(fn -> config_intact?(cfg) end) == {:returned, true},
+       do: run(cfg, auth_input, body_reader),
+       else: {:error, :invalid_config}
   end
 
   def prepare(_cfg, _auth_input, _body_reader), do: {:error, :invalid_config}
+
+  @doc "Whether this has the form of a `t:body_reader/0`."
+  def body_reader?({n, reader}), do: is_integer(n) and n >= 0 and is_function(reader, 2)
+  def body_reader?(reader), do: is_function(reader, 2)
 
   @doc """
   Step 2 of `prepare/3` on its own, for a reader that needs the
@@ -432,12 +445,13 @@ defmodule Telelem.Serve.Ingress do
          {:ok, revision} <- fetch_revision(cfg, principal),
          :ok <- in_time(cfg, ceiling_deadline, :route),
          :ok <- attempt_policy(cfg, revision),
-         {:ok, eligible} <- eligible(cfg, principal, revision) do
+         {:ok, eligible} <- eligible(cfg, principal, revision),
+         {:ok, reader} <- announced(cfg, revision, body_reader) do
       route_deadline = min(ceiling_deadline, t0 + revision.deadline_ms)
       {eligible, ticket} = switched(cfg, revision, eligible, route_deadline)
       pinned = {principal, revision, eligible}
 
-      with {:error, _} = error <- prepared(cfg, pinned, ticket, body_reader, t0) do
+      with {:error, _} = error <- prepared(cfg, pinned, ticket, reader, t0) do
         Switch.report(ticket, :none)
         error
       end
@@ -625,8 +639,19 @@ defmodule Telelem.Serve.Ingress do
     end)
   end
 
+  # Before the switch: a request that is refused for its size must not use up a trial, nor
+  # count as one that the backup left without an answer.
+  defp announced(cfg, revision, {n, reader}) do
+    if n <= max_body(cfg, revision), do: {:ok, reader}, else: {:error, :body_too_large}
+  end
+
+  defp announced(_cfg, _revision, reader), do: {:ok, reader}
+
+  defp max_body(cfg, revision),
+    do: if(Revision.long?(revision), do: cfg.long_body_bytes, else: cfg.max_body_bytes)
+
   defp read_body(cfg, revision, reader, deadline) do
-    max = if Revision.long?(revision), do: cfg.long_body_bytes, else: cfg.max_body_bytes
+    max = max_body(cfg, revision)
     with {:ok, n} <- now(cfg), do: read_bounded(cfg, max, reader, deadline - n)
   end
 

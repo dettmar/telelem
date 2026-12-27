@@ -290,8 +290,10 @@ defmodule Telelem.Wire.Upstream do
   A body above `BodyBudget.free_bytes/0` (1 MiB) comes with its share of
   `Telelem.Wire.BodyBudget`. `Telelem.Wire.OwnerGuard` names this process there before the
   GO. The attempt itself names its connection's TLS processes and port directly before it
-  sends. After such a body the connection is always closed, whatever the end: its TLS
-  processes would keep copies. It may have come from the holder.
+  sends, which also makes every later close of that socket throw away what is still queued.
+  If that fails, nothing is sent and the attempt ends, with the claim `:possible`. After
+  such a body the connection is always closed, whatever the end: its TLS processes would
+  keep copies. It may have come from the holder.
 
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
@@ -1080,7 +1082,8 @@ defmodule Telelem.Wire.Upstream do
       {"user-agent", "telelem-wire-gateway/0 (TEL-005 test gateway)"}
     ]
 
-    BodyBudget.sending(s.share, s.sock)
+    # Not sent, but the permission is used, as in last_look/1.
+    if BodyBudget.sending(s.share, s.sock) == :error, do: stop(s, {:dispatch_error, :closed})
     s = %{s | since_ms: now_ms()}
 
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do

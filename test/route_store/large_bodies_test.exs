@@ -329,19 +329,26 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
-  test "an attempt killed while the upstream does not read: its queue does not outlive the share",
+  test "processes killed while the upstream never reads nor closes: the queue goes, and there is room again each time",
        ctx do
-    g = gateway!(ctx, a: :deaf)
-    client = Task.async(fn -> chat!(g, body(12 * @mib)) end)
-    assert_receive :unread_connection, @t
+    # Room for one of them only.
+    g = gateway!(ctx, a: :deaf, limit: 13 * @mib)
     queued = fn -> for p <- Port.list(), pend(p) > @mib, do: p end
-    until!(fn -> match?([_], queued.()) end)
-    [port] = queued.()
-    Process.exit(process!(g, :attempt), :kill)
-    until!(fn -> taken(g) == 0 end)
-    assert :erlang.port_info(port) == :undefined
-    assert %{status: 502} = parsed(Task.await(client, @t))
-    refute_received :unread_connection
+
+    for victims <- [[:attempt], [:tls, :attempt], [:attempt]] do
+      client = Task.async(fn -> chat!(g, body(12 * @mib)) end)
+      assert_receive :unread_connection, @t
+      until!(fn -> match?([_], queued.()) end)
+      [port] = queued.()
+      {:connected, tls} = :erlang.port_info(port, :connected)
+      attempt = process!(g, :attempt)
+      for v <- victims, do: Process.exit(%{tls: tls, attempt: attempt}[v], :kill)
+      until!(fn -> taken(g) == 0 end)
+      assert :erlang.port_info(port) == :undefined
+      assert %{status: 502} = parsed(Task.await(client, @t))
+      refute_received :unread_connection
+    end
+
     stopped!(g)
   end
 
