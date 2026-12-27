@@ -146,7 +146,8 @@ defmodule Telelem.Wire.Upstream do
   `max` being `2^32 - 1` for the `*_ms` timeouts and `2^31 - 1` for the byte
   counts and socket buffer sizes, and whose relations `Limits.new/1`
   accepts), `:gate`, and optionally `:terminal_deadline` equal to the gate's
-  deadline and `:reuse` ("Kept connections"); each once. Legacy attempts and
+  deadline, `:reuse` ("Kept connections") and `:long`, a boolean ("Long routes"); each
+  once. Legacy attempts and
   the `Limits` defaults are not affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
   any other key are refused: the destination, trust and transport options
   come only from the target and the limits (plus a fixed `nodelay: true`),
@@ -218,12 +219,13 @@ defmodule Telelem.Wire.Upstream do
       and again to the TLS handshake, so the attempt passes
       `min(connect_timeout_ms, div(d - now, 2))` and does not dial when that
       is below 1 ms.
-    * Waits for upstream data: `min(response_timeout_ms, d - now)`; for
-      downstream credit (legacy: unbounded): `d - now`.
+    * Sending the request: `send_timeout_ms`, see "Sending the request".
+    * Waits for upstream data: `min(response_timeout_ms, d - now)` (but see "Long
+      routes"); for downstream credit (legacy: unbounded): `d - now`.
 
   **Limits, not solved here (no hard expiry).** The deadline is cooperative.
   Not clamped: the request write (`Mint.HTTP.request/5` -> `:ssl.send/2` has
-  no per-call timeout; it can block on the kernel send buffer), `ready/2`,
+  no per-call timeout; but see "Sending the request"), `ready/2`,
   `transfer/2` and `cleaned/3` (the coordinator's 5 s call timeout),
   `attach_grant/3`, `begin_dispatch/3` and `finish/4` (`d` plus the coordinator's
   grace), `Mint.HTTP.close/1` (OTP's own close behaviour), parsing of one
@@ -245,6 +247,43 @@ defmodule Telelem.Wire.Upstream do
     * A cancel, stop or loss of the coordinator can have up to four deliveries ahead
       of it in the mailbox, where it was one.
 
+  ## Sending the request
+
+  `:ssl.send/2` returns once the runtime has queued the request, not once it has left:
+  what the kernel does not take waits in the socket's own queue. So the write does not
+  block the attempt, and its return says nothing about an upstream that does not read.
+  The attempt looks at that queue (`:ssl.getstat/2`, `send_pend`) directly after the
+  write, and usually finds it empty. If not, it looks again `send_timeout_ms` after it
+  began to send. If anything is still queued then, the attempt ends with
+  `:upstream_timeout` and the claim `:possible`.
+
+    * What the kernel has taken counts as sent, also if the upstream never reads it.
+      The limits on waiting for an answer cover that.
+    * The second look has its own time, on every route. Nothing that arrives puts it
+      off, and it does not extend the wait for a byte or for output.
+    * An ordinary close waits for the queue, for minutes if the upstream does not
+      read. So an attempt that ends with a queue that is not empty first has the socket
+      give it up. Such a connection is never kept.
+
+  ## Long routes (`long: true`, D-062)
+
+  `Telelem.Serve.Primary` sets it for a route with a deadline above 60 s. Then
+  `response_timeout_ms` does not apply. Instead, the attempt ends with
+  `:upstream_timeout` when there was no **output** (a `:semantic` event)
+
+    * for `first_output_ms` since it began to send the request, also if it stopped
+      reading because it holds too much without any output; or
+    * after the first output, for `silence_ms` since the last one.
+
+  Nothing else extends either limit: no comment, no event without output, no part of
+  an event, no `[DONE]`. A model that is working can be silent for minutes; an
+  upstream that sends only heartbeats must not hold a slot until the deadline.
+
+  While the attempt does not read because it holds whole events that the client has yet
+  to take, `silence_ms` stands still. If it stopped reading for another reason, such as
+  an unfinished chunk header that fills it, the limit goes on. Once the read side has
+  ended neither limit applies: the upstream has nothing more to say.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -259,7 +298,7 @@ defmodule Telelem.Wire.Upstream do
   **Give back**, instead of the close, before `cleaned/3`. Only after
   `:finished` (so the end of the chunked body was read and `finish` accepted),
   and only if Mint has the connection open (`Connection: close` closes it) with
-  no request and nothing buffered, no partial event is left, the socket is
+  no request and nothing buffered in either direction, no partial event is left, the socket is
   passive (made so first, if deliveries were still due) with nothing delivered since
   the end of the body, and no cancel, stop, coordinator loss or
   deadline has arrived. After every other end the connection is closed.
@@ -397,8 +436,9 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  @gate_keys [:handoff, :id, :controller, :body, :limits, :gate, :terminal_deadline, :reuse]
+  @gate_optional [:terminal_deadline, :reuse, :long]
   @gate_required [:handoff, :id, :controller, :body, :limits, :gate]
+  @gate_keys @gate_required ++ @gate_optional
 
   # Gated attempts only: every numeric field of `Limits`, an integer in
   # 1..max. Timeouts fit an Erlang `receive ... after` / timer (2^32 - 1 ms);
@@ -416,6 +456,9 @@ defmodule Telelem.Wire.Upstream do
     connect_timeout_ms: @max_timeout_ms,
     register_timeout_ms: @max_timeout_ms,
     response_timeout_ms: @max_timeout_ms,
+    send_timeout_ms: @max_timeout_ms,
+    first_output_ms: @max_timeout_ms,
+    silence_ms: @max_timeout_ms,
     max_request_body: @max_bytes,
     upstream_recbuf: @max_bytes,
     upstream_read_buffer: @max_bytes,
@@ -482,6 +525,9 @@ defmodule Telelem.Wire.Upstream do
 
     unless reuse?(opts[:reuse]),
       do: gate_error(":reuse must be exactly [holder: local pid, tenant: id]")
+
+    unless is_boolean(Keyword.get(opts, :long, false)),
+      do: gate_error(":long must be a boolean")
 
     limits =
       case opts[:limits] do
@@ -622,6 +668,15 @@ defmodule Telelem.Wire.Upstream do
       until: if(guard, do: guard.until),
       # nil, or %{holder:, key:} (see "Kept connections").
       reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
+      # See "Long routes". `since_ms`: when sending began, then the last output.
+      # `stalled_ms`: since when the attempt does not read because of the client, or nil.
+      long: gate != nil and Keyword.get(opts, :long, false),
+      # When the queued rest of the request must have left, or nil if none is known.
+      send_by: nil,
+      # When the wait for a byte began, if a look at that queue interrupted it, else nil.
+      idle_from: nil,
+      since_ms: nil,
+      stalled_ms: nil,
       # Of `conn`: whether it came from the holder, when it was opened, and how
       # many requests it carried before this one.
       kept: false,
@@ -812,7 +867,7 @@ defmodule Telelem.Wire.Upstream do
     clean? =
       not s.late and s.rest == "" and Mint.HTTP.open?(s.conn) and
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
-        (not s.armed or Holder.passive?(s.sock))
+        not unsent?(s) and (not s.armed or Holder.passive?(s.sock))
 
     lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
     go? = fn -> check(s) == :ok end
@@ -1009,10 +1064,14 @@ defmodule Telelem.Wire.Upstream do
       {"user-agent", "telelem-wire-gateway/0 (TEL-005 test gateway)"}
     ]
 
+    s = %{s | since_ms: now_ms()}
+
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do
       {:ok, conn, ref} ->
         note(s, {:dispatched, s.lane.name, byte_size(s.body)})
-        loop(%{s | conn: conn, ref: ref, dispatched: true})
+        s = %{s | conn: conn, ref: ref, dispatched: true}
+        sending? = s.gate != nil and unsent?(s)
+        loop(%{s | send_by: if(sending?, do: s.since_ms + s.limits.send_timeout_ms)})
 
       {:error, conn, reason} ->
         # Bytes may or may not have left: possible arrival, never fail over.
@@ -1025,13 +1084,18 @@ defmodule Telelem.Wire.Upstream do
   defp loop(s) do
     # Gated: the deadline ends the attempt even while deliveries keep coming.
     if expired?(s), do: stop(s, :deadline)
-    s = s |> forward() |> maybe_end() |> maybe_arm()
+    s = s |> sending() |> forward() |> maybe_end() |> maybe_arm() |> stalled()
+    # Not only when nothing arrives: heartbeats do not count.
+    if s.long and output_left(s) == 0, do: stop(s, {:upstream_timeout, output_limit(s)})
     sock = s.sock
     h = s.h
     hmon = s.hmon
     # nil outside a guarded owner: the clause below never matches then.
     stop_tok = s.stop_token
     ended? = s.ended != nil
+    now = now_ms()
+    idle_from = s.idle_from || now
+    s = if s.idle_from, do: %{s | idle_from: nil}, else: s
 
     receive do
       {@stop_tag, t} when t === stop_tok and stop_tok != nil ->
@@ -1081,27 +1145,100 @@ defmodule Telelem.Wire.Upstream do
         send(from, {ref, snapshot(s)})
         loop(s)
     after
-      idle_timeout(s) ->
-        if expired?(s),
-          do: stop(s, :deadline),
-          else: stop(s, {:upstream_timeout, s.limits.response_timeout_ms})
+      idle_timeout(s, now, idle_from) ->
+        cond do
+          expired?(s) -> stop(s, :deadline)
+          # The next turn decides.
+          s.long -> loop(s)
+          # So does it here, and the wait for a byte goes on as if it had not ended.
+          s.send_by != nil and now_ms() >= s.send_by -> loop(%{s | idle_from: idle_from})
+          true -> stop(s, {:upstream_timeout, s.limits.response_timeout_ms})
+        end
     end
   end
 
   # Only time out while waiting for the upstream; waiting for credit is the
   # downstream's business (its send timeout ends it). Gated: both waits are
-  # also bounded by the time left to the deadline.
-  defp idle_timeout(%{gate: %{deadline: d}} = s),
-    do: wait_clamp(legacy_idle_timeout(s), d, System.monotonic_time(:millisecond))
-
-  defp idle_timeout(s), do: legacy_idle_timeout(s)
-
-  # Deliveries can still be due when the attempt would no longer ask for one.
-  defp legacy_idle_timeout(%{armed: true, ended: nil} = s) do
-    if retained(s) < s.limits.high_water, do: s.limits.response_timeout_ms, else: :infinity
+  # also bounded by the time left to the deadline, and to the look at the send queue.
+  defp idle_timeout(%{gate: %{deadline: d}} = s, now, idle_from) do
+    base = if s.long, do: output_left(s), else: idle_left(legacy_idle_timeout(s), now - idle_from)
+    # :infinity, an atom, is more than any integer.
+    base = if s.send_by, do: min(base, max(s.send_by - now, 0)), else: base
+    wait_clamp(base, d, now)
   end
 
-  defp legacy_idle_timeout(_), do: :infinity
+  defp idle_timeout(s, _now, _idle_from), do: legacy_idle_timeout(s)
+
+  defp idle_left(:infinity, _waited), do: :infinity
+  defp idle_left(ms, waited), do: max(ms - waited, 0)
+
+  # Deliveries can still be due when the attempt would no longer ask for one.
+  defp legacy_idle_timeout(s),
+    do: if(waiting?(s), do: s.limits.response_timeout_ms, else: :infinity)
+
+  # Whether the attempt waits for the upstream, and not only for credit.
+  defp waiting?(%{armed: true, ended: nil} = s), do: retained(s) < s.limits.high_water
+  defp waiting?(_), do: false
+
+  # ── sending ─────────────────────────────────────────────────────────────
+
+  # See "Sending the request" in the moduledoc.
+  defp sending(%{send_by: nil} = s), do: s
+
+  defp sending(%{send_by: by} = s) do
+    cond do
+      now_ms() < by -> s
+      unsent?(s) -> stop(s, {:upstream_timeout, s.limits.send_timeout_ms})
+      true -> %{s | send_by: nil}
+    end
+  end
+
+  # Whether a part of the request is still queued in this VM. No process is asked.
+  defp unsent?(s) do
+    case :ssl.getstat(s.sock, [:send_pend]) do
+      {:ok, [send_pend: n]} -> n > 0
+      _ -> false
+    end
+  end
+
+  # An ordinary close waits until the queue is empty.
+  defp close(s) do
+    if unsent?(s), do: :ssl.setopts(s.sock, send_timeout: 1, send_timeout_close: true)
+    Mint.HTTP.close(s.conn)
+  end
+
+  # ── long routes ─────────────────────────────────────────────────────────
+
+  # Milliseconds until the attempt has waited too long for output, or :infinity.
+  defp output_left(%{ended: e}) when e != nil, do: :infinity
+  defp output_left(%{role: :winner, stalled_ms: t}) when t != nil, do: :infinity
+  defp output_left(s), do: max(s.since_ms + output_limit(s) - now_ms(), 0)
+
+  defp output_limit(%{role: :candidate, limits: l}), do: l.first_output_ms
+  defp output_limit(%{limits: l}), do: l.silence_ms
+
+  # Time in which the attempt does not read because the client has yet to take events is no
+  # silence: `since_ms` moves by it. This runs after `forward/1`, so events still pending
+  # lack credit. Without any, what fills the attempt is an unfinished part of the
+  # upstream's answer, which only the upstream can end: that time counts.
+  defp stalled(%{long: true, role: :winner, ended: nil} = s) do
+    case {waiting?(s) or :queue.is_empty(s.pending), s.stalled_ms} do
+      {false, nil} ->
+        %{s | stalled_ms: now_ms()}
+
+      {true, t} when t != nil ->
+        # Output can still have arrived after `t`.
+        %{s | stalled_ms: nil, since_ms: s.since_ms + now_ms() - max(t, s.since_ms)}
+
+      _ ->
+        s
+    end
+  end
+
+  defp stalled(s), do: s
+
+  defp output(%{long: true} = s), do: %{s | since_ms: now_ms()}
+  defp output(s), do: s
 
   defp on_socket(s, msg) do
     case Mint.HTTP.stream(s.conn, msg) do
@@ -1210,7 +1347,7 @@ defmodule Telelem.Wire.Upstream do
         %{push(s, kind, ev) | ended: {:error_event, error_message(ev)}}
 
       kind == :semantic ->
-        s |> track_finish(finish) |> push(kind, ev)
+        s |> output() |> track_finish(finish) |> push(kind, ev)
 
       true ->
         push(s, kind, ev)
@@ -1602,7 +1739,7 @@ defmodule Telelem.Wire.Upstream do
   defp stop(%{gate: g} = s, reason) when g != nil do
     # First: the voluntary acknowledgement follows a transport that is closed or
     # that the holder owns.
-    if s.conn && not given_back?(s, reason), do: Mint.HTTP.close(s.conn)
+    if s.conn && not given_back?(s, reason), do: close(s)
     report_end(s, reason, Handoff.cleaned(s.h, s.id, claim(s)))
   end
 
@@ -1808,4 +1945,5 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp now, do: System.monotonic_time(:microsecond)
+  defp now_ms, do: System.monotonic_time(:millisecond)
 end

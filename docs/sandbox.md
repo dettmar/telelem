@@ -57,7 +57,9 @@ PORT=$(jq -r 'select(.event == "ready").listener_port' "$LOG")
 | `$RUN/peer` | CA, certificate and key for the two upstream lanes, for this run only |
 | `$RUN/launch` | Container name, pins and paths, for manual recovery |
 
-The first run creates `$DIR`, whose parent must be a directory that only you can use (mode 700, as `$WORK` is), and provisions route `chat`, revision 1: deployments `a` and `b`, `a` preferred, fallback on refusal, 5000 ms, two attempts. The gateway expects lane `a` on `127.0.0.1:18443` and lane `b` on `127.0.0.1:18444`, inside its own container network.
+The first run creates `$DIR`, whose parent must be a directory that only you can use (mode 700, as `$WORK` is), and provisions route `chat`, revision 1: deployments `a` and `b`, `a` preferred, fallback on refusal, a deadline of 5000 ms, two attempts. The gateway expects lane `a` on `127.0.0.1:18443` and lane `b` on `127.0.0.1:18444`, inside its own container network.
+
+**For answers that take longer than 5 seconds,** add `--deadline-ms N` to that first `up`, with `N` up to 3900000 (65 minutes). It is the most time that one request may take. It cannot be changed later: `up` refuses the option for an existing `--dir`, so choose a new one for another deadline. Above 60000 the route is a *long route*: the upstream may take 10 minutes to the first output and 5 minutes between two outputs, and new requests never move to the other lane because of earlier failures. `docs/m2a-contracts.md` §2, "Time limits", has every limit.
 
 ## 3. Use it
 
@@ -121,7 +123,7 @@ web "$DIR/keys/client-token" /v1/chat/completions --include --no-buffer \
   --data-raw '{"model":"telelem-wire-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-After five failed requests in a row on the preferred lane, new requests go straight to the other one, and a later one tries the preferred lane again after 60 seconds at the earliest (`docs/m2a-contracts.md` §2, "Backup while the preferred deployment keeps failing"). To start again at the preferred lane, apply the route once more, unchanged.
+Unless the route is a long one: after five failed requests in a row on the preferred lane, new requests go straight to the other one, and a later one tries the preferred lane again after 60 seconds at the earliest (`docs/m2a-contracts.md` §2, "Backup while the preferred deployment keeps failing"). To start again at the preferred lane, apply the route once more, unchanged.
 
 Send the request only after the lanes have printed their `telelem-wire/1` line. Stop them with `kill %N`, where `N` is their number in `jobs`.
 

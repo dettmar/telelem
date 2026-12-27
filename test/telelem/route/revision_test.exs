@@ -22,6 +22,13 @@ defmodule Telelem.Route.RevisionTest do
   # Golden vector, computed outside Elixir: printf '%s' "$input" | sha256sum
   @example_digest "5da0cc790a9f5d00bda93dd616a9fe9f49eb81012eee7e95220d577a1d2780d3"
 
+  test "a long route is one with a deadline above 60 s" do
+    for {ms, long?} <- [{1, false}, {60_000, false}, {60_001, true}, {3_900_000, true}] do
+      r = Revision.new!(Keyword.put(@example, :deadline_ms, ms))
+      assert {ms, Revision.long?(r)} == {ms, long?}
+    end
+  end
+
   describe "digest" do
     test "contract example matches golden input and digest" do
       r = Revision.new!(@example)

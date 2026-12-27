@@ -17,7 +17,7 @@ defmodule Telelem.Serve.Ingress.Config do
     :new_gateway_id
   ]
   @derive {Inspect, only: [:route_id, :max_attempts, :deadline_ceiling_ms, :max_body_bytes]}
-  defstruct @enforce_keys ++ [switch: nil]
+  defstruct @enforce_keys ++ [switch: nil, body_ms: 60_000]
 
   @type t :: %__MODULE__{
           authenticate: (term() -> term()),
@@ -29,7 +29,8 @@ defmodule Telelem.Serve.Ingress.Config do
           max_body_bytes: pos_integer(),
           clock: {module(), term()},
           new_gateway_id: (-> String.t()),
-          switch: Telelem.Serve.Switch.table() | nil
+          switch: Telelem.Serve.Switch.table() | nil,
+          body_ms: pos_integer()
         }
 end
 
@@ -156,14 +157,16 @@ defmodule Telelem.Serve.Ingress do
       forms are always refused.
    6. Eligibility = the revision's deployments that `Telelem.Sandbox.resolve/3`
       binds for this principal. With a `:switch`, a revision that allows a
-      backup and both lanes bound, `Telelem.Serve.Switch.choose/3` is asked once.
+      backup and is not a long route (`Revision.long?/1`), and both lanes bound, `Telelem.Serve.Switch.choose/3` is asked once.
       If it says `:backup`, only that lane stays eligible: the request goes
       straight to it, with no second deployment behind it. Else nothing changes.
       `Telelem.Route.Selector.select/3` runs once, with `t0`. The primary target, and the backup target if the plan has a
       backup, are resolved again (they must verify) and pinned together. An
       accepted two-attempt revision with only one bound lane gives a plan with
       no backup: one attempt, no fallback.
-   7. The bounded body reader runs once with `(max_body_bytes, remaining_ms)`.
+   7. The bounded body reader runs once with `(max_body_bytes, remaining_ms)`:
+      the time left to the deadline, but at most `body_ms` (60 s). No slot is held
+      yet, so a slow client must not keep its body here for a long route's deadline.
    8. The gateway ID is generated.
    9. The pinned deadline is checked once more; only then is `Prepared`
       returned, with the switch's ticket. If anything after the switch's answer
@@ -257,7 +260,10 @@ defmodule Telelem.Serve.Ingress do
   ]
 
   # Hard bounds on trusted configuration, so a typo cannot disable a bound.
-  @max_ceiling_ms 600_000
+  # The ceiling: 65 minutes, longer than any time limit that a provider documents for
+  # one request (D-062).
+  @max_ceiling_ms 3_900_000
+  @max_body_ms 60_000
   @max_body_limit 16 * 1024 * 1024
 
   @type stage :: :authenticate | :route | :select | :body | :gateway_id
@@ -310,7 +316,8 @@ defmodule Telelem.Serve.Ingress do
   request data. `:switch` (default none), the pid of a live local
   `Telelem.Serve.Switch`, for this tenant and route only. Its table is read here,
   once; no request talks to that process. It needs `Telelem.Instance.SystemClock` as
-  the clock, which is the switch's own.
+  the clock, which is the switch's own. `:body_ms` (`1..60_000`, default 60_000): the
+  most time that reading one body may take.
 
   A `:serving` context is `{:error, {:unsupported, :serving}}`: this slice has
   no serving resolver (`Telelem.Sandbox.resolve/3` denies serving principals).
@@ -329,7 +336,8 @@ defmodule Telelem.Serve.Ingress do
       :max_body_bytes,
       :clock,
       :new_gateway_id,
-      :switch
+      :switch,
+      :body_ms
     ]
 
     with :ok <- only_keys(opts, known),
@@ -343,6 +351,7 @@ defmodule Telelem.Serve.Ingress do
          {:ok, max_body} <- req(opts, :max_body_bytes, &in_range?(&1, @max_body_limit)),
          {:ok, clock} <- req(opts, :clock, &clock?/1),
          {:ok, new_id} <- opt(opts, :new_gateway_id, &is_function(&1, 0), &random_id/0),
+         {:ok, body_ms} <- opt(opts, :body_ms, &in_range?(&1, @max_body_ms), @max_body_ms),
          {:ok, switch} <- switch(opts[:switch], clock) do
       {:ok,
        %Config{
@@ -355,7 +364,8 @@ defmodule Telelem.Serve.Ingress do
          max_body_bytes: max_body,
          clock: clock,
          new_gateway_id: new_id,
-         switch: switch
+         switch: switch,
+         body_ms: body_ms
        }}
     end
   end
@@ -547,10 +557,12 @@ defmodule Telelem.Serve.Ingress do
   end
 
   # The lanes this request may use, and its ticket. The switch is asked only if it
-  # has a choice.
+  # has a choice, and never on a long route: its rule was not simulated with answers
+  # that take minutes (D-062).
   defp switched(%Config{switch: table}, %Revision{max_attempts: 2} = r, eligible, deadline)
        when table != nil do
-    with [other] <- r.deployments -- [r.preferred],
+    with false <- Revision.long?(r),
+         [other] <- r.deployments -- [r.preferred],
          true <- Enum.all?(r.deployments, &MapSet.member?(eligible, &1)),
          {:backup, ticket} <- Switch.choose(table, r.rev, deadline) do
       {MapSet.new([other]), ticket}
@@ -610,7 +622,7 @@ defmodule Telelem.Serve.Ingress do
     if remaining <= 0 do
       {:error, {:deadline_exceeded, :select}}
     else
-      case contained(fn -> reader.(max, remaining) end) do
+      case contained(fn -> reader.(max, min(remaining, cfg.body_ms)) end) do
         {:returned, {:ok, body}} when is_binary(body) and byte_size(body) <= max -> {:ok, body}
         {:returned, {:ok, body}} when is_binary(body) -> {:error, :body_too_large}
         {:returned, {:error, :too_large}} -> {:error, :body_too_large}
@@ -670,6 +682,7 @@ defmodule Telelem.Serve.Ingress do
       Revision.id?(c.route_id) and c.max_attempts in [1, 2] and
       in_range?(c.deadline_ceiling_ms, @max_ceiling_ms) and
       in_range?(c.max_body_bytes, @max_body_limit) and clock?(c.clock) and
+      in_range?(c.body_ms, @max_body_ms) and
       is_function(c.new_gateway_id, 0) and
       (c.switch == nil or (is_reference(c.switch) and system_clock?(c.clock)))
   end

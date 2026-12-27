@@ -74,7 +74,7 @@ For a request that the gateway has accepted, before a stream starts:
 | --- | --- |
 | The preferred deployment refused a new connection, and the other one is available | The other deployment's answer. If that attempt fails too, a 502, 503 or 504 for the reasons below |
 | The preferred deployment refused a new connection, and there is no other to try | 502 |
-| The preferred deployment keeps failing | Each failed request gets its own answer from this table. After five failures in a row, new requests go to the other deployment. If that one refuses the connection, 502 |
+| The preferred deployment keeps failing | Each failed request gets its own answer from this table. After five failures in a row, new requests go to the other deployment, but not on a route with a deadline above 60 seconds. If that one refuses the connection, 502 |
 | The gateway read a complete 429 response from the upstream | 429, with `upstream_status` |
 | It read another complete response that is not an event stream with status 200 | 502, with the upstream's status in `upstream_status` |
 | It recorded a timeout | 504 |
@@ -98,6 +98,7 @@ The [contracts](docs/m2a-contracts.md) have the exact rules.
 - **Synthetic use only.** Do not use real provider keys or real data, and do not expose the gateway to a network.
 - **Small scope.** One machine, one route, two deployments of the same protocol, streaming answers only.
 - **Fixed ceilings.** At most 128 upstream attempts at once, and 1,000,000 dispatches per start. A refused connection does not count as a dispatch. When the dispatches are used up, the gateway answers 503 until it is restarted. At most 512 client connections are open at once; further clients wait. At most 128 upstream connections are kept between requests, each for up to 3 seconds.
+- **Time limits.** The sandbox's route gives a request 5 seconds unless its first start says otherwise, and 65 minutes at most. On a route with a deadline above 60 seconds, the upstream may take 10 minutes to the first output and 5 minutes between two outputs; heartbeats do not count. The gateway notices only at its next write that a client has left.
 - **A simple rule for the backup.** It does not compare the two deployments, so traffic can stay on a backup that fails more often than the preferred one. Nothing shows yet where new requests go, except the receipts.
 - **No usage or cost figures.** Receipts always report usage as `unknown`.
 - **No license yet.** You can read the code, but no permission to reuse it has been granted.

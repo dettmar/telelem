@@ -579,6 +579,23 @@ defmodule Telelem.Serve.IngressTest do
       Map.merge(t, %{switch: switch, opts: opts, log: Log.start(switch)})
     end
 
+    test "a long route never asks it, and keeps its backup for a refused connect", t do
+      :ok = Log.put(t.switch, 1, &Log.away/1)
+
+      for {ms, lanes, asked} <- [{60_000, {"b", :none}, 1}, {60_001, {"a", "b"}, 0}] do
+        {:ok, mem} = MemoryStore.start_link()
+        rev = rev1(deadline_ms: ms, max_attempts: 2, fallback_on_refusal: true)
+        :ok = MemoryStore.seed(mem, "local", rev)
+
+        own = [context: ctx({MemoryStore, mem}), deadline_ceiling_ms: Ingress.max_ceiling_ms()]
+        c = cfg(t, Keyword.merge(t.opts, own))
+        assert {:ok, p} = Ingress.prepare(c, :c, reader(t, "x"))
+        assert {ms, {p.plan.primary, p.plan.backup}} == {ms, lanes}
+        assert length(Log.take(t.log)) == asked
+        assert is_nil(p.ticket) == (asked == 0)
+      end
+    end
+
     test "at home both targets are pinned as without it; away only the backup is", t do
       c = cfg(t, t.opts)
       without = %{c | switch: nil}
@@ -706,6 +723,30 @@ defmodule Telelem.Serve.IngressTest do
     assert {:ok, p} = Ingress.prepare(cfg(t, deadline_ceiling_ms: 60_000), :c, reader(t, "x"))
     assert {p.accepted_at_ms, p.deadline_ms} == {100, 5100}
     assert_received {:read_body, _, 5000}
+  end
+
+  test "a long route: 65 minutes at most, and 60 s of them for the body", t do
+    top = Ingress.max_ceiling_ms()
+    assert top == 65 * 60_000
+
+    for {ms, deadline} <- [{60_000, 60_000}, {60_001, 60_001}, {top, top}, {10 * top, top}] do
+      {:ok, mem} = MemoryStore.start_link()
+      :ok = MemoryStore.seed(mem, "local", rev1(deadline_ms: ms))
+      opts = [context: ctx({MemoryStore, mem}), deadline_ceiling_ms: top]
+      assert {:ok, p} = Ingress.prepare(cfg(t, opts), :c, reader(t, "x"))
+      assert {ms, p.deadline_ms} == {ms, deadline}
+      assert_received {:read_body, _, 60_000}
+
+      # The body's own bound ends the read alone: the deadline is further away.
+      late = fn _max, 700 -> {:error, :timeout} end
+      assert Ingress.prepare(cfg(t, [body_ms: 700] ++ opts), :c, late) == {:error, :body_timeout}
+    end
+
+    base = t |> cfg() |> Map.from_struct()
+
+    for bad <- [0, 60_001, 1.5, nil] do
+      assert Ingress.config(%{base | body_ms: bad}) == {:error, {:invalid, :body_ms}}
+    end
   end
 
   test "time spent before the body reduces the reader's remaining budget", t do

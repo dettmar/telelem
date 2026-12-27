@@ -250,6 +250,31 @@ defmodule RouteStore.UpSandboxTest do
     source
   end
 
+  test "--deadline-ms sets the first run's deadline, and is refused where a route exists", t do
+    assert {0, _} = up(t, args(t, t.dir) ++ ["--deadline-ms", "3900000"])
+    [%{argv: provision} | _] = containers(t)
+    assert ["--deadline-ms", "3900000" | _] = Enum.drop_while(provision, &(&1 != "--deadline-ms"))
+    before = [runs(t.dir) | kept(t.dir)]
+    started = length(calls(t))
+
+    assert {2, out} = up(t, args(t, t.dir) ++ ["--deadline-ms", "3900000"])
+    assert out =~ "first run only"
+
+    for bad <- ~w|0 3900001 99999999999999999999 05 -1 +5 1.5 5s 0x10 a[$(id)]| ++ [" 5", "5\n"] do
+      dir = Path.join(t.top, "other")
+      {status, out} = up(t, args(t, dir) ++ ["--deadline-ms", bad])
+      assert {bad, status} == {bad, 2}
+      assert out =~ "must be a whole number from 1 to 3900000"
+      refute File.exists?(dir)
+    end
+
+    assert [runs(t.dir) | kept(t.dir)] == before
+    assert length(calls(t)) == started
+
+    # Without it, a later run starts as before.
+    assert {0, _} = up(t, args(t, t.dir))
+  end
+
   test "a busy store is exit 75 and changes nothing of the first run", t do
     assert {0, _} = up(t, args(t, t.dir))
     [run] = runs(t.dir)

@@ -361,6 +361,7 @@ defmodule Telelem.Serve.Primary do
   alias Telelem.Admission.Authority
   alias Telelem.{Handoff, Instance}
   alias Telelem.Receipts.{Producer, Store}
+  alias Telelem.Route.Revision
   alias Telelem.Sandbox.VerifiedTarget
   alias Telelem.Serve.{CoordinatorStart, Ingress, Switch, Tree}
   alias Telelem.Serve.Ingress.Prepared
@@ -579,7 +580,8 @@ defmodule Telelem.Serve.Primary do
       controller: roles.controller,
       body: p.body,
       limits: cfg.limits,
-      terminal_deadline: d
+      terminal_deadline: d,
+      long: Revision.long?(p.revision)
     ] ++ reuse(cfg.holder, p.tenant_id)
   end
 

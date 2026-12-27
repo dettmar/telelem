@@ -22,7 +22,14 @@ defmodule Telelem.Route.Revision do
   `[a-zA-Z0-9_-]{1,64}`, so the encoding never needs escapes.
 
   Deployment IDs name destinations, not model identity.
+
+  ## Long routes
+
+  A route with a `deadline_ms` above 60 s is a **long route** (`long?/1`). Its requests
+  get other limits (contract §2, "Time limits"). No field says so, only the deadline.
   """
+
+  @short_max_ms 60_000
 
   @version "telelem.route_revision.v1"
   @id_re ~r/\A[a-zA-Z0-9_-]{1,64}\z/
@@ -67,6 +74,10 @@ defmodule Telelem.Route.Revision do
     :deadline_ms,
     :max_attempts
   ]
+
+  @doc "Whether this is a long route: a deadline above 60 s."
+  @spec long?(t()) :: boolean()
+  def long?(%__MODULE__{deadline_ms: ms}), do: ms > @short_max_ms
 
   @doc "Digest input version prefix."
   @spec version() :: String.t()
