@@ -87,8 +87,10 @@ defmodule Telelem.Receipts.Store do
       into one that it has passed; the next sweep takes it. So this can also be
       a request that ended normally.
     * The place of any request that is forgotten in the sweep that missed a
-      record of it. The next sweep retains that record like one of a new
-      request. Requests that finished later can then lose records first.
+      record of it. The next sweep takes that record in like one of a new
+      request, so the receipt may be found again, never complete, if the
+      record survives eviction. Requests that finished later can then lose
+      records first.
 
   ## Reads
 
