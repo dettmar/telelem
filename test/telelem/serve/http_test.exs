@@ -609,7 +609,7 @@ defmodule Telelem.Serve.HTTPTest do
     for bad <- [nil, "", "rq id", "rq\r\nx-injected: 1", String.duplicate("a", 65), :rq] do
       # `:no_write` after a writer call: only the count makes this an abort
       # (with no call counted it would be a fixed 502).
-      runner = fn _cfg, _auth, rd, {w, st}, _o ->
+      runner = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
         {:ok, _} = rd.(4096, 1_000)
         {:error, :request_id} = w.header(st, bad)
         # No header succeeded, so no chunk is written either.
@@ -646,18 +646,18 @@ defmodule Telelem.Serve.HTTPTest do
     ev = %{header: :ok, terminal: :written, chunks: 0}
     complete = {:complete, ev, %{}}
 
-    no_writer = fn _cfg, _auth, rd, _w, _o ->
+    no_writer = fn _cfg, _auth, {_, rd}, _w, _o ->
       {:ok, _} = rd.(4096, 1_000)
       complete
     end
 
-    header_only = fn _cfg, _auth, rd, {w, st}, _o ->
+    header_only = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
       {:ok, _} = w.header(st, @rid)
       complete
     end
 
-    no_write_after = fn _cfg, _auth, rd, {w, st}, _o ->
+    no_write_after = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
       {:ok, _} = w.header(st, @rid)
       {:no_write, :handoff_down, %{}, %{}}
@@ -696,13 +696,13 @@ defmodule Telelem.Serve.HTTPTest do
     # `chunks: -1` after only the header write satisfies `calls == chunks + 2`;
     # the nonnegative check rejects it. The header-plus-marker case is also
     # rejected by the call count alone.
-    header_only = fn _cfg, _auth, rd, {w, st}, _o ->
+    header_only = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
       {:ok, _} = w.header(st, @rid)
       {:complete, %{header: :ok, terminal: :written, chunks: -1}, %{}}
     end
 
-    header_marker = fn _cfg, _auth, rd, {w, st}, _o ->
+    header_marker = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
       {:ok, _} = rd.(4096, 1_000)
       {:ok, st} = w.header(st, @rid)
       {:ok, _} = w.chunk(st, @marker)
@@ -731,7 +731,7 @@ defmodule Telelem.Serve.HTTPTest do
           :handoff_down,
           {:outcome, {:incomplete, :terminal_deadline}}
         ] do
-      runner = fn _cfg, _auth, rd, {w, st}, _o ->
+      runner = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
         {:ok, _} = rd.(4096, 1_000)
         {:ok, st} = w.header(st, @rid)
         {:ok, _} = w.chunk(st, @marker)
@@ -776,7 +776,7 @@ defmodule Telelem.Serve.HTTPTest do
           {fn _, _, _, _, _ -> raise "runner boom" end, :internal},
           {fn _, _, _, _, _ -> exit(:runner_exit) end, :internal},
           {fn _, _, _, _, _ -> :unknown end, :internal},
-          {fn _, _, rd, {w, st}, _ ->
+          {fn _, _, {_, rd}, {w, st}, _ ->
              {:ok, _} = rd.(4096, 1_000)
              {:ok, _} = w.header(st, @rid)
              raise "after header"
@@ -813,7 +813,7 @@ defmodule Telelem.Serve.HTTPTest do
           unconfirmed: :bad_gateway,
           not_prepared: :bad_gateway
         ] do
-      runner = fn _cfg, _auth, rd, _w, _o ->
+      runner = fn _cfg, _auth, {_, rd}, _w, _o ->
         {:ok, _} = rd.(4096, 1_000)
         {:no_write, {:fallback, why}, %{}, %{}}
       end
@@ -944,8 +944,9 @@ defmodule Telelem.Serve.HTTPTest do
        ctx do
     test = self()
 
-    runner = fn _cfg, auth, rd, _w, _o ->
+    runner = fn _cfg, auth, {announced, rd}, _w, _o ->
       send(test, {:auth_input, auth})
+      send(test, {:announced, announced})
       first = rd.(4096, 777)
       second = rd.(4096, 777)
       send(test, {:reads, first, second})
@@ -956,6 +957,7 @@ defmodule Telelem.Serve.HTTPTest do
       conn = Adapter.conn(test, [{:ok, body}], hdrs(n))
       sent = HTTP.serve(conn, ctx.opts, runner)
       assert_receive {:auth_input, @auth}
+      assert_receive {:announced, ^n}
       assert_receive {:adapter, :read, 0, opts}
       assert opts == [length: n, read_length: max(n, 1), read_timeout: 777]
       assert_receive {:reads, {:ok, ^body}, {:error, :unavailable}}
@@ -966,7 +968,7 @@ defmodule Telelem.Serve.HTTPTest do
     end
 
     for {max, rem, want} <- [{2, 777, :too_large}, {4096, 0, :unavailable}] do
-      runner = fn _cfg, _auth, rd, _w, _o ->
+      runner = fn _cfg, _auth, {_, rd}, _w, _o ->
         send(test, {:read, rd.(max, rem)})
         {:no_write, {:start, {:ingress, :body_unavailable}}, %{}, %{}}
       end
@@ -990,7 +992,7 @@ defmodule Telelem.Serve.HTTPTest do
           {{:raise, %RuntimeError{message: "x"}}, {:error, :unavailable}, 0},
           {{:error, :closed}, {:error, :unavailable}, 0}
         ] do
-      runner = fn _cfg, _auth, rd, _w, _o ->
+      runner = fn _cfg, _auth, {_, rd}, _w, _o ->
         send(test, {:read, rd.(4096, 500)})
         {:no_write, {:start, {:ingress, :body_unavailable}}, %{}, %{}}
       end
@@ -1018,7 +1020,7 @@ defmodule Telelem.Serve.HTTPTest do
       end)
     end
 
-    runner = fn _cfg, _auth, rd, {w, st}, _o ->
+    runner = fn _cfg, _auth, {_, rd}, {w, st}, _o ->
       {:ok, _} = rd.(4096, 500)
       {:ok, st} = w.header(st, @rid)
       {:ok, st} = w.chunk(st, "x")
@@ -2830,7 +2832,7 @@ defmodule Telelem.Serve.HTTPTest do
 
   # The bytes sent for one scripted `:no_write` disposition.
   defp no_write!(ctx, why, ev) do
-    runner = fn _cfg, _auth, rd, _w, _o ->
+    runner = fn _cfg, _auth, {_, rd}, _w, _o ->
       {:ok, _} = rd.(4096, 1_000)
       {:no_write, why, ev, %{secret: "PRIVATE-MARKER"}}
     end
@@ -2857,7 +2859,7 @@ defmodule Telelem.Serve.HTTPTest do
   defp handoff_pipeline(ctx, sock) do
     d = now() + 5_000
 
-    start_pipeline!(ctx.opts, sock, fn _cfg, _auth, rd ->
+    start_pipeline!(ctx.opts, sock, fn _cfg, _auth, {_, rd} ->
       {:ok, @body} = rd.(4096, 1_000)
 
       {:ok, h} =

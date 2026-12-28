@@ -18,7 +18,7 @@ defmodule Telelem.Serve.Primary.Config do
     :activation_ms
   ]
   @derive {Inspect, only: [:units, :coordinator_ms, :grace_ms, :activation_ms]}
-  defstruct @enforce_keys ++ [holder: nil]
+  defstruct @enforce_keys ++ [holder: nil, bodies: nil]
 
   @type t :: %__MODULE__{
           ingress: Telelem.Serve.Ingress.Config.t(),
@@ -31,7 +31,8 @@ defmodule Telelem.Serve.Primary.Config do
           coordinator_ms: pos_integer(),
           grace_ms: pos_integer(),
           activation_ms: pos_integer(),
-          holder: pid() | nil
+          holder: pid() | nil,
+          bodies: pid() | nil
         }
 end
 
@@ -175,6 +176,9 @@ defmodule Telelem.Serve.Primary do
       `Telelem.Wire.Holder.start_supervisor/1`. See "Kept upstream
       connections". Without it, or with nil, every attempt opens and closes its
       own connection.
+    * `:bodies` (optional): the pid of a live local `Telelem.Wire.BodyBudget`, for the
+      body reader (`Telelem.Serve.HTTP`). Never replaced: once it exits, and without
+      it or with nil, no body above `BodyBudget.free_bytes/0` is accepted.
     * `:units` (`1..2^31-1`), `:limits` (a `Telelem.Wire.Limits`, validated
       in full per request by the payload preflight), `:coordinator_ms`,
       `:grace_ms` and `:activation_ms` (each `1..60_000`).
@@ -367,7 +371,7 @@ defmodule Telelem.Serve.Primary do
   alias Telelem.Serve.Ingress.Prepared
   alias Telelem.Serve.Primary.{Backup, Config, Handle}
   alias Telelem.Serve.Tree.Pins
-  alias Telelem.Wire.{Holder, Limits, OwnerGuard, Upstream}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits, OwnerGuard, Upstream}
 
   @config_keys [
     :ingress,
@@ -379,7 +383,8 @@ defmodule Telelem.Serve.Primary do
     :coordinator_ms,
     :grace_ms,
     :activation_ms,
-    :holder
+    :holder,
+    :bodies
   ]
   @start_opt_keys [:controller, :observer]
   @max_units 2_147_483_647
@@ -442,7 +447,9 @@ defmodule Telelem.Serve.Primary do
          {:ok, act} <-
            req(opts, :activation_ms, &in_range?(&1, OwnerGuard.bounds().activation_ms)),
          holder = opts[:holder],
-         :ok <- check(holder == nil or holder_supervisor?(holder), :holder) do
+         :ok <- check(holder == nil or holder_supervisor?(holder), :holder),
+         bodies = opts[:bodies],
+         :ok <- check(bodies == nil or body_budget?(bodies), :bodies) do
       {:ok,
        %Config{
          ingress: ingress,
@@ -455,7 +462,8 @@ defmodule Telelem.Serve.Primary do
          coordinator_ms: cms,
          grace_ms: grace,
          activation_ms: act,
-         holder: holder
+         holder: holder,
+         bodies: bodies
        }}
     end
   end
@@ -498,7 +506,7 @@ defmodule Telelem.Serve.Primary do
   def start(%Config{} = cfg, auth_input, body_reader, opts) do
     cond do
       not config_intact?(cfg) -> {:error, :invalid_config}
-      not is_function(body_reader, 2) -> {:error, :invalid_config}
+      not Ingress.body_reader?(body_reader) -> {:error, :invalid_config}
       true -> with {:ok, roles} <- start_opts(opts), do: run(cfg, auth_input, body_reader, roles)
     end
   end
@@ -579,6 +587,7 @@ defmodule Telelem.Serve.Primary do
       handoff: self(),
       controller: roles.controller,
       body: p.body,
+      share: p.share,
       limits: cfg.limits,
       terminal_deadline: d,
       long: Revision.long?(p.revision)
@@ -814,7 +823,7 @@ defmodule Telelem.Serve.Primary do
       match?(%Producer{}, c.producer) and in_range?(c.units, @max_units) and
       match?(%Limits{}, c.limits) and in_range?(c.coordinator_ms, @max_coordinator_ms) and
       in_range?(c.grace_ms, b.grace_ms) and in_range?(c.activation_ms, b.activation_ms) and
-      (c.holder == nil or local_pid?(c.holder))
+      (c.holder == nil or local_pid?(c.holder)) and (c.bodies == nil or local_pid?(c.bodies))
   end
 
   defp authority_shape?(%Instance{sup: sup, table: table}),
@@ -851,6 +860,9 @@ defmodule Telelem.Serve.Primary do
   # refused without a call. The binding check is what accepts the store.
   defp receipts_store?(pid),
     do: live_local?(pid) and initial_call(pid) == {Store, :init, 1}
+
+  defp body_budget?(pid),
+    do: live_local?(pid) and initial_call(pid) == {BodyBudget, :init, 1}
 
   # `Holder.start_supervisor/1` gives a plain supervisor; its child says what it is.
   defp holder_supervisor?(sup) do

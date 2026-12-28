@@ -59,7 +59,7 @@ PORT=$(jq -r 'select(.event == "ready").listener_port' "$LOG")
 
 The first run creates `$DIR`, whose parent must be a directory that only you can use (mode 700, as `$WORK` is), and provisions route `chat`, revision 1: deployments `a` and `b`, `a` preferred, fallback on refusal, a deadline of 5000 ms, two attempts. The gateway expects lane `a` on `127.0.0.1:18443` and lane `b` on `127.0.0.1:18444`, inside its own container network.
 
-**For answers that take longer than 5 seconds,** add `--deadline-ms N` to that first `up`, with `N` up to 3900000 (65 minutes). It is the most time that one request may take. It cannot be changed later: `up` refuses the option for an existing `--dir`, so choose a new one for another deadline. Above 60000 the route is a *long route*: the upstream may take 10 minutes to the first output and 5 minutes between two outputs, and new requests never move to the other lane because of earlier failures. `docs/m2a-contracts.md` §2, "Time limits", has every limit.
+**For answers that take longer than 5 seconds,** add `--deadline-ms N` to that first `up`, with `N` up to 3900000 (65 minutes). It is the most time that one request may take. It cannot be changed later: `up` refuses the option for an existing `--dir`, so choose a new one for another deadline. Above 60000 the route is a *long route*: the upstream may take 10 minutes to the first output and 5 minutes between two outputs, and new requests never move to the other lane because of earlier failures. Only a long route takes request bodies above 1 MiB, up to 16 MiB. `docs/m2a-contracts.md` §2, "Time limits" and "Request bodies", has every limit.
 
 ## 3. Use it
 
@@ -127,7 +127,7 @@ Unless the route is a long one: after five failed requests in a row on the prefe
 
 Send the request only after the lanes have printed their `telelem-wire/1` line. Stop them with `kill %N`, where `N` is their number in `jobs`.
 
-**With your own client,** send `POST /v1/chat/completions` over HTTP/1.1 with one `Authorization` and one `Content-Length` header, and no `Transfer-Encoding` or `Expect`. The gateway does not parse the body: it passes the bytes on unchanged, and no field in it, `model` included, affects the route or the tenant. The client's headers, its key included, are not passed on. The client can send its next request on the same connection after a complete stream; after any other answer the gateway closes it (`docs/m2a-contracts.md` §2, "Client connections"). The upstream must answer with a stream, so set `"stream": true` if yours needs it.
+**With your own client,** send `POST /v1/chat/completions` over HTTP/1.1 with one `Authorization` and one `Content-Length` header, and no `Transfer-Encoding` or `Expect`. The gateway does not parse the body: it passes the bytes on unchanged, and no field in it, `model` included, affects the route or the tenant. The client's headers, its key included, are not passed on. The client can send its next request on the same connection after a complete stream, unless the body was above 1 MiB; after any other answer the gateway closes it (`docs/m2a-contracts.md` §2, "Client connections"). The upstream must answer with a stream, so set `"stream": true` if yours needs it.
 
 **With your own upstream,** listen on those two addresses with the files in `$RUN/peer`. For a complete stream, send:
 

@@ -99,7 +99,9 @@
 #      character (each would change the --mount option list).
 # Then one foreground `docker run --rm`, by image ID with --pull never, --init=false
 # (the entry requires beam.smp to be PID 1), --network none, a read-only rootfs, no
-# /tmp, --cap-drop ALL, no-new-privileges, the caller's uid/gid, --workdir /,
+# /tmp, --cap-drop ALL, no-new-privileges, at most 6 GiB of memory and no swap
+# (--memory and --memory-swap; a backstop for the host, since reaching it kills the
+# gateway: its own limits keep it below), the caller's uid/gid, --workdir /,
 # --no-healthcheck, --log-driver none, ENTRYPOINT replaced by /usr/bin/env -i with
 # exactly PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8
 # ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0 (artifact_entry.sh pins
@@ -379,6 +381,7 @@ if [[ $mode == boot-artifact ]]; then
   drun=(run --rm --pull never --log-driver none --name "$name" --label telelem.route-store="$mode"
     --sig-proxy=true --init=false
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+    --memory 6g --memory-swap 6g
     --user "$(id -u):$(id -g)" --workdir / --no-healthcheck
     "${bmounts[@]}"
     --entrypoint /usr/bin/env

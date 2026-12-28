@@ -317,10 +317,11 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert length(Enum.uniq(ids)) == 3
 
     # The connection is still open, and nothing of the three requests is left but the
-    # holder, with the upstream connection that all three used.
+    # holder, with the upstream connection that all three used, and the body budget.
     assert %{"spent_units" => 0, "encumbered_units" => 3} = settled(node)
     idle = &(&1["processes"] |> Map.keys() |> Enum.filter(fn mfa -> mfa =~ ~r/Handoff|Wire/ end))
-    await(node, "processes", &(idle.(&1) == ["Telelem.Wire.Holder.init/1"]))
+    left = ["Telelem.Wire.BodyBudget.init/1", "Telelem.Wire.Holder.init/1"]
+    await(node, "processes", &(Enum.sort(idle.(&1)) == left))
     await(node, "holder", &match?(%{"idle" => 1}, &1["holder"]))
     assert %{"connections" => 1} = ask(node, "connections")
 

@@ -49,7 +49,8 @@
 #           tenant, route and the step-7 Bindings and authentication choice
 #           (retained, not re-read) -> a spool-free Instance, which may restart its
 #           authority, a bounded receipts store, a holder of upstream connections, a
-#           switch between the two deployments, a Serve.Tree, the Ops.Context over that
+#           switch between the two deployments, a budget for large request bodies, a
+#           Serve.Tree, the Ops.Context over that
 #           exact store, the Primary config and inert HTTP plug options. No socket,
 #           listener, dial or request. A composition that does not start has stopped what
 #           it started itself; then the store close and internal (exit 1), never "ready";
@@ -336,14 +337,16 @@ defmodule RouteStore.Foreground.Composition do
   #   4. a Telelem.Wire.Holder under its own supervisor (Holder.start_supervisor/1), which
   #      keeps upstream connections between requests, then a Telelem.Serve.Switch,
   #      which sends new requests to the backup while the preferred deployment keeps
-  #      failing, then a Telelem.Serve.Tree root;
+  #      failing, then a Telelem.Wire.BodyBudget, the memory that request bodies above
+  #      1 MiB may use together, then a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
   #      step-0 callback, the switch and max_attempts: 2 (a route revision with two
   #      attempts and fallback_on_refusal gets one backup, only after a proved connect
-  #      refusal; a one-attempt revision gets none); Primary.config/1 over that instance handle and
-  #      the exact receipts store, tree root and holder supervisor (it resolves the tree
-  #      pins once and the canonical producer); the result must name exactly those;
+  #      refusal; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
+  #      on a long route; Primary.config/1 over that instance handle and
+  #      the exact receipts store, tree root, holder supervisor and body budget (it resolves
+  #      the tree pins once and the canonical producer); the result must name exactly those;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
   #      @receipts_path (it pins the same receipts store): plug options that nothing
   #      here runs a request through. Only the v2 and v3 bind step gives them to a listener (a
@@ -362,8 +365,10 @@ defmodule RouteStore.Foreground.Composition do
   # the tree root or either pinned branch. None of these is ever restarted, re-resolved
   # or reselected: the tree allows zero restarts, the store has no supervisor.
   #
-  # The holder and the switch are the exceptions: they have no monitor, and losing one is
-  # no loss here, and no event says so. The holder's supervisor restarts it, at most 3 times
+  # The holder, the switch and the body budget are the exceptions: they have no monitor, and
+  # losing one is no loss here, and no event says so. Nothing restarts the body budget, since
+  # a new one would not know what the requests in progress hold: without it every body above
+  # 1 MiB gets a 503, and all others are served. The holder's supervisor restarts it, at most 3 times
   # within 60 seconds; after that this VM opens a new upstream connection for every attempt.
   # Nothing restarts the switch, which only owns a table that the requests use themselves:
   # without it every request goes to the preferred deployment first.
@@ -378,12 +383,13 @@ defmodule RouteStore.Foreground.Composition do
   # is a rate, not a total for the VM's life.
   #
   # stop/1: GenServer.stop/3 (:normal) on exactly the tree root, then the switch, the holder's
-  # supervisor, the receipts store and the instance (reverse start order), each
+  # supervisor, the receipts store and the instance (reverse start order; the body budget,
+  # after the tree root, has nothing to finish and is killed, without a wait), each
   # bounded by @stop_timeout_ms (1000 ms; the switch's and the holder's by
   # @optional_stop_ms, 250 ms; a timeout kills nothing). :ok only if every stop returned
   # :ok and every pinned pid is dead afterwards; a component that is already dead is not
-  # stopped and makes the result :error, except the switch and the holder's supervisor,
-  # which only have to be dead. Every monitor is then removed with its DOWN flushed. At most
+  # stopped and makes the result :error, except the switch, the holder's supervisor and the
+  # body budget, which only have to be dead. Every monitor is then removed with its DOWN flushed. At most
   # 3 x 1000 + 2 x 250 ms; the store close that follows has its own bound
   # (5000 ms, file header). The tree goes first, so no attempt can give a connection back
   # to a holder that stops. The holder's idle connections close with it: OTP `ssl` sees
@@ -404,11 +410,11 @@ defmodule RouteStore.Foreground.Composition do
   alias Telelem.Sandbox.Bindings
   alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
-  alias Telelem.Wire.{Holder, Limits}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits}
 
   # No Inspect override: the only non-pid field, http, is a Telelem.Serve.HTTP.Opts,
   # whose own Inspect shows only the path. It holds no TLS material.
-  @enforce_keys [:instance, :receipts, :holder, :switch, :tree, :http, :monitors]
+  @enforce_keys [:instance, :receipts, :holder, :switch, :bodies, :tree, :http, :monitors]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
@@ -416,6 +422,7 @@ defmodule RouteStore.Foreground.Composition do
           receipts: pid(),
           holder: pid(),
           switch: pid(),
+          bodies: pid(),
           tree: Pins.t(),
           http: HTTP.Opts.t(),
           monitors: %{reference() => pid()}
@@ -508,6 +515,7 @@ defmodule RouteStore.Foreground.Composition do
       receipts: &Store.start_link/1,
       holder: &Holder.start_supervisor/1,
       switch: &Switch.start_link/1,
+      bodies: &BodyBudget.start_link/1,
       tree: &Tree.start_link/1
     }
   end
@@ -565,20 +573,21 @@ defmodule RouteStore.Foreground.Composition do
 
   # {:ok, comp, acc} or {:error, acc}. Every step is contained, so acc always holds every
   # pid started so far (most recent first: the stop order; the holder's and the switch's as
-  # {:optional, pid}) and every monitor.
+  # {:optional, pid}, the body budget's as {:kill, pid}) and every monitor.
   defp steps(store, tenant, route, b_auth, starters, acc) do
     with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
          {:ok, handle} <- handle(inst, acc),
          {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox] ++ @receipt_limits, acc),
          {:ok, holder, acc} <- launch(starters.holder, [], acc, :optional),
          {:ok, switch, acc} <- launch(starters.switch, [], acc, :optional),
+         {:ok, bodies, acc} <- launch(starters.bodies, [], acc, :kill),
          {:ok, root, acc} <- launch(starters.tree, [], acc) do
-      configured(store, route, b_auth, {handle, rcpt, {holder, switch}, root}, acc)
+      configured(store, route, b_auth, {handle, rcpt, {holder, switch, bodies}, root}, acc)
     end
   end
 
   defp configured(store, route, {_b, _authenticate, ops} = b_auth, parts, acc) do
-    {handle, rcpt, {holder, switch}, _root} = parts
+    {handle, rcpt, {holder, switch, bodies}, _root} = parts
 
     with {:ok, cfg} <- primary(store, route, b_auth, parts),
          {:ok, http} <- http(cfg, ops) do
@@ -590,6 +599,7 @@ defmodule RouteStore.Foreground.Composition do
          receipts: rcpt,
          holder: holder,
          switch: switch,
+         bodies: bodies,
          tree: cfg.tree,
          http: http,
          monitors: acc.monitors
@@ -606,9 +616,9 @@ defmodule RouteStore.Foreground.Composition do
       {:returned, {:ok, pid}} when is_pid(pid) and node(pid) == node() ->
         Process.unlink(pid)
 
-        if kind == :optional,
-          do: {:ok, pid, %{acc | pids: [{:optional, pid} | acc.pids]}},
-          else: {:ok, pid, %{watch(acc, pid) | pids: [pid | acc.pids]}}
+        if kind == :pinned,
+          do: {:ok, pid, %{watch(acc, pid) | pids: [pid | acc.pids]}},
+          else: {:ok, pid, %{acc | pids: [{kind, pid} | acc.pids]}}
 
       _ ->
         {:error, acc}
@@ -623,7 +633,9 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp primary(store, route, {b, authenticate, _ops}, {handle, rcpt, {holder, switch}, root}) do
+  defp primary(store, route, {b, authenticate, _ops}, {handle, rcpt, optional, root}) do
+    {holder, switch, bodies} = optional
+
     ingress = [
       authenticate: authenticate,
       context: %Context{mode: :sandbox, store: {FileStore, store}, revisions: Revision},
@@ -631,7 +643,9 @@ defmodule RouteStore.Foreground.Composition do
       route_id: route,
       max_attempts: 2,
       deadline_ceiling_ms: Ingress.max_ceiling_ms(),
-      max_body_bytes: Limits.new().max_request_body,
+      max_body_bytes: BodyBudget.free_bytes(),
+      # D-062. Only here is a body above 1 MiB allowed at all.
+      long_body_bytes: Ingress.max_body_limit(),
       clock: {Telelem.Instance.SystemClock, nil},
       switch: switch
     ]
@@ -640,9 +654,10 @@ defmodule RouteStore.Foreground.Composition do
       authority: handle,
       store: rcpt,
       holder: holder,
+      bodies: bodies,
       tree: root,
       units: @request_units,
-      limits: Limits.new(),
+      limits: Limits.new(max_request_body: Ingress.max_body_limit()),
       coordinator_ms: 5_000,
       grace_ms: 5_000,
       activation_ms: 5_000
@@ -652,7 +667,8 @@ defmodule RouteStore.Foreground.Composition do
          {:returned, {:ok, %Primary.Config{} = cfg}} <-
            contained(fn -> Primary.config([{:ingress, ing} | primary]) end),
          true <- cfg.authority == handle and cfg.store == rcpt and cfg.tree.root == root,
-         true <- cfg.holder == holder and :ets.info(cfg.ingress.switch, :owner) == switch do
+         true <- cfg.holder == holder and :ets.info(cfg.ingress.switch, :owner) == switch,
+         true <- cfg.bodies == bodies do
       {:ok, cfg}
     else
       _ -> :error
@@ -686,7 +702,7 @@ defmodule RouteStore.Foreground.Composition do
   @doc false
   # The bounded stop of a started composition (see above): :ok or :error.
   def stop(%__MODULE__{tree: %Pins{root: root}} = c) do
-    optional = [{:optional, c.switch}, {:optional, c.holder}]
+    optional = [{:kill, c.bodies}, {:optional, c.switch}, {:optional, c.holder}]
     stop_pids([root] ++ optional ++ [c.receipts, c.instance], c.monitors)
   end
 
@@ -706,6 +722,12 @@ defmodule RouteStore.Foreground.Composition do
     :ok
   end
 
+  # No wait: a later Process.alive?/1 from here sees the kill.
+  defp stop_one({:kill, pid}) do
+    Process.exit(pid, :kill)
+    :ok
+  end
+
   defp stop_one(pid),
     do: if(Process.alive?(pid), do: stop_within(pid, @stop_timeout_ms), else: :error)
 
@@ -716,7 +738,7 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp pid({:optional, pid}), do: pid
+  defp pid({_kind, pid}), do: pid
   defp pid(pid), do: pid
 
   @doc false

@@ -65,8 +65,18 @@ jobs:
           done
           exit "$fail"
 
+  # Two runners share the tests, which take most of the time. The other steps run once,
+  # in the part named for them.
   elixir:
-    name: elixir (format, compile, xref, tests, prod build)
+    name: elixir ${{ matrix.part }}/2 (${{ matrix.steps }})
+    strategy:
+      fail-fast: false # a failure in one part does not hide the result of the other
+      matrix:
+        include:
+          - part: 1
+            steps: format, compile, xref, tests
+          - part: 2
+            steps: tests, prod build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -79,17 +89,26 @@ jobs:
       - name: "[online] scripts/setup: pinned image, deps.get --check-locked"
         run: scripts/setup
       - name: Format
+        if: matrix.part == 1
         run: scripts/mix format --check-formatted
       - name: Compile (test env, warnings as errors)
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix compile --force --warnings-as-errors
       - name: Xref, no compile-connected dependency cycles
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix xref graph --format cycles --label compile-connected --fail-above 0
-      - name: Unit and property tests (fixed seed; every test file)
+      - name: Unit and property tests (fixed seed; every second test file)
+        env:
+          PART: ${{ matrix.part }}
         run: |
-          mapfile -t unit < <(git ls-files -- ':(glob)test/**/*_test.exs' | sort)
-          printf 'selected %s\n' "${unit[@]}"
-          [[ ${#unit[@]} -gt 0 ]] || { echo "::error::no test files"; exit 1; }
-          scripts/mix test --seed 0 --warnings-as-errors "${unit[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          mapfile -t all < <(git ls-files -- ':(glob)test/**/*_test.exs' | sort)
+          # Part 1 takes the files at odd places of the same sorted list, part 2 those at even places.
+          mapfile -t mine < <(printf '%s\n' "${all[@]}" | awk -v part="$PART" 'NR % 2 == part % 2')
+          printf 'selected %s\n' "${mine[@]}"
+          echo "part $PART: ${#mine[@]} of ${#all[@]} files"
+          [[ ${#mine[@]} -gt 0 && ${#mine[@]} -eq $(( (${#all[@]} + PART % 2) / 2 )) ]] \
+            || { echo "::error::part $PART is not half of the test files"; exit 1; }
+          scripts/mix test --seed 0 --warnings-as-errors "${mine[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
           result="$(grep -E '^Result: ' "$RUNNER_TEMP/unit.log" | tail -n 1)"
           echo "$result"
           # Only "N passed" or "N passed (P properties, T tests)": any skipped,
@@ -97,6 +116,7 @@ jobs:
           [[ "$result" =~ ^Result:\ [1-9][0-9]*\ passed(\ \([^\)]*\))?$ ]] \
             || { echo "::error::tests skipped, excluded, invalid or failed: $result"; exit 1; }
       - name: "Prod build (locked deps, offline, warnings as errors)"
+        if: matrix.part == 2
         run: |
           scripts/mix deps.unlock --check-unused
           MIX_ENV=prod scripts/mix deps.compile
