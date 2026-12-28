@@ -76,6 +76,8 @@ defmodule Telelem.Sandbox.RememberedBindingsTest do
       cacerts: a.cacerts ++ a.cacerts,
       ca_sha256: [],
       ca_sha256: other.ca_sha256,
+      connections: nil,
+      connections: :http2,
       verify: :verify_none
     ]
 

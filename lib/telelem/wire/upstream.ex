@@ -287,7 +287,8 @@ defmodule Telelem.Wire.Upstream do
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
-  `reuse: nil`) nothing below applies. Gated attempts only. `:holder` is the
+  `reuse: nil`) nothing below applies. Gated attempts only, and only for a target whose
+  `connections` is `:keep_http1`: for any other, `:reuse` is refused. `:holder` is the
   local pid of a `Telelem.Wire.Holder`, `:tenant` the tenant ID of the
   authenticated request, which is part of the key a connection is kept under.
 
@@ -525,6 +526,9 @@ defmodule Telelem.Wire.Upstream do
 
     unless reuse?(opts[:reuse]),
       do: gate_error(":reuse must be exactly [holder: local pid, tenant: id]")
+
+    unless opts[:reuse] == nil or target.connections == :keep_http1,
+      do: gate_error(":reuse is not allowed for this target")
 
     unless is_boolean(Keyword.get(opts, :long, false)),
       do: gate_error(":long must be a boolean")

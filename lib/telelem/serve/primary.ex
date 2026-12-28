@@ -210,12 +210,15 @@ defmodule Telelem.Serve.Primary do
 
   ## Kept upstream connections (`:holder`, D-034)
 
-  With it, step 3 asks that supervisor once for its current holder and gives both
-  payloads, the primary's and the backup's, the same `reuse: [holder:, tenant:]`:
-  that holder and the authenticated request's tenant. No holder, or no answer
-  within `Holder.call_ms/0`: the payloads have no `:reuse`. If the holder dies
-  later, `Telelem.Wire.Upstream` connects by itself. None of this is an error of
-  `start/4`.
+  Each target decides for itself: only the payload of one whose `connections` is
+  `:keep_http1` gets `reuse: [holder:, tenant:]`. The primary's and the backup's
+  can differ. A target marked `:new`, the default, never gets it.
+
+  If either target allows it, step 3 asks that supervisor once for its current
+  holder. Every payload with `:reuse` has that holder and the authenticated
+  request's tenant. No holder, or no answer within `Holder.call_ms/0`: no payload
+  has `:reuse`. If the holder dies later, `Telelem.Wire.Upstream` connects by
+  itself. None of this is an error of `start/4`.
 
   It changes no rule about a second attempt. A backup still needs the primary's
   refused connect, and only a new connection can be refused.
@@ -525,7 +528,7 @@ defmodule Telelem.Serve.Primary do
   defp started(cfg, pinned, p, roles) do
     with {:ok, meta} <- receipt_meta(p),
          d = p.deadline_ms,
-         common = common_payload(cfg, p, d, roles),
+         common = {common_payload(cfg, p, d, roles), reuse(cfg.holder, p)},
          {:ok, payload} <-
            preflight_payload(common, d, {:primary, meta.deployment_id, p.target}),
          {:ok, backup} <- preflight_backup(common, p, d, meta),
@@ -562,8 +565,9 @@ defmodule Telelem.Serve.Primary do
   # in afterwards; nothing else changes. The target must be the one of the
   # deployment the receipts name for this attempt, so evidence and dial
   # cannot name different deployments.
-  defp preflight_payload(common, d, {id, dep, %VerifiedTarget{deployment_id: dep} = t}) do
-    payload = [id: id, gate: [target: t, deadline: d]] ++ common
+  defp preflight_payload({common, reuse}, d, {id, dep, %VerifiedTarget{deployment_id: dep} = t}) do
+    reuse = if keeps?(t), do: reuse, else: []
+    payload = [id: id, gate: [target: t, deadline: d]] ++ common ++ reuse
 
     case contained(fn -> Upstream.validate_guarded!(payload) end) do
       {:returned, %{deadline: ^d}} -> {:ok, payload}
@@ -582,17 +586,22 @@ defmodule Telelem.Serve.Primary do
       limits: cfg.limits,
       terminal_deadline: d,
       long: Revision.long?(p.revision)
-    ] ++ reuse(cfg.holder, p.tenant_id)
+    ]
   end
 
-  defp reuse(nil, _tenant), do: []
+  # For the payloads whose target allows it.
+  defp reuse(nil, _p), do: []
 
-  defp reuse(sup, tenant) do
-    case Holder.current(sup) do
-      nil -> []
-      holder -> [reuse: [holder: holder, tenant: tenant]]
+  defp reuse(sup, p) do
+    with true <- keeps?(p.target) or keeps?(p.backup_target),
+         holder when is_pid(holder) <- Holder.current(sup) do
+      [reuse: [holder: holder, tenant: p.tenant_id]]
+    else
+      _ -> []
     end
   end
+
+  defp keeps?(target), do: match?(%VerifiedTarget{connections: :keep_http1}, target)
 
   # `nil`, or `{deployment_id, payload}` exactly when the receipt metadata
   # (and so the plan) names a backup.
