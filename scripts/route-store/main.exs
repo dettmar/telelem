@@ -10,8 +10,9 @@
 #       [--retry-failures true|false]
 #
 # --retry-failures is false if not given. With true, a request that fails before any output
-# in another way than by a refusal goes to the other deployment too, once. So it CAN BE
-# CARRIED OUT AND PAID FOR TWICE. It needs --fallback-on-refusal true and --max-attempts 2,
+# reaches the client goes to the other deployment too, once, after most failures and not only
+# a refusal. The first one may have written and billed part of an answer by then. So the
+# request CAN BE CARRIED OUT AND PAID FOR TWICE. It needs --fallback-on-refusal true and --max-attempts 2,
 # and it cannot be changed later (docs/m2a-contracts.md, "Retry after other failures").
 #
 # It creates revision 1 of one route in an empty store, and nothing else: it never

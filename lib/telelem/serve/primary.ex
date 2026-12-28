@@ -127,7 +127,7 @@ defmodule Telelem.Serve.Primary do
       both deployments. So the backup opens after a refused connect, and after a
       complete 429 or 503 (`Telelem.Wire.Upstream`, "A refusal"). For a revision with
       `retry_failures`, `:attempt_failed` is in that list too, so also after any other
-      failure before output (the same module, "Other failures"). **In all cases but the
+      failure before any output reaches the client (the same module, "Other failures"). **In all cases but the
       refused connect both deployments can get the request**, once each;
     * preflights a second payload, `id: :backup`, equal to the primary's
       except for its target: Ingress's pinned `backup_target`. Each payload is

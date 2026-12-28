@@ -51,6 +51,9 @@ defmodule RouteStore.RefusalRetryTest do
   @envoy "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
   @json ~s({"error":{"message":"UPSTREAM-MARKER"}})
 
+  # How `Telelem.Wire.OwnerGuard` starts an attempt.
+  @attempt {:initial_call, {Upstream, :guarded, 1}}
+
   @opened ~w(connect_refused upstream_refused attempt_failed)
 
   # ── which answers get the one try ───────────────────────────────────────
@@ -98,6 +101,21 @@ defmodule RouteStore.RefusalRetryTest do
       {"403", [answer(403, @json)], :none, 502},
       {"404", [answer(404, @json)], :none, 502},
       {"413", [answer(413, @json)], :none, 502},
+      # The status is known, so what becomes of the rest changes nothing.
+      {"400 that breaks off", [cut_short(400), :close], :none, 502},
+      {"400 that breaks off without a close_notify", [cut_short(400), :cut], :none, 502},
+      {"400 without an end to its head", ["HTTP/1.1 400 No\r\n", :close], :none, 502},
+      {"400 with a bad chunk", [chunked(400) <> "zz\r\n", :close], :none, 502},
+      {"302 that breaks off", [cut_short(302), :close], :none, 502},
+      {"404 that breaks off", [cut_short(404), :close], :none, 502},
+      {"422 that breaks off", [chunked(422) <> "9\r\n{", :close], :none, 502},
+      {"400 after a 1xx that breaks off",
+       ["HTTP/1.1 103 Early\r\n\r\n" <> cut_short(400), :close], :none, 502},
+      {"a 200 that is no stream and breaks off", [cut_short(200), :close], :none, 502},
+      # Only an interim status is known here, or one of a failing deployment.
+      {"a 1xx and a close", ["HTTP/1.1 103 Early\r\n\r\n", :close], :opt_in, 502},
+      {"500 that breaks off", [cut_short(500), :close], :opt_in, 502},
+      {"401 that breaks off", [cut_short(401), :close], :opt_in, 502},
       {"422", [answer(422, @json)], :none, 502},
       # A whole answer to a request that did not ask for a stream.
       {"a 200 that is no stream", [answer(200, @json)], :none, 502},
@@ -109,6 +127,9 @@ defmodule RouteStore.RefusalRetryTest do
       {"a stream with only an error event", [@stream, chunk("data: " <> @json <> "\n\n"), @last],
        :opt_in, 502},
       {"a cut after a role", [@stream, chunk(role()), :close], :opt_in, 502},
+      # The model may have written and billed "x". Nothing of it reaches the client (D-074).
+      {"output without its blank line",
+       [@stream, chunk(String.trim_trailing(event("x"), "\n") <> "\n"), :close], :opt_in, 502},
       {"a whole stream without output", [@stream, chunk(role() <> "data: [DONE]\n\n"), @last],
        :opt_in, 502},
       {"an event that cannot be read", [@stream, chunk("data: {\n\n"), @last], :opt_in, 502},
@@ -218,9 +239,62 @@ defmodule RouteStore.RefusalRetryTest do
     if r.status != :cut, do: assert({name, r.no_retry} == {name, ["false"]})
   end
 
+  test "with retry_failures, an answer whose rest never comes or is reset: its status decides",
+       ctx do
+    g = gateway!(ctx, retry: true, limits: %{response_timeout_ms: 300})
+
+    for {status, retried?} <- [
+          {200, false},
+          {400, false},
+          {404, false},
+          {422, false},
+          {500, true}
+        ] do
+      want = if retried?, do: {200, ["a", "b"]}, else: {504, ["a"]}
+      home!(g)
+      r = ask!(g, a: [cut_short(status)], b: whole())
+      assert {status, :silent, {r.status, r.lanes}} == {status, :silent, want}
+    end
+
+    stopped!(g)
+    g = gateway!(ctx, retry: true)
+
+    for {status, retried?} <- [{200, false}, {400, false}, {422, false}, {500, true}] do
+      want = if retried?, do: {200, ["a", "b"]}, else: {502, ["a"]}
+      home!(g)
+      set(g, a: [cut_short(status), :hold], b: whole())
+      body = unique()
+      client = Task.async(fn -> quiet_send(g, post(body)) end)
+      assert_receive {:a, {:holding, n}}, @t
+      # A reset can overtake what was sent before it, so the attempt has read the head first.
+      until!(fn -> Enum.any?(attempts(), &(deliveries(&1) > 0)) end)
+      {:messages, ms} = Process.info(self(), :messages)
+      conn = List.last(for {:a, {:conn, ^n, pid}} <- ms, do: pid)
+      :ok = Peer.tell(%{n => conn}, n, [:reset])
+      r = result!(g, body, Task.await(client, @t))
+      assert {status, :reset, {r.status, r.lanes}} == {status, :reset, want}
+    end
+
+    stopped!(g)
+  end
+
+  defp attempts,
+    do: for(p <- Process.list(), Process.info(p, :initial_call) == @attempt, do: p)
+
+  defp deliveries(attempt) do
+    ref = make_ref()
+    send(attempt, {:telelem_wire_probe, self(), ref})
+
+    receive do
+      {^ref, snapshot} -> snapshot.stats.deliveries
+    after
+      100 -> 0
+    end
+  end
+
   # The one list of what is retried, against what the switch counts as a failure.
-  test "what is retried is what the switch counts as a failure of the deployment, but for size and long routes" do
-    state = %{output: false, no_retry: false, long: false}
+  test "what is retried is what the switch counts as a failure of the deployment, but for three listed ends" do
+    state = %{output: false, no_retry: false, long: false, status: nil, phase: :awaiting_status}
 
     counted? = fn reason ->
       upstream = Requester.owner_end({:ended, Upstream.public_reason(reason), %{}})
@@ -254,7 +328,23 @@ defmodule RouteStore.RefusalRetryTest do
       assert {reason, Upstream.failure(reason, %{state | long: true})} == {reason, long}
     end
 
-    # The size limits are the one other exception.
+    # Once the status is known, it decides, whatever becomes of the rest of that answer.
+    for status <- 100..599, phase <- [:awaiting_status, :error_body], reason <- others do
+      interim? = status in 100..199 and status != 101
+      stream? = status == 200 and phase == :awaiting_status
+      failed? = status in 500..599 or status in [401, 408, 429]
+      want = if interim? or stream? or failed?, do: :attempt_failed
+      got = Upstream.failure(reason, %{state | status: status, phase: phase})
+      assert {status, phase, reason, got} == {status, phase, reason, want}
+    end
+
+    for phase <- [:streaming, :unsupported_framing],
+        do:
+          assert(
+            Upstream.failure(hd(others), %{state | status: 200, phase: phase}) == :attempt_failed
+          )
+
+    # The size limits.
     for kind <- [:max_event, :hard_cap] do
       assert Upstream.failure({:overflow, {kind, 1}}, state) == nil
       assert counted?.({:overflow, {kind, 1}})
@@ -861,6 +951,10 @@ defmodule RouteStore.RefusalRetryTest do
 
   defp whole,
     do: [@stream, chunk(event("answer") <> sse(%{}, "stop") <> "data: [DONE]\n\n"), @last]
+
+  # A head that promises more than follows.
+  defp cut_short(status), do: "HTTP/1.1 #{status} No\r\ncontent-length: 9\r\n\r\n{"
+  defp chunked(status), do: "HTTP/1.1 #{status} No\r\ntransfer-encoding: chunked\r\n\r\n"
 
   defp chunk(b), do: Integer.to_string(byte_size(b), 16) <> "\r\n" <> b <> "\r\n"
   defp event(text), do: sse(%{"content" => text}, nil)

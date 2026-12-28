@@ -13,7 +13,7 @@ select(revision, eligible: set<Id>, monotonic_now_ms) -> Plan | NoEligibleDeploy
 Plan {rev, digest, primary: Id, backup: Id | none, absolute_deadline_ms, max_attempts}
 ```
 
-Example: `chat, rev 1, [a,b], preferred a, true, 5000ms, 2` with both lanes eligible selects `a`, with `b` available only after `a` refused: a positively proved pre-send refusal, or a complete 429 or 503 (§2, "One try at the backup after an upstream's refusal"), or, only with `retry_failures: true`, another failure before any output (§2, "Retry after other failures"). Select once per ingress; no reselection after an ambiguous send or commit. While `a` keeps failing, the ordinary composition can make `b` the only eligible lane of a new request (§2, "Backup while the preferred deployment keeps failing"). The runtime rechecks deadline, remaining attempt budget and the pinned authority before dispatch. Authority loss fences an open committed stream as incomplete and never refunds dispatched exposure. An already recorded valid terminal stays terminal. Digest input is the ordered, version-prefixed list of the revision fields shown above (except the digest), encoded as compact UTF-8 JSON; restrict IDs to ASCII `[a-zA-Z0-9_-]{1,64}`. Keep selection independent of transport, store and global clock.
+Example: `chat, rev 1, [a,b], preferred a, true, 5000ms, 2` with both lanes eligible selects `a`, with `b` available only after `a` refused: a positively proved pre-send refusal, or a complete 429 or 503 (§2, "One try at the backup after an upstream's refusal"), or, only with `retry_failures: true`, another failure before any output reaches the client (§2, "Retry after other failures"). Select once per ingress; no reselection after an ambiguous send or commit. While `a` keeps failing, the ordinary composition can make `b` the only eligible lane of a new request (§2, "Backup while the preferred deployment keeps failing"). The runtime rechecks deadline, remaining attempt budget and the pinned authority before dispatch. Authority loss fences an open committed stream as incomplete and never refunds dispatched exposure. An already recorded valid terminal stays terminal. Digest input is the ordered, version-prefixed list of the revision fields shown above (except the digest), encoded as compact UTF-8 JSON; restrict IDs to ASCII `[a-zA-Z0-9_-]{1,64}`. Keep selection independent of transport, store and global clock.
 
 Use the literal prefix `telelem.route_revision.v1`. `retry_failures` is `false` unless given, and is `true` only with `max_attempts: 2` and `fallback_on_refusal: true`. With `false` it is not in the digest input, so digests and stores from before the field stay valid. With `true` the prefix is `telelem.route_revision.v2` and `true` is the last element. Like every field but `rev`, `preferred` and `digest`, it never changes once the route is created. Ignore eligibility IDs outside the revision. If the preferred lane is ineligible, the eligible alternate is the initial primary (not a fallback). A backup requires both lanes, refusal permission and a configured budget of two; `Plan.max_attempts` is the effective budget (one when there is no backup). `Revision.with_preferred/2` builds a validated revision successor without a store dependency. An explicit apply advances `rev` once even when the preferred lane is unchanged.
 
@@ -57,16 +57,16 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 *Known limits.* A backup that stays silent makes a fast refusal slow: up to 30 seconds without a byte, and on a long route up to 10 minutes. A client that left is noticed only at the first write, so the second send can be for nobody. On a kept connection (sandbox targets only) a 429 or 503 that nobody asked for is taken for the answer, and so can cause a second send.
 
-**Retry after other failures (`retry_failures`, opt-in per route, off by default, D-074).** On a route with this setting, the one try at the backup also follows other failures of the first attempt before any output.
+**Retry after other failures (`retry_failures`, opt-in per route, off by default, D-074).** On a route with this setting, the one try at the backup also follows other failures of the first attempt before any output reaches the client.
 
-> **This can bill or execute a request twice.** After a timeout or a broken connection nobody knows whether the first deployment is still working on the request, or has finished it. The gateway sends it to the other one all the same. Both can then run it, with every effect that it has, and both can charge for it. The gateway cannot detect that, undo it or refund it. Use it only where a second run is acceptable.
+> **This can bill or execute a request twice.** After a timeout or a broken connection nobody knows whether the first deployment is still working on the request, or has finished it. It may already have generated and billed part of an answer, or all of it, that the gateway got only in part and threw away. The gateway sends it to the other one all the same. Both can then run it, with every effect that it has, and both can charge for it. The gateway cannot detect that, undo it or refund it. Use it only where a second run is acceptable.
 
 *How to set it.* Only when the route is created, and never afterwards: no route operation changes it, and `read`, the MCP tools and the operator page show it.
 
 - *Sandbox:* `scripts/telelem up --sandbox ... --retry-failures`, on the first run with a new `--dir`. Later runs keep it, and refuse the option.
 - *Provisioning by hand:* `scripts/route-store/provision ... --retry-failures true`. Without the option it is `false`.
 
-| The first attempt, before any output | Without `retry_failures` | With it |
+| The first attempt, before any output reaches the client | Without `retry_failures` | With it |
 | --- | --- | --- |
 | A refused connect; a complete 429; a complete 503 without `x-should-retry: false` | Backup | Backup |
 | A complete 503 with `x-should-retry: false` | No | Backup |
@@ -75,11 +75,12 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | An error event, or a stream that the gateway cannot use | No | Backup |
 | A timeout | No | Backup, but not on a long route |
 | A failed connect other than a refusal: a timeout, TLS | No | Backup, on a long route too. Nothing was sent to the first |
-| Any other complete answer: 400, 404, 413, 422, a 200 that is no event stream | No | No. The request is the problem |
-| An event or a held start of a stream above the size limits | No | No. It can have been output |
+| Any other status, such as 400, 404, 413 or 422, or a 200 that is no event stream, **also if the rest of that answer breaks off or times out** | No | No. The request is the problem |
+| An event or a held start of a stream above the size limits | No | No, as a precaution (below) |
 | The request's deadline, a client that is gone, a lost authority, no slot for the first attempt | No | No |
 
-- *Never more than two sends,* at most one to each deployment, and none after any output (below, "What starts the response"), also if the client has not got it yet. An event that the gateway cannot read is not output, although a model may have written it.
+- *Never more than two sends,* at most one to each deployment, and none once output has reached the client.
+- *Partial answers.* "No output reached the client" does not mean that the upstream wrote none. One whole output event ("What starts the response" below) rules out a second send, even if the client has not got it yet. **An event that breaks off, even one that lacks only its final blank line, or that the gateway cannot read, is thrown away, and the request can be sent again,** although a model may have written and billed that text. An event or a held start above the size limits could be treated in the same way. It is not retried as a precaution, because so much unread data is most likely output.
 - *`x-should-retry: false` from the upstream* keeps a 503 out of the default rule only. On a route that opted in, its owner has accepted a second run, and the header is about asking that upstream again.
 - *Time.* Both attempts share the one deadline. A silent upstream is given up after 30 seconds, so **on a route with a deadline of 30 seconds or less, as the sandbox's 5 seconds, a silent upstream leaves no time for a backup**, and the request ends with the timeout.
 - *Long routes.* A timeout there comes after 10 minutes or more. The client may have given up and sent the request again itself by then, so no backup follows.
@@ -148,7 +149,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 **What starts the response.** The first output event does: text, reasoning, a tool call, a refusal, a finish reason or usage. Reasoning is a non-empty string or list in a delta's `reasoning`, `reasoning_content` or `reasoning_details`. The gateway then sends status 200 and passes on each event as it arrives, unchanged. Events that are already waiting at that moment go out together in one HTTP chunk, so a client must split the stream at the blank lines, not at the chunks. Events before that, for example one with only a role, are held, up to 128 KiB; then the gateway stops reading, and the request ends at its deadline with a 504 or 502 (on a long route after 10 minutes with a 504, if that is sooner). Comment lines between events are dropped until then.
 
 - *An upstream that fails while the model still reasons* therefore gives a cut stream and `incomplete`, not a 502 and `failed`. An error event is passed on first, as after text. The gateway sends no second request in either case, and the pinned SDK does not retry a cut stream by itself.
-- *The backup* is not affected. It needs an end of the first attempt before any output, also with `retry_failures`.
+- *The backup* is not affected. It needs an end of the first attempt before any output reaches the client, also with `retry_failures`.
 - *The deadline* covers the whole answer, reasoning included ("Time limits" above has the other limits). A model that reasons past it gives a cut stream where it gave a 504.
 
 **Comment lines.** A comment line (it starts with `:`) directly next to a `data:` line, with no blank line between them, is refused as a protocol violation; some proxies send their heartbeats this way.

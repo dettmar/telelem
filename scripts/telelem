@@ -35,9 +35,10 @@ help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
                      (65 minutes), 5000 if not given. It stays with DIR for good. Above
                      60000 the route is a long route (docs/m2a-contracts.md, "Time limits")
   --retry-failures   first run only: after most failures of the preferred deployment before
-                     any output, send the request to the other one too, once. So a request
-                     CAN BE CARRIED OUT AND PAID FOR TWICE. Off if not given. It stays with
-                     DIR for good (docs/m2a-contracts.md, "Retry after other failures")
+                     any output reaches the client, send the request to the other one too,
+                     once. The first may have written and billed part of an answer by then.
+                     So a request CAN BE CARRIED OUT AND PAID FOR TWICE. Off if not given.
+                     It stays with DIR for good (docs/m2a-contracts.md, "Retry after other failures")
 
 Throwaway credentials and synthetic data only. The gateway listens on the loopback of its
 own container, which has no other network and no published port.

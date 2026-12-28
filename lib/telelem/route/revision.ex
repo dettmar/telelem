@@ -30,7 +30,8 @@ defmodule Telelem.Route.Revision do
   ## Retry after other failures (`retry_failures`, D-074)
 
   Off unless given. With `true`, a request whose first attempt fails in another way than
-  by a refusal, before any output, is sent to the backup too, once. **Such a request can
+  by a refusal, before any output reaches the client, is sent to the backup too, once. The
+  first deployment may have written and billed part of an answer by then. **Such a request can
   be carried out and paid for twice.** It needs a backup, so it is valid only with
   `max_attempts: 2` and `fallback_on_refusal: true`. Like every field but `preferred`, it is
   set when the route is created and never changed.

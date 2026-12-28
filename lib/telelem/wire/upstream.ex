@@ -86,8 +86,8 @@ defmodule Telelem.Wire.Upstream do
       refusal, a finish reason or usage (`:semantic`). The attempt then becomes
       `ready` and forwards what it holds. Reasoning must count: a model can send
       more of it before its text than `high_water`, and a reader that holds all
-      of that stops reading for good. After it there is no second request: a
-      backup needs an end without any output.
+      of that stops reading for good. After it there is no second request
+      ("Other failures" says what else can come before one).
     * A top-level error event stops reading. If the attempt already holds
       output it is released and the error event is forwarded (the SDK raises
       `APIError`), then it ends `incomplete`. An error before any output
@@ -321,8 +321,8 @@ defmodule Telelem.Wire.Upstream do
 
   ## Other failures (gated attempts, D-074)
 
-  An attempt that fails in another way before any output closes in the same fast way and
-  calls `Handoff.failed(h, id, :attempt_failed)`. **Only on a route with `retry_failures`
+  An attempt that fails in one of the ways below, before any output reaches the client, closes
+  in the same fast way and calls `Handoff.failed(h, id, :attempt_failed)`. **Only on a route with `retry_failures`
   does the coordinator open the backup for it** (`Telelem.Serve.Primary`); on any other it is
   what `cleaned/3` is. The attempt does not know which. `failure/2` decides, from the end alone:
 
@@ -333,18 +333,27 @@ defmodule Telelem.Wire.Upstream do
       owner of a route with `retry_failures` has accepted a second execution, and the header
       is about asking this upstream again;
     * a connection that broke, also a kept one that was dead after the permission;
-    * a stream without output that ends, has an error event or breaks a rule;
+    * a stream without a whole output event that ends, has an error event or breaks a rule;
     * a time limit, but not on a long route.
 
-  Everything else is `cleaned/3`: other statuses, a 200 that is no stream among them; an end
-  by the coordinator, the client or the deadline; and an answer over a size limit, because
-  what was too large to look at can have been output.
+  Everything else is `cleaned/3`, with an ordinary close, which can wait 5 s for an upstream
+  that ignores it: other statuses, a 200 that is no stream among them; an end by the
+  coordinator, the client or the deadline; and an answer over a size limit.
 
-  Output here is a `:semantic` event, whether or not it was forwarded or even kept. An event
-  that this module cannot read is none, although a model may have written it.
+  **The status decides as soon as it is known.** If it is one of those other statuses, nothing
+  that then happens to the rest of the answer (a cut, a reset, a time limit, bad framing) makes
+  the end one of the ways above.
 
-  This is what the switch counts as a failure of the deployment, but for the size and the
-  long route's time limits.
+  **No output reached the client, but the upstream may have written and billed some.** Only a
+  whole `:semantic` event is known to be output, and it rules out a second send, whether or not
+  it was forwarded or even kept. An event that is cut short, if only by its blank line, or that
+  this module cannot read, is thrown away, and the attempt can still be one of the above. An
+  answer over a size limit could be treated in the same way; it is not retried as a
+  precaution, because so much unread data is most likely output.
+
+  This is what the switch counts as a failure of the deployment, but for three ends that it
+  counts and that are not retried: a size limit, a long route's time limits, and a rest that
+  fails after one of the other statuses.
 
   ## Long routes (`long: true`, D-062)
 
@@ -1332,8 +1341,8 @@ defmodule Telelem.Wire.Upstream do
   defp arrived?(s), do: arrived(s).arrived
 
   # An ordinary close waits until the queue is empty, and then up to 5 s for the upstream to
-  # close too (`:ssl.close/2` with 0 does the same in OTP 28). After a failure the backup may
-  # be waiting for this. After a shutdown both ways the close does not wait.
+  # close too (`:ssl.close/2` with 0 does the same in OTP 28). After a failure that can be
+  # retried the backup may be waiting for this. After a shutdown both ways the close does not wait.
   defp close(s, failed?) do
     if unsent?(s), do: :ssl.setopts(s.sock, send_timeout: 1, send_timeout_close: true)
     if failed?, do: :ssl.shutdown(s.sock, :read_write)
@@ -1900,8 +1909,16 @@ defmodule Telelem.Wire.Upstream do
 
   @doc false
   # The class of `Handoff.failed/3` for this end of an attempt, or nil if it is none ("A
-  # refusal", "Other failures"). Of the state: `output`, `no_retry` and `long`.
+  # refusal", "Other failures"). Of the state: `output`, `status`, `phase`, `no_retry` and
+  # `long`.
   def failure(_reason, %{output: true}), do: nil
+
+  # The status is known, and it is about the request. How the rest of that answer ends
+  # changes nothing. A 200 is one only once its head says that it is no event stream.
+  def failure(_reason, %{status: code, phase: phase})
+      when is_integer(code) and not is_interim(code) and not is_failed_status(code) and
+             (code != 200 or phase == :error_body),
+      do: nil
 
   # The end only of a complete answer that was no stream.
   def failure({:upstream_status, code, _body}, s) do

@@ -344,7 +344,7 @@ defmodule RouteStore.Foreground.Composition do
   #      step-0 callback, the switch and max_attempts: 2 (a route revision with two
   #      attempts and fallback_on_refusal gets one backup, only after a proved connect
   #      refusal or a complete 429 or 503, or with retry_failures after most other failures
-  #      before output; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
+  #      before any output reaches the client; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
   #      on a long route; Primary.config/1 over that instance handle and
   #      the exact receipts store, tree root, holder supervisor and body budget (it resolves
   #      the tree pins once and the canonical producer); the result must name exactly those;

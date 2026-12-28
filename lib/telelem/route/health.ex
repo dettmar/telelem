@@ -148,7 +148,7 @@ defmodule Telelem.Route.Health do
 
   `ending` is `{:fallback, :backup}` as soon as the requester sees it, since that
   proves that the preferred deployment refused the connection or the request, or failed in
-  another way before any output, whatever the backup does next.
+  another way before any output reached the client, whatever the backup does next.
   Else it is the `outcome` of `Telelem.Serve.Requester`'s evidence, with that
   evidence's `upstream`. `now` is when the ending was seen: a stream cut at or
   after the deadline says nothing about the upstream.

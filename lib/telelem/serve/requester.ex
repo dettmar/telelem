@@ -208,7 +208,7 @@ defmodule Telelem.Serve.Requester do
 
     * `{:fallback, :backup}`: the coordinator accepted the primary's refused
       connect, its upstream's complete refusal of the request or, with
-      `retry_failures`, another failure before output, and opened the backup. `Telelem.Serve.Primary.launch_backup/1`
+      `retry_failures`, another failure before any output reached the client, and opened the backup. `Telelem.Serve.Primary.launch_backup/1`
       runs once with `handle.backup`, here in the requester process (see "The
       backup launch blocks"). Nothing was written before it (the coordinator
       sends it only while no attempt was elected).

@@ -1014,7 +1014,7 @@ defmodule Telelem.Handoff do
   def refused(h, id), do: call(h, {:refused, id})
 
   @doc """
-  Attempt only: it failed before any output, and it has closed its connection. Closes
+  Attempt only: it failed before any output reached the client, and it has closed its connection. Closes
   the attempt like `cleaned/3`, instead of it; call one of the three, once. Only the
   process registered as `id` may call it.
 

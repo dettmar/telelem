@@ -459,8 +459,8 @@ class Check:
             check("500: the error at once, 1 send", ["InternalServerError", 1], [(s.error or {}).get("type"), len(self.since(mark))])
 
     def retry_failures(self):
-        """Only on a route with `retry_failures`: the other failures before any output go to b too, once, and so can be carried out and
-        paid for twice. Never after output, and never a third time, whatever the SDK's own two retries do."""
+        """Only on a route with `retry_failures`: the other failures before any output reaches the client go to b too, once, and so
+        can be carried out and paid for twice. Never once the client has output, and never a third time, whatever the SDK's own two retries do."""
         kinds = ("ingress", "dispatch", "attempt_failed", "dispatch", "commit", "terminal")
         self.up.scripts |= {"broken from both": ([ROLE], False), "cut after output": ([ROLE, HELLO], False)}
         with self.client(retries=openai.DEFAULT_MAX_RETRIES) as c:

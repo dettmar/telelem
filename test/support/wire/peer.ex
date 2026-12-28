@@ -6,6 +6,7 @@ defmodule Telelem.Test.Wire.Peer do
   #   * bytes, sent as one TLS record;
   #   * `:close`: close_notify and FIN;
   #   * `:cut`: FIN without close_notify;
+  #   * `:reset`: a TCP reset. It can overtake what was sent before it;
   #   * `:freeze`: it stops reading, so it never answers a close, but still sends;
   #   * `:hold`: wait until `tell/3` sends more steps.
   #
@@ -127,6 +128,14 @@ defmodule Telelem.Test.Wire.Peer do
   end
 
   # The socket's first two fields are its TCP port and its TLS process.
+  defp steps(c, [:reset | _], told) do
+    port = elem(c.s, 1)
+    :ok = :inet.setopts(port, linger: {true, 0})
+    :ok = :gen_tcp.close(port)
+    told(told)
+    report(c.test, {:closed, c.n})
+  end
+
   defp steps(c, [:cut | rest], told) do
     :ok = c.s |> elem(1) |> :gen_tcp.shutdown(:write)
     steps(c, rest, told)
