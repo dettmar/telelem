@@ -4,7 +4,8 @@ defmodule Telelem.Receipts.Event do
 
       Event {tenant_id: Id, request_id: Id, route_rev: positive integer,
              attempt: 0 | 1 | 2, deployment_id: Id | none, at_ms: monotonic integer,
-             kind: ingress | dispatch | connect_refused | commit | terminal | authority_down,
+             kind: ingress | dispatch | connect_refused | upstream_refused | attempt_failed |
+                   commit | terminal | authority_down,
              outcome: none | done | incomplete | failed, exposure: none | possible | unknown}
 
   `new/1` accepts a map, keyword list or `%Event{}` with **exactly** these
@@ -42,20 +43,37 @@ defmodule Telelem.Receipts.Event do
     :outcome,
     :exposure
   ]
-  @kinds [:ingress, :dispatch, :connect_refused, :commit, :terminal, :authority_down]
+  @kinds [
+    :ingress,
+    :dispatch,
+    :connect_refused,
+    :upstream_refused,
+    :attempt_failed,
+    :commit,
+    :terminal,
+    :authority_down
+  ]
   @outcomes [:none, :done, :incomplete, :failed]
   @exposures [:none, :possible, :unknown]
   @int64_min -0x8000000000000000
   @int64_max 0x7FFFFFFFFFFFFFFF
   # The encoding of the largest valid event: 64-byte ids and the longest of every other
   # field (a test builds it).
-  @max_encoded 313
+  @max_encoded 314
 
   @enforce_keys @fields
   defstruct @fields
 
   @type id :: String.t()
-  @type kind :: :ingress | :dispatch | :connect_refused | :commit | :terminal | :authority_down
+  @type kind ::
+          :ingress
+          | :dispatch
+          | :connect_refused
+          | :upstream_refused
+          | :attempt_failed
+          | :commit
+          | :terminal
+          | :authority_down
   @type outcome :: :none | :done | :incomplete | :failed
   @type exposure :: :none | :possible | :unknown
   @type t :: %__MODULE__{

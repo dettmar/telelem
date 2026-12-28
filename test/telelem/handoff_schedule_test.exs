@@ -31,6 +31,10 @@ defmodule Telelem.HandoffScheduleTest do
   coordinator's state and its timer message is queued at that place. Timeouts
   only detect a hang.
 
+  The retry properties run the same schedules with `retry_on` set to both classes.
+  Attempts then also report `failed/3`, early, late and twice, and the request may
+  get two send permissions, one per attempt.
+
   Not covered: the `Handoff` client functions and their timeouts, receipts,
   activation, forced cleanup kills, sockets, more than one request.
 
@@ -64,6 +68,12 @@ defmodule Telelem.HandoffScheduleTest do
   # The ledger requests that could release or lower a grant.
   @give_back [:cancel, :settle, :reconcile]
 
+  # The classes of failed/3, each one an operation here. Only with retries.
+  @failures [:upstream_refused, :attempt_failed]
+  # Every way an attempt closes itself.
+  @closes [:cleaned, :refused | @failures]
+  @failure_points [:reserved, :authorizing, :authorized, :elected]
+
   # In protocol order.
   @steps [:attach, :begin_dispatch, :ready, :transfer, :finish]
 
@@ -92,30 +102,55 @@ defmodule Telelem.HandoffScheduleTest do
     loss_after_terminal: {:primary, :terminal, [{:authority, :kill}, {:requester, :write_ok}]}
   ]
 
+  # The same for the retry properties, on top of the list above.
+  @must_reach_retry [
+    both_sent: {:primary, :authorized, [{:primary, :upstream_refused}]},
+    retried_unsent: {:primary, :reserved, [{:primary, :attempt_failed}]},
+    both_failed: {:backup, :authorized, [{:backup, :attempt_failed}]},
+    failed_after_election: {:primary, :elected, [{:primary, :attempt_failed}]}
+  ]
+
   for {tag, schedule} <- @must_reach do
     test "fixed schedule: #{tag}" do
-      assert unquote(tag) in run_schedule!(unquote(Macro.escape(schedule)))
+      assert unquote(tag) in run_schedule!(unquote(Macro.escape(schedule)), false)
+    end
+  end
+
+  for {tag, schedule} <- @must_reach_retry do
+    test "fixed schedule with retries: #{tag}" do
+      assert unquote(tag) in run_schedule!(unquote(Macro.escape(schedule)), true)
     end
   end
 
   for offset <- 0..2 do
     @tag timeout: 600_000
     property "no generated event order breaks a rule (seed + #{offset})" do
-      seed = ExUnit.configuration()[:seed] + unquote(offset)
-      Process.put(:reached, %{})
-
-      check all schedule <- schedule_gen(), initial_seed: seed, max_runs: schedules() do
-        for tag <- run_schedule!(schedule), do: count(tag)
-      end
-
-      reached = Process.get(:reached)
-
-      if System.get_env("TELELEM_TEST_HANDOFF_SCHEDULES"),
-        do: IO.puts("\nseed #{seed}: #{schedules()} schedules, reached #{inspect(reached)}")
-
-      missing = Keyword.keys(@must_reach) -- Map.keys(reached)
-      assert missing == [], "seed #{seed} never reached #{inspect(missing)}"
+      check_schedules!(unquote(offset), false, @must_reach)
     end
+  end
+
+  for offset <- 3..4 do
+    @tag timeout: 600_000
+    property "no generated event order breaks a rule with retries (seed + #{offset})" do
+      check_schedules!(unquote(offset), true, @must_reach ++ @must_reach_retry)
+    end
+  end
+
+  defp check_schedules!(offset, retry, must_reach) do
+    seed = ExUnit.configuration()[:seed] + offset
+    Process.put(:reached, %{})
+
+    check all schedule <- schedule_gen(retry), initial_seed: seed, max_runs: schedules() do
+      for tag <- run_schedule!(schedule, retry), do: count(tag)
+    end
+
+    reached = Process.get(:reached)
+
+    if System.get_env("TELELEM_TEST_HANDOFF_SCHEDULES"),
+      do: IO.puts("\nseed #{seed}: #{schedules()} schedules, reached #{inspect(reached)}")
+
+    missing = Keyword.keys(must_reach) -- Map.keys(reached)
+    assert missing == [], "seed #{seed} never reached #{inspect(missing)}"
   end
 
   defp schedules do
@@ -132,33 +167,34 @@ defmodule Telelem.HandoffScheduleTest do
 
   # ── generators ──────────────────────────────────────────────────────────
 
-  defp schedule_gen do
+  defp schedule_gen(retry) do
     gen all lane <- member_of(@attempts),
             point <- frequency(for {p, {weight, _, _, _}} <- @points, do: {weight, constant(p)}),
-            events <- list_of(event_gen(lane, point), min_length: 2, max_length: 4) do
+            events <- list_of(event_gen(lane, point, retry), min_length: 2, max_length: 4) do
       {lane, point, events}
     end
   end
 
   # Half the events are the ones that matter at this point, half are any.
-  defp event_gen(lane, point) do
+  defp event_gen(lane, point, retry) do
     {_, _, _, relevant} = @points[point]
+    relevant = if retry and point in @failure_points, do: @failures ++ relevant, else: relevant
 
     likely =
       for ev <- relevant do
         if is_atom(ev), do: {lane, ev}, else: ev
       end
 
-    one_of([member_of(likely), member_of(any_event(lane))])
+    one_of([member_of(likely), member_of(any_event(lane, if(retry, do: @failures, else: [])))])
   end
 
-  defp any_event(lane) do
+  defp any_event(lane, failures) do
     [other] = @attempts -- [lane]
 
     own = [:attach, :begin_dispatch, :ready, :transfer, :finish, :refused, :cleaned, :kill]
 
-    for(op <- own, do: {lane, op}) ++
-      for(op <- [:attach, :begin_dispatch, :refused, :kill], do: {other, op}) ++
+    for(op <- own ++ failures, do: {lane, op}) ++
+      for(op <- [:attach, :begin_dispatch, :refused, :kill] ++ failures, do: {other, op}) ++
       for(op <- [:cancel, :write_ok, :write_error, :kill], do: {:requester, op}) ++
       [{:authority, :run}, {:authority, :kill}, {:clock, :deadline}, {:clock, :register}]
   end
@@ -166,8 +202,8 @@ defmodule Telelem.HandoffScheduleTest do
   # ── one schedule ────────────────────────────────────────────────────────
 
   # Returns the coverage tags it reached; raises if a rule is broken.
-  defp run_schedule!({lane, point, events} = schedule) do
-    c = start!()
+  defp run_schedule!({lane, point, events} = schedule, retry) do
+    c = start!(retry)
 
     try do
       c = c |> bring_to(lane, point) |> race(events) |> drive(@max_steps)
@@ -178,7 +214,7 @@ defmodule Telelem.HandoffScheduleTest do
   end
 
   # One slot, units for two attempts: a wrongly opened backup could dispatch.
-  defp start! do
+  defp start!(retry) do
     inst_id = {:handoff_schedule, System.unique_integer([:positive])}
 
     sup =
@@ -210,6 +246,7 @@ defmodule Telelem.HandoffScheduleTest do
         admission_authority: pids.authority,
         terminal_deadline: deadline,
         coordinator_grant: {:refusal_backup, @units},
+        retry_on: if(retry, do: @failures, else: []),
         terminal_ack: true,
         cleanup_timeout: @far,
         register_timeout: @far
@@ -219,6 +256,7 @@ defmodule Telelem.HandoffScheduleTest do
 
     %{
       h: h,
+      retry: retry,
       inst_id: inst_id,
       inst_tag: inst.tag,
       pids: pids,
@@ -257,6 +295,12 @@ defmodule Telelem.HandoffScheduleTest do
   # ── 1. reach the point ──────────────────────────────────────────────────
 
   defp bring_to(c, :primary, point), do: reach(c, :primary, point)
+
+  # With retries the backup is opened by the failure of a primary that may have sent.
+  defp bring_to(%{retry: true} = c, :backup, point) do
+    {:ok, c} = c |> reach(:primary, :authorized) |> ask(:primary, :upstream_refused)
+    reach(c, :backup, point)
+  end
 
   defp bring_to(c, :backup, point) do
     {:ok, c} = c |> reach(:primary, :reserved) |> ask(:primary, :refused)
@@ -466,6 +510,7 @@ defmodule Telelem.HandoffScheduleTest do
   defp request(_c, _id, :transfer), do: {:transfer, "chunk"}
   defp request(_c, _id, :finish), do: {:finish, :t, @marker, make_ref()}
   defp request(_c, id, :refused), do: {:refused, id}
+  defp request(_c, id, class) when class in @failures, do: {:failed, id, class}
   # The lowest claim: the coordinator must raise it after a permission.
   defp request(_c, id, :cleaned), do: {:cleaned, id, :none}
 
@@ -596,13 +641,20 @@ defmodule Telelem.HandoffScheduleTest do
     accepted? = {:reply, :requester, :write_ok, :ok} in log
 
     [
-      # 1. No double dispatch; a backup only after a proved refusal.
-      {"at most one send permission for the whole request", length(permits) <= 1},
-      {"at most one fallback, only after the primary reported a refusal",
-       fallbacks == 0 or (fallbacks == 1 and {:reply, :primary, :refused, :ok} in log)},
-      {"no fallback once an authorize was asked for the primary",
-       fallbacks == 0 or not List.keymember?(asked, :primary, 0)},
-      {"the backup is permitted only after a fallback", :backup not in permits or fallbacks == 1},
+      # 1. No double dispatch; a backup only after a proved refusal, or with
+      # retries after a failure of the primary.
+      {"at most one send permission per attempt, and without retries one in total",
+       permits == Enum.uniq(permits) and (c.retry or length(permits) <= 1)},
+      {"at most one fallback, only by a report of the primary that allows it",
+       fallbacks == 0 or (fallbacks == 1 and opened_rightly?(c, log, asked))},
+      {"the backup is permitted only after a fallback",
+       :backup not in permits or
+         in_order?(log, [
+           {:requester, {:fallback, :backup}},
+           {:reply, :backup, :begin_dispatch, :ok}
+         ])},
+      {"no fallback and no permission once an attempt was elected",
+       not Enum.any?(Enum.drop_while(log, &(not elected?(&1))), &opening?/1)},
       {"content only from the one elected attempt, which had the permission",
        length(elected) <= 1 and elected -- permits == [] and (elected != [] or not content?)},
 
@@ -611,8 +663,12 @@ defmodule Telelem.HandoffScheduleTest do
       {"an authorize the living authority received for a living attempt stays spent",
        :authority in c.dead or
          Enum.all?(asked, fn {lane, _} -> lane in c.dead or lane in spent end)},
-      {"no cancel, settle or reconcile of a grant asked to be authorized",
-       not Enum.any?(asked, fn {_, gid} -> gid in given_back end)},
+      # The cancel of a retried primary frees its slot; "stays spent" above is
+      # what says that its units are not given back.
+      {"no cancel, settle or reconcile of a grant asked to be authorized, but for a retry",
+       not Enum.any?(asked, fn {lane, gid} ->
+         gid in given_back and not (c.retry and lane == :primary and fallbacks == 1)
+       end)},
       {"a permitted attempt is reported as a possible charge",
        Enum.all?(permits, &(report.attempts[&1].charge == :possible))},
 
@@ -642,6 +698,29 @@ defmodule Telelem.HandoffScheduleTest do
       {"the coordinator stopped normally", List.last(log) == {:exit, :normal}}
     ]
   end
+
+  # The fallback is sent while the report is handled, so that report's reply is the next.
+  # A refused connect needs a primary that never asked to send; an upstream's refusal
+  # needs one that was permitted; another failure must not leave that open.
+  defp opened_rightly?(c, log, asked) do
+    fallback = {:requester, {:fallback, :backup}}
+    asked? = List.keymember?(asked, :primary, 0)
+    permitted? = in_order?(log, [{:reply, :primary, :begin_dispatch, :ok}, fallback])
+
+    log
+    |> Enum.drop_while(&(&1 != fallback))
+    |> Enum.find(&match?({:reply, _, _, _}, &1))
+    |> case do
+      {:reply, :primary, :refused, :ok} -> not asked?
+      {:reply, :primary, :upstream_refused, :ok} -> c.retry and permitted?
+      {:reply, :primary, :attempt_failed, :ok} -> c.retry and (permitted? or not asked?)
+      _ -> false
+    end
+  end
+
+  defp elected?(entry), do: match?({:requester, {:elected, _}}, entry)
+  defp opening?({:requester, {:fallback, _}}), do: true
+  defp opening?(entry), do: match?({:reply, _, :begin_dispatch, :ok}, entry)
 
   defp outcome?(message), do: match?({k, _} when k in [:done, :incomplete, :failed], message)
   defp terminal?(message), do: match?({:terminal, _, _}, message)
@@ -709,6 +788,12 @@ defmodule Telelem.HandoffScheduleTest do
   defp handed?(log), do: Enum.any?(log, &match?({:requester, {:terminal, _, _}}, &1))
   defp asked?(log, kind), do: Enum.any?(log, &match?({:authority, {^kind, _}}, &1))
 
+  # The current attempt's part of the log.
+  defp since_fallback(log) do
+    fallback = {:requester, {:fallback, :backup}}
+    if fallback in log, do: Enum.drop_while(log, &(&1 != fallback)), else: log
+  end
+
   # Events handled completely (the next mark follows) with no outcome yet,
   # although each had to end the request there.
   defp overlooked(%{c: c, before: before} = v) do
@@ -741,7 +826,7 @@ defmodule Telelem.HandoffScheduleTest do
       # An open stream may go on past the deadline until it asks to finish.
       {:clock, :deadline} ->
         asked?(seen, :terminal_request) or
-          not Enum.any?(seen, &match?({:reply, _, :begin_dispatch, :ok}, &1))
+          {:reply, current, :begin_dispatch, :ok} not in seen
 
       {^current, :kill} ->
         open? and current not in c.unwatched
@@ -749,14 +834,15 @@ defmodule Telelem.HandoffScheduleTest do
       {^current, :cleaned} ->
         open?
 
-      {^current, :refused} ->
+      {^current, op} when op in @closes ->
         open? and attached? and current(after_it) == current
 
       {^current, :attach} ->
         late? and not attached?
 
       {^current, :begin_dispatch} ->
-        late? and {:reply, current, :attach, :ok} in seen and not asked?(seen, :authorize)
+        late? and {:reply, current, :attach, :ok} in seen and
+          not asked?(since_fallback(seen), :authorize)
 
       {^current, :finish} ->
         late? and {:requester, {:elected, current}} in seen and
@@ -793,13 +879,13 @@ defmodule Telelem.HandoffScheduleTest do
       {{_, {:winner_down, _}}, {who, :kill}} ->
         who in elected
 
-      {{_, :winner_closed}, {who, op}} when op in [:cleaned, :refused] ->
+      {{_, :winner_closed}, {who, op}} when op in @closes ->
         who in elected
 
       {{_, :no_winner}, {^current, :kill}} ->
         elected == [] and current not in c.unwatched
 
-      {{_, :no_winner}, {^current, op}} when op in [:cleaned, :refused] ->
+      {{_, :no_winner}, {^current, op}} when op in @closes ->
         elected == []
 
       {{_, :no_winner}, {:clock, :register}} ->
@@ -866,6 +952,14 @@ defmodule Telelem.HandoffScheduleTest do
       refusal_race:
         outcome == {:failed, :no_winner} and v.cause == {:primary, :refused} and
           v.permits == [] and List.keymember?(v.asked, :primary, 0),
+      both_sent: match?({:done, _}, outcome) and v.permits == [:primary, :backup],
+      # The primary failed before it could send, and only the backup sent.
+      retried_unsent:
+        match?({:done, _}, outcome) and v.permits == [:backup] and
+          {:reply, :primary, :attempt_failed, :ok} in v.log,
+      both_failed: outcome == {:failed, :no_winner} and v.permits == [:primary, :backup],
+      failed_after_election:
+        match?({_, :winner_closed}, outcome) and elem(v.cause, 1) in @failures,
       loss_after_terminal:
         v.after_loss != [] and Enum.any?(before_loss, &terminal?/1) and
           not Enum.any?(before_loss, &outcome?/1)

@@ -212,9 +212,10 @@ defmodule Telelem.Handoff do
       one slot is enough for both. Another request may take that slot in
       between: the backup's reservation is then refused and the request ends.
     * Any other end of the current attempt before an election (`cleaned/3`,
-      its `:DOWN`, a refused reservation or authorize, the deadline, authority
-      loss, a cancel) ends the request. No backup is opened: a timeout, a TLS
-      failure or a lost process is not a refusal. A refused backup ends it
+      `failed/3` without a retry, its `:DOWN`, a refused reservation or
+      authorize, the deadline, authority loss, a cancel) ends the request. No
+      backup is opened: a timeout, a TLS failure or a lost process is not a
+      refusal. A refused backup ends it
       too; there is no third attempt.
     * The deadline is shared and never extended. A backup nobody attaches is
       ended by it (`:dispatch_deadline`). A `:register_timeout` that fires
@@ -223,6 +224,36 @@ defmodule Telelem.Handoff do
   The coordinator trusts the attempt for one fact only: that the failure was
   a refusal and not another connect failure. That nothing was sent does not
   rest on that claim, as long as attempts send only after `begin_dispatch/3`.
+
+  ## Retry after another failure (opt-in: `retry_on: classes`)
+
+  Off by default, and nothing on the serving path sets it or calls `failed/3` yet.
+  It needs `{:refusal_backup, _}`. The primary may have sent its request by then, so
+  **the upstreams can get the request twice**, once each.
+
+  `failed/3` closes the attempt as `cleaned/3` does. In the same step it opens the
+  backup as an accepted refusal does (`{:fallback, :backup}`), but only if all of
+  this holds:
+
+    1. The caller is the registered attempt, which had not closed.
+    2. Nothing was elected, and there is no outcome, so no cancel.
+    3. The backup was never opened, nor closed by `:register_timeout`. So the
+       reporting attempt is the primary, and opening it uses it up. An election
+       and an outcome close an unopened backup, so one check covers 2 and 3.
+    4. The deadline has not passed, checked after the close and its observer
+       callback.
+    5. The class is in `:retry_on`, and fits what the coordinator permitted:
+       `:upstream_refused` needs the primary's send permission, and
+       `:attempt_failed` a reserved or permitted grant.
+
+  Otherwise the call is only the cleanup, and the request ends as it does without a
+  retry. So a request has at most two send permissions, one per attempt. Every
+  other rule of "Refusal backup" holds, but for this:
+
+    * The cancel of a permitted primary frees its slot only. Its units stay
+      encumbered, so such a request costs two.
+    * Its charge stays `:possible`, and so does the request's exposure, whatever
+      becomes of the backup.
 
   ## Receipts (opt-in: `receipts: [store:, producer:, store_mode:, meta:]`)
 
@@ -262,16 +293,21 @@ defmodule Telelem.Handoff do
   later records declare. Publication is one synchronous ETS insert that never
   waits on the store; its result never changes the request. Events, in
   sequence order (attempt `1` with the primary's deployment, or `2` with the
-  backup's, for `dispatch`, `connect_refused` and `commit`; attempt `0`,
-  deployment `none` for the others):
+  backup's, for `dispatch`, `connect_refused`, `upstream_refused`,
+  `attempt_failed` and `commit`; attempt `0`, deployment `none` for the others):
 
     1. `ingress` (exposure `none`) at start.
     2. `connect_refused` (`none`) at an accepted `refused/2`, at most once per
        attempt and never with that attempt's `dispatch`; recorded before the
        requester learns of the fallback or the outcome.
-    3. `dispatch` (`possible`) immediately after the one permission reply,
-       before any trace or observer work; the deadline check stays right
-       before the reply.
+    3. `dispatch` (`possible`) immediately after an attempt's one permission
+       reply, before any trace or observer work; the deadline check stays right
+       before the reply. With a retry, one of `upstream_refused` (`possible`) and
+       `attempt_failed` (`possible`, or `none` if the primary had no permission)
+       comes after the primary's: recorded only when `failed/3` opens the backup,
+       before the requester learns of it. So the backup's `dispatch` always
+       follows exactly one `connect_refused`, `upstream_refused` or
+       `attempt_failed`, of attempt `1`.
     4. `commit` (`possible`) once, when the stream commits: before the first
        chunk is forwarded, or, for a finish-first commit, after the marker and
        the winner's decision were sent.
@@ -281,7 +317,7 @@ defmodule Telelem.Handoff do
        requester, with that outcome's kind. `done` therefore means only a
        local marker-write acknowledgement processed before the deadline.
 
-  Exposure of `authority_down` and `terminal` is `possible` exactly when the
+  Exposure of `authority_down` and `terminal` is `possible` exactly when a
   dispatch permission was released, else `none`; it is not taken from the
   ledger or from what was published. `connect_refused` is never inferred from
   a cleanup, an exit or a missing dispatch, and usage stays unknown
@@ -388,8 +424,8 @@ defmodule Telelem.Handoff do
 
   ## Messages to the requester (`{:telelem_handoff, handoff_pid, msg}`)
 
-      {:fallback, :backup}                   # refusal backup only: start :backup, once
-      {:permitted, attempt_id}               # coordinator grant only: the send permission is out
+      {:fallback, :backup}                   # refusal backup only (or a retry): start :backup, once
+      {:permitted, attempt_id}               # coordinator grant only: this attempt's send permission is out
       {:elected, attempt_id}                 # informational; write nothing yet
       {:data, chunk}                         # committed semantic bytes, in order
       {:terminal, marker, deadline}          # terminal_ack only: see below
@@ -397,7 +433,8 @@ defmodule Telelem.Handoff do
       {:closed, report}                      # after every attempt is closed
 
   With a coordinator grant, `{:permitted, _}` comes before every outcome of a
-  request whose permission was released, because both come from this process. So an
+  request whose permission was released, because both come from this process. For the
+  same reason the primary's comes before `{:fallback, :backup}`. So an
   outcome without one proves that nothing was sent, as long as attempts send only
   after `begin_dispatch/3`. Two endings prove nothing, because the coordinator may
   have stopped between the permission and the message: a `:DOWN` without an outcome,
@@ -485,6 +522,8 @@ defmodule Telelem.Handoff do
   @tag :telelem_handoff
   @trace_tag :telelem_handoff_trace
   @call_timeout 5_000
+  # The classes of failed/3. Each is also the receipt event it records.
+  @retry_classes [:upstream_refused, :attempt_failed]
   # How long past the shared deadline finish/3 waits for the decision before
   # fencing the coordinator (scheduling slack, not policy).
   @decision_grace 1_000
@@ -548,6 +587,9 @@ defmodule Telelem.Handoff do
       `:terminal_deadline` more than `2^32 - 1 - 1000` ms (4_294_966_295)
       ahead of now stops with `{:bad_option, :terminal_deadline}` before
       any timer is armed; a past one is accepted.
+    * `:retry_on`. Default `[]`. The classes of `failed/3` that open the backup
+      ("Retry after another failure"): any of `:upstream_refused` and
+      `:attempt_failed`. Requires `{:refusal_backup, _}` unless empty.
     * `:receipts`. Default `nil`. `[store:, producer:, store_mode:, meta:]` opts in
       to "Receipts". Requires `:coordinator_grant` and `terminal_ack: true`.
     * `:activation_limit`. Default `nil`. An absolute instant `s` with
@@ -969,6 +1011,23 @@ defmodule Telelem.Handoff do
   """
   def refused(h, id), do: call(h, {:refused, id})
 
+  @doc """
+  Attempt only: it failed before any output, and it has closed its connection. Closes
+  the attempt like `cleaned/3`, instead of it; call one of the three, once. Only the
+  process registered as `id` may call it.
+
+  `class` is what the attempt saw:
+
+    * `:upstream_refused`: the whole answer of an upstream that refused the request;
+    * `:attempt_failed`: any other failure, also one before the send permission.
+
+  If the request's `:retry_on` has the class and the coordinator's own state allows a
+  second attempt, it records the class as a receipt event and opens the backup (see
+  "Retry after another failure"). The caller is not told which: `:ok` means only that
+  the attempt is closed.
+  """
+  def failed(h, id, class) when class in @retry_classes, do: call(h, {:failed, id, class})
+
   defp call(h, msg) do
     GenServer.call(h, msg, @call_timeout)
   catch
@@ -989,6 +1048,7 @@ defmodule Telelem.Handoff do
     deadline = Keyword.get(opts, :terminal_deadline)
     terminal_ack = Keyword.get(opts, :terminal_ack, false) == true
     grant_opt = Keyword.get(opts, :coordinator_grant)
+    retry_on = Keyword.get(opts, :retry_on, [])
     # Parsed once: nil (off), :error, or the checked configuration.
     receipts_cfg =
       case Keyword.get(opts, :receipts) do
@@ -1033,6 +1093,9 @@ defmodule Telelem.Handoff do
 
       not valid_grant_opt?(grant_opt, admission, ids, deadline) ->
         {:stop, {:bad_option, :coordinator_grant}}
+
+      not valid_retry_opt?(retry_on, grant_opt) ->
+        {:stop, {:bad_option, :retry_on}}
 
       grant_opt != nil and not deadline_in_range?(deadline) ->
         # Grant mode: every attempt wait is `deadline + grace`; refuse a
@@ -1111,6 +1174,8 @@ defmodule Telelem.Handoff do
           pending: nil,
           # nil (default) | coordinator-owned admission grant, see new_grant/2
           grant: new_grant(grant_opt, ids),
+          # The classes of failed/3 that open the backup, see retry?/2
+          retry_on: retry_on,
           observer_mon: observer && Process.monitor(observer),
           observer_state: if(observer || Keyword.has_key?(opts, :on_event), do: :up, else: :none),
           on_event: on_event,
@@ -1465,23 +1530,18 @@ defmodule Telelem.Handoff do
   end
 
   def handle_call({:refused, id}, {pid, _}, s) do
-    case owned(s, id, pid) do
-      {:error, _} = e ->
-        {:reply, e, s}
+    attempt_reports(s, id, pid, fn a ->
+      if refusal_proved?(s, id, a), do: accept_refusal(s, id), else: report_closes(s, id)
+    end)
+  end
 
-      {:ok, %{cleanup: c}} when c != nil ->
-        {:reply, {:error, :duplicate}, trace(s, {:duplicate_cleanup, id})}
-
-      {:ok, a} ->
-        Process.demonitor(a.mon, [:flush])
-
-        s =
-          if refusal_proved?(s, id, a),
-            do: accept_refusal(s, id),
-            else: s |> close(id, :ack, :none) |> after_close(id, :winner_closed)
-
-        reply_finalize(:ok, s)
-    end
+  def handle_call({:failed, id, class}, {pid, _}, s) do
+    attempt_reports(s, id, pid, fn _a ->
+      # The close runs the observer callback, which can take any time. So it comes
+      # first, and nothing but the evidence is between the decision and the opening.
+      s = close(s, id, :ack, :none)
+      if retry?(s, class), do: retry(s, id, class), else: after_close(s, id, :winner_closed)
+    end)
   end
 
   def handle_call({:cancel, reason}, {pid, _}, s) do
@@ -1964,11 +2024,19 @@ defmodule Telelem.Handoff do
 
   defp valid_grant_opt?(_, _, _, _), do: false
 
+  defp valid_retry_opt?([], _grant), do: true
+
+  defp valid_retry_opt?(classes, {:refusal_backup, _units}) when is_list(classes),
+    do: classes -- @retry_classes == []
+
+  defp valid_retry_opt?(_, _), do: false
+
   defp new_grant(nil, _ids), do: nil
 
-  # id is the current attempt (the first one; an accepted refusal moves it to
-  # the backup). gid is the private token; req/from the one outstanding request
-  # and the one reply owed for it. Only `phase` is ever shown outside.
+  # id is the current attempt (the first one; an accepted refusal or a retry
+  # moves it to the backup). gid is the private token; req/from the one
+  # outstanding request and the one reply owed for it. Only `phase` is ever
+  # shown outside.
   defp new_grant({_mode, units}, [id | _]),
     do: %{id: id, units: units, phase: :idle, gid: nil, req: nil, from: nil}
 
@@ -2018,7 +2086,7 @@ defmodule Telelem.Handoff do
         end
 
       :authorized ->
-        # At most one permission per request.
+        # At most one permission per attempt.
         {:reply, {:error, :duplicate}, s}
 
       phase when phase in [:reserving, :authorizing] ->
@@ -2072,6 +2140,55 @@ defmodule Telelem.Handoff do
     end
   end
 
+  # ── The attempt's own report of its end (refused/2, failed/3) ────────────
+
+  # Only the registered process, and once: the report closes the attempt.
+  defp attempt_reports(s, id, pid, accept) do
+    case owned(s, id, pid) do
+      {:error, _} = e ->
+        {:reply, e, s}
+
+      {:ok, %{cleanup: c}} when c != nil ->
+        {:reply, {:error, :duplicate}, trace(s, {:duplicate_cleanup, id})}
+
+      {:ok, a} ->
+        Process.demonitor(a.mon, [:flush])
+        reply_finalize(:ok, accept.(a))
+    end
+  end
+
+  defp report_closes(s, id), do: s |> close(id, :ack, :none) |> after_close(id, :winner_closed)
+
+  # ── Retry (see "Retry after another failure" in the moduledoc) ───────────
+
+  # The whole decision about a second send, asked once the reporting attempt is closed.
+  # attempt_reports/4 has already checked that the report comes from the registered
+  # attempt, which had not closed before.
+  defp retry?(s, class) do
+    # In this order: the request allows this class. The one backup is still free. The
+    # claim fits what the coordinator permitted. The deadline has not passed.
+    # An election (the first output), an outcome and so a cancel each close a backup
+    # that nobody attached, so the second check stands for those too.
+    class in s.retry_on and
+      backup_waiting?(s) and
+      permission_fits?(s.grant.phase, class) and
+      not past_deadline?(s)
+  end
+
+  # An upstream can refuse only a request that it may have got. While a request to the
+  # authority is out, no attempt can report: it is waiting for that reply.
+  defp permission_fits?(:authorized, _class), do: true
+  defp permission_fits?(:reserved, class), do: class == :attempt_failed
+  defp permission_fits?(_phase, _class), do: false
+
+  # Evidence first, then the backup, in the step that decided it. No callback runs here.
+  defp retry(s, id, class) do
+    s
+    |> receipt(class)
+    |> trace({:attempt_retried, id, class})
+    |> open_backup()
+  end
+
   # ── Refusal (see "Refusal report" in the moduledoc) ──────────────────────
 
   # The coordinator's own proof that this attempt sent nothing: its grant is
@@ -2094,21 +2211,21 @@ defmodule Telelem.Handoff do
 
     cond do
       # No backup configured, this was the backup, or it is already closed.
-      not backup_waiting?(s, id) -> after_close(s, id, :winner_closed)
+      not backup_waiting?(s) -> after_close(s, id, :winner_closed)
       past_deadline?(s) -> set_outcome(s, ended(s, :dispatch_deadline))
       true -> open_backup(s)
     end
   end
 
-  defp backup_waiting?(s, :primary),
-    do: match?(%{pid: nil, cleanup: nil}, s.attempts[:backup])
-
-  defp backup_waiting?(_s, _id), do: false
+  # Asked only for a report of an attempt that was still open. The backup is opened by
+  # the end of the primary, so then an opened one has attached: it is what reports.
+  defp backup_waiting?(s), do: match?(%{pid: nil, cleanup: nil}, s.attempts[:backup])
 
   # The cancel is sent before the backup can attach, so before its reserve:
-  # one sender, so the authority handles them in that order. Its reply is
-  # abandoned: the grant was never authorized, and if the authority is gone
-  # its :DOWN ends the request.
+  # one sender, so the authority handles them in that order. The ledger refunds
+  # a grant that was never authorized; of an authorized one it frees only the
+  # slot. The reply is abandoned: if the authority is gone its :DOWN ends the
+  # request.
   defp open_backup(%{grant: g} = s) do
     req = Telelem.Admission.Authority.send_cancel(s.authority, g.gid)
     _ = :gen_server.receive_response(req, 0)
@@ -2330,8 +2447,9 @@ defmodule Telelem.Handoff do
     Map.merge(r, %{permitted: false, terminal: false})
   end
 
-  # The permission bit: set when the one dispatch permission is released.
-  # It alone decides exposure of later request-level events.
+  # The permission bit: set when an attempt's dispatch permission is released,
+  # never cleared. It alone decides exposure of later request-level events, and
+  # of the primary's upstream_refused or attempt_failed (it is then the primary's).
   defp receipt_permitted(%{receipts: nil} = s), do: s
   defp receipt_permitted(%{receipts: r} = s), do: %{s | receipts: %{r | permitted: true}}
 
@@ -2361,7 +2479,9 @@ defmodule Telelem.Handoff do
     {tenant, request} = r.writer.key
 
     {attempt, deployment} =
-      if kind in [:dispatch, :connect_refused, :commit], do: receipt_lane(s, r), else: {0, :none}
+      if kind in [:dispatch, :connect_refused, :commit | @retry_classes],
+        do: receipt_lane(s, r),
+        else: {0, :none}
 
     exposure =
       cond do
@@ -2396,7 +2516,7 @@ defmodule Telelem.Handoff do
     trace(%{s | receipts: r}, {:receipt, kind, result})
   end
 
-  # The current attempt: only it can be refused, dispatch or commit.
+  # The current attempt: only it can be refused, fail, dispatch or commit.
   defp receipt_lane(%{grant: %{id: :backup}}, r), do: {2, r.backup_deployment_id}
   defp receipt_lane(_s, r), do: {1, r.deployment_id}
 
@@ -2420,6 +2540,7 @@ defmodule Telelem.Handoff do
     :terminal_written,
     :cleaned,
     :refused,
+    :failed,
     :cancel,
     :status,
     :activate
