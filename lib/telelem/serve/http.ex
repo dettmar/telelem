@@ -442,11 +442,12 @@ defmodule Telelem.Serve.HTTP do
         * `upstream: {:status, n}`: `:upstream_rate_limited` (429) for 429, else
           `:upstream_error` (502). A 401 is not passed on as one: it is about the
           gateway's credential, not the client's. This comes before everything below:
-          the status can be the primary's refusal after a backup that was never sent
+          the status can be the primary's answer after a backup that was never sent
           the request, for whatever reason (`Telelem.Serve.Requester`).
+        * Any other `upstream` is about that same attempt, and also comes first: `:deadline`
+          or `:timeout` is `:gateway_timeout`, and `:other` is `:bad_gateway`.
         * A recorded timeout: `:gateway_timeout`. That is one that the
-          coordinator, the requester or the attempt's owner reported (`upstream:
-          :deadline | :timeout`), or a backup launch that ran out of time
+          coordinator or the requester reported, or a backup launch that ran out of time
           (`{:fallback, :expired | :deadline_exceeded}`).
         * A failed launch of the primary, for whatever reason, is `:unavailable`.
         * Anything else after the start is `:bad_gateway`, also when the attempt's
@@ -1243,13 +1244,12 @@ defmodule Telelem.Serve.HTTP do
   end
 
   # Response codes from the log-safe `why` and the owner's report only.
-  # A status is there only if the answer is about that attempt, whatever ended the request.
+  # The report is there only if the answer is about that attempt, whatever ended the request.
   defp code(_why, {:status, 429}), do: :upstream_rate_limited
   defp code(_why, {:status, _}), do: :upstream_error
 
-  defp code({:outcome, {:failed, :no_winner}}, r) when r in [:deadline, :timeout],
-    do: :gateway_timeout
-
+  defp code(_why, r) when r in [:deadline, :timeout], do: :gateway_timeout
+  defp code(_why, :other), do: :bad_gateway
   defp code(why, _upstream), do: code(why)
 
   defp code({:start, {:ingress, :unauthenticated}}), do: :unauthenticated

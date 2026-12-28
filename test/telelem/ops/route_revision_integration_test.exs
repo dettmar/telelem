@@ -75,6 +75,33 @@ defmodule Telelem.Ops.RouteRevisionIntegrationTest do
              Route.apply(@op, ctx, "chat", 1, "b", d)
   end
 
+  test "read, plan and apply show retry_failures and never change it", %{ctx: ctx, rev1: rev1} do
+    {mod, server} = ctx.store
+    on = rev1 |> Map.from_struct() |> Map.merge(%{route_id: "on", retry_failures: true})
+    :ok = mod.seed(server, "local", Revision.new!(Map.delete(on, :digest)))
+
+    for {route, want} <- [{"chat", false}, {"on", true}] do
+      run = fn verb, fields ->
+        args = [verb, JSON.encode!(Map.put(fields, :route_id, route))]
+        {0, json} = CLI.run(args, @op, ctx)
+        JSON.decode!(json)
+      end
+
+      change = %{expected_rev: 1, preferred: "b"}
+      assert %{"effective_revision" => %{"retry_failures" => ^want}} = run.("read", %{})
+
+      assert %{"proposed" => %{"retry_failures" => ^want}, "plan_digest" => digest} =
+               run.("plan", change)
+
+      assert %{"effective_revision" => %{"rev" => 2, "retry_failures" => ^want}} =
+               run.("apply", Map.put(change, :plan_digest, digest))
+
+      # It is no field of a change.
+      args = ["plan", JSON.encode!(Map.merge(change, %{route_id: route, retry_failures: true}))]
+      assert {2, _} = CLI.run(args, @op, ctx)
+    end
+  end
+
   test "A1 rejections surface as invalid", %{ctx: ctx} do
     assert {:invalid, {:revision, :unknown_deployment}} = Route.plan(@op, ctx, "chat", 1, "c")
 

@@ -228,8 +228,8 @@ defmodule Telelem.Handoff do
   ## Retry after another failure (opt-in: `retry_on: classes`)
 
   Off by default. `Telelem.Serve.Primary` sets it to `[:upstream_refused]` for a plan
-  with a backup, and `Telelem.Wire.Upstream` calls `failed/3` with that class only.
-  Nothing on the serving path uses `:attempt_failed` yet. It needs
+  with a backup, and to both classes if the route's revision has `retry_failures`.
+  `Telelem.Wire.Upstream` calls `failed/3` with either class on every route. It needs
   `{:refusal_backup, _}`. The primary may have sent its request by then, so **the
   upstreams can get the request twice**, once each.
 

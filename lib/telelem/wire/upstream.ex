@@ -86,8 +86,8 @@ defmodule Telelem.Wire.Upstream do
       refusal, a finish reason or usage (`:semantic`). The attempt then becomes
       `ready` and forwards what it holds. Reasoning must count: a model can send
       more of it before its text than `high_water`, and a reader that holds all
-      of that stops reading for good. It opens no way to a second request: a
-      backup needs a refused connect or a complete refusal, and neither has output.
+      of that stops reading for good. After it there is no second request: a
+      backup needs an end without any output.
     * A top-level error event stops reading. If the attempt already holds
       output it is released and the error event is forwarded (the SDK raises
       `APIError`), then it ends `incomplete`. An error before any output
@@ -184,8 +184,7 @@ defmodule Telelem.Wire.Upstream do
     3. Connect and TLS (clamped, see below), then the same check.
        A connect that fails with exactly `:econnrefused` is reported with
        `Handoff.refused/2`; every other connect or TLS failure with
-       `Handoff.cleaned(h, id, :none)`, which never permits a fallback. (After the
-       request was sent, "A refusal" can permit one.)
+       `Handoff.failed(h, id, :attempt_failed)` ("Other failures").
     4. `begin_dispatch(h, id, deadline: d)`. From its `:ok` the attempt's
        claim is `:possible`, whether or not it then sends.
     5. The same check, directly before the one `Mint.HTTP.request/5` call.
@@ -197,7 +196,7 @@ defmodule Telelem.Wire.Upstream do
 
   Every end closes the Mint connection (and so its socket), or gives it to the
   holder ("Kept connections"), before the voluntary `Handoff.cleaned/3` (or
-  `failed/3`, "A refusal"). After
+  `failed/3`, "A refusal" and "Other failures"). After
   the attach, `cleaned/3` is sent only on its `:ok` or `{:cancel, _}`. `attach_grant/3` cancels only a caller it
   registered, so the coordinator then knows this pid. It is never sent
   after an `{:error, _}` attach: a refusal before registration (for example
@@ -314,11 +313,38 @@ defmodule Telelem.Wire.Upstream do
 
   The coordinator decides whether that opens the backup; the attempt is not told and reports
   the same end either way. Only a stream has output, and such an answer is none, so nothing
-  was elected. Every other end, an answer that breaks off included, is `cleaned/3` as before.
+  was elected.
 
   Interim responses do not count, only the final head. On a kept connection, a 429 or 503
   that nobody asked for is taken for the answer ("What this cannot exclude" below), and so
   for a refusal.
+
+  ## Other failures (gated attempts, D-074)
+
+  An attempt that fails in another way before any output closes in the same fast way and
+  calls `Handoff.failed(h, id, :attempt_failed)`. **Only on a route with `retry_failures`
+  does the coordinator open the backup for it** (`Telelem.Serve.Primary`); on any other it is
+  what `cleaned/3` is. The attempt does not know which. `failure/2` decides, from the end alone:
+
+    * a connect that failed in another way than by a refusal, TLS included. Nothing was sent;
+    * a complete answer that is no refusal, with a status that `Telelem.Route.Health` counts
+      as a failure of the deployment: 5xx, 408 or 401. **A 503 with `x-should-retry: false` is
+      one of them**: that header keeps it from being a refusal, and so from the default. The
+      owner of a route with `retry_failures` has accepted a second execution, and the header
+      is about asking this upstream again;
+    * a connection that broke, also a kept one that was dead after the permission;
+    * a stream without output that ends, has an error event or breaks a rule;
+    * a time limit, but not on a long route.
+
+  Everything else is `cleaned/3`: other statuses, a 200 that is no stream among them; an end
+  by the coordinator, the client or the deadline; and an answer over a size limit, because
+  what was too large to look at can have been output.
+
+  Output here is a `:semantic` event, whether or not it was forwarded or even kept. An event
+  that this module cannot read is none, although a model may have written it.
+
+  This is what the switch counts as a failure of the deployment, but for the size and the
+  long route's time limits.
 
   ## Long routes (`long: true`, D-062)
 
@@ -382,8 +408,8 @@ defmodule Telelem.Wire.Upstream do
       no permission asked. The holder closes it and the attempt connects anew.
       Only that new connect can be reported with `Handoff.refused/2`.
     * After that, so also after `begin_dispatch` returned `:ok`: the attempt
-      ends, with the claim `:possible`. No second connection, no retry, no
-      backup. This includes the last look directly before the request: whatever
+      ends, with the claim `:possible`. No second connection here, and a backup
+      only as "Other failures" says. This includes the last look directly before the request: whatever
       the upstream sent by then is not an answer to it.
 
   **What this cannot exclude.** Between that last look and the request's
@@ -433,6 +459,8 @@ defmodule Telelem.Wire.Upstream do
   Not covered by listener-free tests: the streaming checkpoints (they need a
   TLS handshake to reach).
   """
+
+  import Telelem.Route.Health, only: [is_failed_status: 1]
 
   alias Telelem.Handoff
   alias Telelem.Sandbox.{Id, VerifiedTarget}
@@ -784,6 +812,8 @@ defmodule Telelem.Wire.Upstream do
       err_body: "",
       retry_after: nil,
       no_retry: false,
+      # Whether any output was read, forwarded or not.
+      output: false,
       rest: "",
       pending: :queue.new(),
       pending_bytes: 0,
@@ -1064,11 +1094,14 @@ defmodule Telelem.Wire.Upstream do
 
     # No request byte was written: the attempt's own claim is :none. Gated:
     # only the exact refusal is reported as one; the coordinator decides from
-    # its own state whether that proves anything.
+    # its own state whether that proves anything, and whether any other failure
+    # opens the backup.
     _ =
-      if s.gate != nil and class == :refused,
-        do: Handoff.refused(s.h, s.id),
-        else: Handoff.cleaned(s.h, s.id, :none)
+      cond do
+        s.gate == nil -> Handoff.cleaned(s.h, s.id, :none)
+        class == :refused -> Handoff.refused(s.h, s.id)
+        true -> Handoff.failed(s.h, s.id, :attempt_failed)
+      end
 
     reason = if s.gate, do: public_connect_reason(reason), else: reason
     send(s.ctl, {:telelem_wire, self(), s.id, {:connect_failed, class, reason}})
@@ -1299,11 +1332,11 @@ defmodule Telelem.Wire.Upstream do
   defp arrived?(s), do: arrived(s).arrived
 
   # An ordinary close waits until the queue is empty, and then up to 5 s for the upstream to
-  # close too (`:ssl.close/2` with 0 does the same in OTP 28). After a refusal the backup may
+  # close too (`:ssl.close/2` with 0 does the same in OTP 28). After a failure the backup may
   # be waiting for this. After a shutdown both ways the close does not wait.
-  defp close(s, refusal?) do
+  defp close(s, failed?) do
     if unsent?(s), do: :ssl.setopts(s.sock, send_timeout: 1, send_timeout_close: true)
-    if refusal?, do: :ssl.shutdown(s.sock, :read_write)
+    if failed?, do: :ssl.shutdown(s.sock, :read_write)
     Mint.HTTP.close(s.conn)
   end
 
@@ -1422,6 +1455,7 @@ defmodule Telelem.Wire.Upstream do
 
   defp enqueue({kind, ev, finish}, s) do
     s = %{s | stats: %{s.stats | events_in: s.stats.events_in + 1}}
+    s = if kind == :semantic and not s.output, do: %{s | output: true}, else: s
 
     cond do
       s.ended != nil ->
@@ -1822,14 +1856,14 @@ defmodule Telelem.Wire.Upstream do
 
   defp stop(%{gate: g} = s, reason) when g != nil do
     # First: the voluntary acknowledgement follows a transport that is closed or
-    # that the holder owns. After a refusal the coordinator may send the request to
+    # that the holder owns. After a failure the coordinator may send the request to
     # the backup from then on.
-    refusal? = refusal?(s, reason)
-    if s.conn && not given_back?(s, reason), do: close(s, refusal?)
+    failure = failure(reason, s)
+    if s.conn && not given_back?(s, reason), do: close(s, failure != nil)
 
     ack =
-      if refusal?,
-        do: Handoff.failed(s.h, s.id, :upstream_refused),
+      if failure,
+        do: Handoff.failed(s.h, s.id, failure),
         else: Handoff.cleaned(s.h, s.id, claim(s))
 
     report_end(s, reason, ack)
@@ -1855,9 +1889,38 @@ defmodule Telelem.Wire.Upstream do
 
   defp claim(s), do: if(s.dispatched, do: :possible, else: :none)
 
-  # `:upstream_status` is the end only of a complete answer that was no stream.
-  defp refusal?(s, {:upstream_status, code, _body}), do: refused?(code, s.no_retry)
-  defp refusal?(_s, _reason), do: false
+  @failures [
+    :dispatch_error,
+    :upstream_timeout,
+    :upstream_broken,
+    :upstream_error_event,
+    :done_without_finish_reason,
+    :protocol_violation
+  ]
+
+  @doc false
+  # The class of `Handoff.failed/3` for this end of an attempt, or nil if it is none ("A
+  # refusal", "Other failures"). Of the state: `output`, `no_retry` and `long`.
+  def failure(_reason, %{output: true}), do: nil
+
+  # The end only of a complete answer that was no stream.
+  def failure({:upstream_status, code, _body}, s) do
+    cond do
+      refused?(code, s.no_retry) -> :upstream_refused
+      is_failed_status(code) -> :attempt_failed
+      true -> nil
+    end
+  end
+
+  def failure({:upstream_timeout, _ms}, %{long: true}), do: nil
+
+  def failure(reason, _s) when reason in [:upstream_ended_without_done, :no_semantic_content],
+    do: :attempt_failed
+
+  def failure(reason, _s) when is_tuple(reason) and elem(reason, 0) in @failures,
+    do: :attempt_failed
+
+  def failure(_reason, _s), do: nil
 
   @doc false
   # Whether a complete answer with this status is an explicit refusal ("A refusal").

@@ -61,6 +61,11 @@ defmodule Telelem.Ops.FileStore do
         deadline_ms, max_attempts, revision_digest],
        last_plan_digest | null]
 
+  For a revision with `retry_failures: true`, the version is
+  `telelem.ops.file_store/2` and `true` follows the revision digest. Otherwise the
+  record is the one above, byte for byte, so every store from before that field stays
+  valid. A build from before it refuses a `/2` record (`{:main, :version}`).
+
   A read accepts a file only if the checksum matches, the payload is exactly
   the canonical encoding of what it decodes to, the bound tenant and route
   match (outer and inner route ID), `Telelem.Route.Revision.new/1` accepts the
@@ -104,7 +109,7 @@ defmodule Telelem.Ops.FileStore do
   :expected_not_current}}`. The new revision must be accepted by
   `Revision.new/1` with its own digest, have `rev` = current + 1 and the same
   `route_id`, `deployments` (order included), `fallback_on_refusal`,
-  `deadline_ms` and `max_attempts`; re-preferring the current deployment is a
+  `deadline_ms`, `max_attempts` and `retry_failures`; re-preferring the current deployment is a
   valid successor. The plan digest must equal the recomputed one, and the
   encoded record must pass the pre-staging check (`:too_large`,
   `:not_decodable`; see *Record schema*). A refused
@@ -166,12 +171,20 @@ defmodule Telelem.Ops.FileStore do
   alias Telelem.Route.Revision
 
   @version "telelem.ops.file_store/1"
+  @version_retry "telelem.ops.file_store/2"
   @main "route.rec"
   @temp "route.rec.tmp"
   @max_bytes 1024
   @file_mode 0o600
   @group_other_write 0o022
-  @fixed [:route_id, :deployments, :fallback_on_refusal, :deadline_ms, :max_attempts]
+  @fixed [
+    :route_id,
+    :deployments,
+    :fallback_on_refusal,
+    :deadline_ms,
+    :max_attempts,
+    :retry_failures
+  ]
 
   @type barrier_stage ::
           :provision_synced | :provision_renamed | :open_validated | :cas_synced | :cas_renamed
@@ -182,7 +195,7 @@ defmodule Telelem.Ops.FileStore do
           | {:route_id, String.t()}
           | {:barrier, (barrier_stage() -> any())}
 
-  @doc "Record format version (first element of the payload)."
+  @doc "Record format version (first element of the payload) without `retry_failures`."
   def version, do: @version
   @doc "Committed record file name inside the store directory."
   def main_name, do: @main
@@ -197,23 +210,21 @@ defmodule Telelem.Ops.FileStore do
   """
   @spec encode(String.t(), Revision.t(), String.t() | nil) :: binary()
   def encode(tenant_id, %Revision{} = r, last_plan_digest) do
+    {version, retry} = if r.retry_failures, do: {@version_retry, [true]}, else: {@version, []}
+
+    fields = [
+      r.route_id,
+      r.rev,
+      r.deployments,
+      r.preferred,
+      r.fallback_on_refusal,
+      r.deadline_ms,
+      r.max_attempts,
+      r.digest
+    ]
+
     payload =
-      JSON.encode!([
-        @version,
-        tenant_id,
-        r.route_id,
-        [
-          r.route_id,
-          r.rev,
-          r.deployments,
-          r.preferred,
-          r.fallback_on_refusal,
-          r.deadline_ms,
-          r.max_attempts,
-          r.digest
-        ],
-        last_plan_digest
-      ])
+      JSON.encode!([version, tenant_id, r.route_id, fields ++ retry, last_plan_digest])
 
     payload <> "\n" <> sha256(payload) <> "\n"
   end
@@ -719,7 +730,22 @@ defmodule Telelem.Ops.FileStore do
     end
   end
 
-  defp shape([@version, tenant, route, [inner, rev, deps, pref, fb, dl, ma, dig], last], t, r) do
+  defp shape([@version, tenant, route, fields, last], t, r) when length(fields) == 8,
+    do: shape(tenant, route, fields, false, last, t, r)
+
+  defp shape([@version_retry, tenant, route, fields, last], t, r) when length(fields) == 9 do
+    {fields, [retry]} = Enum.split(fields, 8)
+    if retry == true, do: shape(tenant, route, fields, true, last, t, r), else: schema()
+  end
+
+  defp shape([v | _], _, _) when v not in [@version, @version_retry],
+    do: {:error, {:main, :version}}
+
+  defp shape(_, _, _), do: schema()
+
+  defp schema, do: {:error, {:main, :schema}}
+
+  defp shape(tenant, route, [inner, rev, deps, pref, fb, dl, ma, dig], retry, last, t, r) do
     cond do
       tenant != t ->
         {:error, {:main, :wrong_tenant}}
@@ -737,13 +763,11 @@ defmodule Telelem.Ops.FileStore do
            fallback_on_refusal: fb,
            deadline_ms: dl,
            max_attempts: ma,
+           retry_failures: retry,
            digest: dig
          }, last}
     end
   end
-
-  defp shape([v | _], _, _) when v != @version, do: {:error, {:main, :version}}
-  defp shape(_, _, _), do: {:error, {:main, :schema}}
 
   defp last_plan(_tenant, _route, %Revision{rev: 1}, nil), do: :ok
 

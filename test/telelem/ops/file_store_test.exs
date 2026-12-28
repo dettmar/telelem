@@ -205,6 +205,51 @@ defmodule Telelem.Ops.FileStoreTest do
       assert byte_size(File.read!(main(dir))) <= FileStore.max_bytes()
     end
 
+    test "retry_failures: its own record version, kept over a change and a restart", %{tmp: tmp} do
+      dir = Path.join(tmp, "retry")
+      File.mkdir!(dir)
+      File.chmod!(dir, 0o700)
+      on = rev1(retry_failures: true)
+      :ok = FileStore.provision(dir, "local", on)
+      [payload | _] = String.split(File.read!(main(dir)), "\n")
+
+      assert payload ==
+               ~s(["telelem.ops.file_store/2","local","chat",["chat",1,["a","b"],"a",true,5000,2,"#{on.digest}",true],null])
+
+      name = open!(dir)
+
+      assert {{:ok, %{effective_revision: %{rev: 2, retry_failures: true} = r2}}, d} =
+               plan_apply(name, 1, "b")
+
+      # No successor can turn it off.
+      off = rev1(rev: 3, preferred: "b")
+      expected = %{rev: 2, digest: r2.digest}
+
+      assert {:error, {:rejected, :retry_failures}} =
+               FileStore.compare_and_write(name, "local", "chat", expected, off, d)
+
+      :ok = FileStore.stop(name)
+      name = open!(dir)
+
+      assert {:ok, %{effective_revision: ^r2, last_plan_digest: ^d}} =
+               Route.read(@op, ctx(name), "chat")
+
+      :ok = FileStore.stop(name)
+
+      # The flag is only ever `true` there, and only in that version.
+      for change <- [
+            &String.replace(&1, ~s(",true],"), ~s(",false],")),
+            &String.replace(&1, ~s(",true],"), ~s("],")),
+            &String.replace(&1, "file_store/2", "file_store/1")
+          ] do
+        good = File.read!(main(dir))
+        resum(dir, change)
+        assert File.read!(main(dir)) != good
+        assert {:error, {:main, :schema}} = open(dir)
+        File.write!(main(dir), good)
+      end
+    end
+
     test "tenant and route are bound; others look absent", %{dir: dir, rev1: rev1} do
       name = open!(dir)
       assert :not_found = FileStore.fetch(name, "other", "chat")
@@ -551,7 +596,7 @@ defmodule Telelem.Ops.FileStoreTest do
   ## Pre-staging check: canonical size bound and read round trip
   #
   # Every ID at its 64-byte maximum. A decodable rev 1 record is at most 892
-  # bytes, so neither provisioning nor the rev 1 -> 2 switch from `null` to a
+  # bytes, 897 with `retry_failures`, so neither provisioning nor the rev 1 -> 2 switch from `null` to a
   # plan digest can reach the bound with a decodable record; near-limit cases
   # come from `rev` growing a digit (10^k - 1 -> 10^k), with `deadline_ms`
   # digits as filler. JSON integers decode up to 310 digits.
@@ -749,8 +794,10 @@ defmodule Telelem.Ops.FileStoreTest do
         {fn -> resum(dir, &String.replace(&1, "5000", "5001")) end, {:main, :revision}},
         {fn -> resum(dir, &String.replace(&1, ~s(["a","b"]), ~s(["b","a"]))) end,
          {:main, :revision}},
-        {fn -> resum(dir, &String.replace(&1, "file_store/1", "file_store/2")) end,
+        {fn -> resum(dir, &String.replace(&1, "file_store/1", "file_store/3")) end,
          {:main, :version}},
+        {fn -> resum(dir, &String.replace(&1, "file_store/1", "file_store/2")) end,
+         {:main, :schema}},
         {fn -> resum(dir, &String.replace(&1, ",null]", "]")) end, {:main, :schema}},
         {fn -> resum(dir, &String.replace(&1, "5000", "5000.0")) end, {:main, :revision}},
         {fn -> resum(dir, &String.replace(&1, ~s("local"), ~s("\\u006cocal"))) end,
@@ -847,6 +894,7 @@ defmodule Telelem.Ops.FileStoreTest do
             {expected, rev1(rev: 3, preferred: "b"), d, :rev},
             {expected, rev1(rev: 1, preferred: "b"), d, :rev},
             {expected, rev1(rev: 2, preferred: "b", max_attempts: 1), d, :max_attempts},
+            {expected, rev1(rev: 2, preferred: "b", retry_failures: true), d, :retry_failures},
             {expected, r2, String.duplicate("0", 64), :plan_digest},
             {expected, r2, "short", :plan_digest},
             {expected, Map.put(Map.from_struct(r2), :extra, 1), d, {:invalid, :extra}},

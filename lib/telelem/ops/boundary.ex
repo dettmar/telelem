@@ -16,7 +16,7 @@ defmodule Telelem.Ops.Revisions do
 
   A revision is any map (or struct) carrying the §1 fields: `route_id`, `rev`,
   `deployments`, `preferred`, `fallback_on_refusal`, `deadline_ms`,
-  `max_attempts`, `digest`.
+  `max_attempts`, `digest`. `retry_failures` (a boolean) means `false` if absent.
   """
 
   @type revision :: %{
@@ -28,6 +28,7 @@ defmodule Telelem.Ops.Revisions do
           required(:deadline_ms) => pos_integer(),
           required(:max_attempts) => 1 | 2,
           required(:digest) => String.t(),
+          optional(:retry_failures) => boolean(),
           optional(atom()) => term()
         }
 

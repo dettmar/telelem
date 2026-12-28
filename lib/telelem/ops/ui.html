@@ -34,6 +34,7 @@ dd { margin: 0; font-family: monospace; overflow-wrap: anywhere; }
 <dt>Fallback on refusal</dt><dd id="fallback"></dd>
 <dt>Deadline (ms)</dt><dd id="deadline"></dd>
 <dt>Attempts at most</dt><dd id="attempts"></dd>
+<dt>Retry other failures (can send a request twice)</dt><dd id="retry"></dd>
 </dl>
 <label>Prefer <select id="preferred" autocomplete="off"></select></label>
 <button id="plan" type="button">Plan</button>
@@ -120,6 +121,7 @@ dd { margin: 0; font-family: monospace; overflow-wrap: anywhere; }
     put("fallback", route.fallback_on_refusal);
     put("deadline", route.deadline_ms);
     put("attempts", route.max_attempts);
+    put("retry", route.retry_failures);
     at("preferred").replaceChildren(
       ...route.deployments.map((id) => new Option(id, id, false, id === route.preferred))
     );

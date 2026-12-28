@@ -865,6 +865,7 @@ defmodule Telelem.Ops.StoreFaultTest do
         {:ok, %{good | revision: %{rev | deployments: ["a" | "b"]}}},
         {:ok, %{good | revision: %{rev | preferred: @secret <> " "}}},
         {:ok, %{good | revision: %{rev | max_attempts: 3}}},
+        {:ok, %{good | revision: Map.put(rev, :retry_failures, "true")}},
         {:ok, %{good | revision: %{rev | digest: String.upcase(rev.digest)}}},
         {:ok, %{good | revision: Map.delete(rev, :fallback_on_refusal)}}
       ]

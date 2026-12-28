@@ -5,7 +5,7 @@ scripts/route-store/provision --store HOST_DIR --tenant local --route chat \
     --deployments a,b --preferred a --fallback-on-refusal true --deadline-ms 5000 --max-attempts 2
 ```
 
-This creates revision 1 of one route in an empty store. The built gateway (`scripts/route-store/boot-artifact`) opens the store; it never creates a route. `scripts/telelem up --sandbox` runs both, and makes new boot inputs with `boot_fixture.exs` from this directory for each start ([sandbox run guide](../../../docs/sandbox.md)). The header of `scripts/route-store/launch` has every option and check of both commands, and manual recovery.
+This creates revision 1 of one route in an empty store. `--retry-failures true` is optional and cannot be changed later: **it lets the gateway send one request to both deployments after most failures, so that it can be billed or executed twice** (`docs/m2a-contracts.md` §2, "Retry after other failures"). The built gateway (`scripts/route-store/boot-artifact`) opens the store; it never creates a route. `scripts/telelem up --sandbox` runs both, and makes new boot inputs with `boot_fixture.exs` from this directory for each start ([sandbox run guide](../../../docs/sandbox.md)). The header of `scripts/route-store/launch` has every option and check of both commands, and manual recovery.
 
 `integration/sdk/run` checks all of it on the built gateway: `integration/sdk/lifecycle.py` provisions, starts, changes, stops, restarts and kills it, and tries every kind of refused start.
 

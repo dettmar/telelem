@@ -3,8 +3,8 @@ for f <- ~w(store_lock boot_check foreground),
 
 defmodule RouteStore.RefusalRetryTest do
   @moduledoc """
-  The one try at the backup after an upstream's explicit 429 or 503 (D-074, D-075), in the
-  shipped `RouteStore.Foreground.Composition`, end to end over real TLS on loopback:
+  The one try at the backup after an upstream's explicit 429 or 503, and on a route with
+  `retry_failures` after any other failure before output (D-074, D-075), in the shipped `RouteStore.Foreground.Composition`, end to end over real TLS on loopback:
 
       raw TLS client --> Bandit with the `ListenerSpec` policy --> the composition's own
       HTTP options --> guarded attempt --> scripted TLS upstreams "a" (preferred) and "b"
@@ -33,7 +33,7 @@ defmodule RouteStore.RefusalRetryTest do
   alias Telelem.Ops.FileStore
   alias Telelem.Route.{Health, Revision}
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{HTTP, ListenerSpec}
+  alias Telelem.Serve.{HTTP, ListenerSpec, Requester}
   alias Telelem.Test.Serve.{RawClient, SwitchLog}
   alias Telelem.Test.Wire.Peer
   alias Telelem.Wire.Upstream
@@ -55,80 +55,124 @@ defmodule RouteStore.RefusalRetryTest do
 
   # ── which answers get the one try ───────────────────────────────────────
 
-  # name, what "a" does, whether the backup gets the request, and else the client's status.
+  # name, what "a" does, which routes send the request to the backup then, and else the
+  # client's status. `:all`; `:opt_in`, only one with `retry_failures`; or `:none`.
   # Written out, and not asked of the code.
   defp faults do
     [
-      {"429", [answer(429, @json)], true, 429},
-      {"429, no body", [answer(429, "")], true, 429},
-      {"429 marked false", [answer(429, @json, "x-should-retry: false\r\n")], true, 429},
-      {"503, JSON", [answer(503, @json)], true, 502},
-      {"503, a proxy's text", [answer(503, @envoy, "content-type: text/plain\r\n")], true, 502},
-      {"503, HTML", [answer(503, "<html>busy</html>")], true, 502},
-      {"503, broken JSON", [answer(503, ~s({"error":))], true, 502},
-      {"503, no body", [answer(503, "")], true, 502},
-      {"503 marked true", [answer(503, @json, "x-should-retry: true\r\n")], true, 502},
-      {"503, an event stream", [answer(503, "x", "content-type: text/event-stream\r\n")], true,
+      {"429", [answer(429, @json)], :all, 429},
+      {"429, no body", [answer(429, "")], :all, 429},
+      {"429 marked false", [answer(429, @json, "x-should-retry: false\r\n")], :all, 429},
+      {"503, JSON", [answer(503, @json)], :all, 502},
+      {"503, a proxy's text", [answer(503, @envoy, "content-type: text/plain\r\n")], :all, 502},
+      {"503, HTML", [answer(503, "<html>busy</html>")], :all, 502},
+      {"503, broken JSON", [answer(503, ~s({"error":))], :all, 502},
+      {"503, no body", [answer(503, "")], :all, 502},
+      {"503 marked true", [answer(503, @json, "x-should-retry: true\r\n")], :all, 502},
+      {"503, an event stream", [answer(503, "x", "content-type: text/event-stream\r\n")], :all,
        502},
       {"503, chunked", ["HTTP/1.1 503 Busy\r\ntransfer-encoding: chunked\r\n\r\n", "0\r\n\r\n"],
-       true, 502},
-      {"503 that ends with the connection", ["HTTP/1.1 503 Busy\r\n\r\nbusy", :close], true, 502},
+       :all, 502},
+      {"503 that ends with the connection", ["HTTP/1.1 503 Busy\r\n\r\nbusy", :close], :all, 502},
       {"503 after a 1xx",
-       ["HTTP/1.1 103 Early\r\nx-should-retry: false\r\n\r\n" <> answer(503, @json)], true, 502},
-      {"503 marked false", [answer(503, @json, "x-should-retry: false\r\n")], false, 502},
-      {"503 marked False", [answer(503, @envoy, "X-Should-Retry:  False \r\n")], false, 502},
+       ["HTTP/1.1 103 Early\r\nx-should-retry: false\r\n\r\n" <> answer(503, @json)], :all, 502},
+      {"503 marked false", [answer(503, @json, "x-should-retry: false\r\n")], :opt_in, 502},
+      {"503 marked False", [answer(503, @envoy, "X-Should-Retry:  False \r\n")], :opt_in, 502},
       {"503 marked twice",
-       [answer(503, @json, "x-should-retry: true\r\nx-should-retry: false\r\n")], false, 502},
+       [answer(503, @json, "x-should-retry: true\r\nx-should-retry: false\r\n")], :opt_in, 502},
       # Incomplete, so not known to be a refusal.
-      {"429 that breaks off", ["HTTP/1.1 429 Slow\r\ncontent-length: 9\r\n\r\n{", :close], false,
-       502},
-      {"503 that breaks off", ["HTTP/1.1 503 Busy\r\ncontent-length: 9\r\n\r\n{", :close], false,
-       502},
-      {"503 without an end to its head", ["HTTP/1.1 503 Busy\r\n", :close], false, 502},
-      {"500", [answer(500, @json)], false, 502},
-      {"502", [answer(502, @envoy)], false, 502},
-      {"504", [answer(504, @json)], false, 502},
-      {"529", [answer(529, @json)], false, 502},
-      {"408", [answer(408, @json)], false, 502},
-      {"401", [answer(401, @json)], false, 502},
-      {"400", [answer(400, @json)], false, 502},
-      {"a 200 that is no stream", [answer(200, @json)], false, 502},
-      {"a close and no answer", [:close], false, 502},
-      {"no HTTP", ["busy\r\n\r\n", :close], false, 502},
+      {"429 that breaks off", ["HTTP/1.1 429 Slow\r\ncontent-length: 9\r\n\r\n{", :close],
+       :opt_in, 502},
+      {"503 that breaks off", ["HTTP/1.1 503 Busy\r\ncontent-length: 9\r\n\r\n{", :close],
+       :opt_in, 502},
+      {"503 without an end to its head", ["HTTP/1.1 503 Busy\r\n", :close], :opt_in, 502},
+      {"500", [answer(500, @json)], :opt_in, 502},
+      {"500 marked false", [answer(500, @json, "x-should-retry: false\r\n")], :opt_in, 502},
+      {"502", [answer(502, @envoy)], :opt_in, 502},
+      {"504", [answer(504, @json)], :opt_in, 502},
+      {"529", [answer(529, @json)], :opt_in, 502},
+      {"408", [answer(408, @json)], :opt_in, 502},
+      {"401", [answer(401, @json)], :opt_in, 502},
+      # The request itself is the problem.
+      {"400", [answer(400, @json)], :none, 502},
+      {"403", [answer(403, @json)], :none, 502},
+      {"404", [answer(404, @json)], :none, 502},
+      {"413", [answer(413, @json)], :none, 502},
+      {"422", [answer(422, @json)], :none, 502},
+      # A whole answer to a request that did not ask for a stream.
+      {"a 200 that is no stream", [answer(200, @json)], :none, 502},
+      {"a close and no answer", [:close], :opt_in, 502},
+      {"no HTTP", ["busy\r\n\r\n", :close], :opt_in, 502},
+      {"a stream with a length", [answer(200, event("x"), "content-type: text/event-stream\r\n")],
+       :opt_in, 502},
       # The status is 200 by then: what an upstream says later is no refusal.
       {"a stream with only an error event", [@stream, chunk("data: " <> @json <> "\n\n"), @last],
-       false, 502},
-      {"a cut after the first output", [@stream, chunk(event("x")), :close], false, :cut}
+       :opt_in, 502},
+      {"a cut after a role", [@stream, chunk(role()), :close], :opt_in, 502},
+      {"a whole stream without output", [@stream, chunk(role() <> "data: [DONE]\n\n"), @last],
+       :opt_in, 502},
+      {"an event that cannot be read", [@stream, chunk("data: {\n\n"), @last], :opt_in, 502},
+      # Never after output, whether or not the client got it.
+      {"a cut after the first output", [@stream, chunk(event("x")), :close], :none, :cut},
+      {"a cut after reasoning", [@stream, chunk(sse(%{"reasoning" => "x"}, nil)), :close], :none,
+       :cut},
+      {"an error event after output",
+       [@stream, chunk(event("x") <> "data: " <> @json <> "\n\n"), @last], :none, :cut},
+      {"output behind an event that cannot be read",
+       [@stream, chunk("data: {\n\n" <> event("x")), @last], :none, 502},
+      # Too large to look at, so it can have been output.
+      {"an event that is too large",
+       [@stream, chunk(event(String.duplicate("x", 70_000))), @last], :none, 502}
     ]
   end
 
-  test "each fault of the preferred deployment: the backup gets the request once after a complete 429 or 503, else never",
-       ctx do
-    g = gateway!(ctx)
+  # On which event the backup is opened, if it is.
+  defp opens(:all, _retry?), do: "upstream_refused"
+  defp opens(:opt_in, true), do: "attempt_failed"
+  defp opens(_when, _retry?), do: nil
 
-    for {name, steps, retried?, status} <- faults() do
-      home!(g)
-      set(g, a: steps, b: whole())
-      r = ask!(g)
-      want = if retried?, do: {200, ["a", "b"]}, else: {status, ["a"]}
-      assert {name, {r.status, r.lanes}} == {name, want}
-      assert {name, "upstream_refused" in kinds(r)} == {name, retried?}
-      refute r.raw =~ "UPSTREAM-MARKER"
+  for {name, retry?} <- [
+        {"the backup gets the request once after a complete 429 or 503, else never", false},
+        {"with retry_failures: the backup gets it once after every failure without output", true}
+      ] do
+    @retry retry?
+    test "each fault of the preferred deployment: #{name}", ctx do
+      g = gateway!(ctx, retry: @retry)
+
+      for {name, steps, on, status} <- faults() do
+        home!(g)
+        set(g, a: steps, b: whole())
+        r = ask!(g)
+        event = opens(on, @retry)
+        want = if event, do: {200, ["a", "b"]}, else: {status, ["a"]}
+        assert {name, {r.status, r.lanes}} == {name, want}
+        assert {name, Enum.filter(kinds(r), &(&1 in @opened))} == {name, List.wrap(event)}
+        # Two lanes: the backup's whole answer, and nothing of the first one.
+        if event, do: assert({name, r.raw =~ "answer", r.no_retry} == {name, true, []})
+        if name != "an error event after output", do: refute(r.raw =~ "UPSTREAM-MARKER")
+      end
+
+      stopped!(g)
     end
-
-    stopped!(g)
   end
 
-  test "the same faults with one attempt, or with traffic on the backup: one arrival each, always",
-       ctx do
-    for {opts, state, lane} <- [{[attempts: 1], &home!/1, "a"}, {[], &away!/1, "b"}] do
-      g = gateway!(ctx, opts)
+  # One test each, so that none comes near ExUnit's limit on a slow machine.
+  for {name, opts, state, lane} <- [
+        {"with one attempt", [attempts: 1], :home, "a"},
+        {"with traffic on the backup", [], :away, "b"},
+        {"with traffic on the backup and retry_failures", [retry: true], :away, "b"}
+      ] do
+    @opts opts
+    @state state
+    @lane lane
+    test "the same faults #{name}: one arrival each, always", ctx do
+      g = gateway!(ctx, @opts)
 
       for {name, steps, _, status} <- faults() do
-        state.(g)
+        if @state == :home, do: home!(g), else: away!(g)
         set(g, a: steps, b: steps)
         r = ask!(g)
-        assert {name, r.status, r.lanes} == {name, status, [lane]}
+        assert {name, r.status, r.lanes} == {name, status, [@lane]}
         # As without a retry: a 429 is the client's to repeat.
         assert {name, r.no_retry} == {name, if(status in [429, :cut], do: [], else: ["false"])}
       end
@@ -137,28 +181,103 @@ defmodule RouteStore.RefusalRetryTest do
     end
   end
 
-  test "both deployments fail in every way: never a third send, and the second fault is not retried",
-       ctx do
-    g = gateway!(ctx)
+  for {name, retry?, first} <- [
+        {"after a 429", false, 429},
+        {"after a 503", false, 503},
+        {"with retry_failures, after a close", true, :close},
+        {"with retry_failures, the same fault twice", true, :same}
+      ] do
+    @retry retry?
+    @first first
+    test "both deployments fail in every way, #{name}: never a third send", ctx do
+      g = gateway!(ctx, retry: @retry)
 
-    for {name, steps, _, _} <- faults(), first <- [429, 503] do
-      home!(g)
-      set(g, a: [answer(first, @json)], b: steps)
-      r = ask!(g)
-      assert {name, r.lanes} == {name, ["a", "b"]}
-      assert {name, Enum.count(kinds(r), &(&1 in @opened))} == {name, 1}
-      # Two sends: no answer leaves another round to the SDK.
-      if r.status != :cut, do: assert({name, r.no_retry} == {name, ["false"]})
+      for {name, steps, on, _} <- faults(), @first != :same or on != :none do
+        home!(g)
+
+        first =
+          case @first do
+            :close -> [:close]
+            :same -> steps
+            status -> [answer(status, @json)]
+          end
+
+        twice!(g, name, first, steps)
+      end
+
+      stopped!(g)
     end
-
-    stopped!(g)
   end
 
-  test "every refusal is a failure of the deployment for the switch too" do
-    for status <- 100..599, marked? <- [false, true], Upstream.refused?(status, marked?) do
-      assert Health.verdict({:failed, :no_winner}, {:status, status}, 0, 1) == :failed
-      assert status in [429, 503]
+  defp twice!(g, name, first, second) do
+    set(g, a: first, b: second)
+    r = ask!(g)
+    assert {name, r.lanes} == {name, ["a", "b"]}
+    assert {name, Enum.count(kinds(r), &(&1 in @opened))} == {name, 1}
+    # Two sends: no answer leaves another round to the SDK.
+    if r.status != :cut, do: assert({name, r.no_retry} == {name, ["false"]})
+  end
+
+  # The one list of what is retried, against what the switch counts as a failure.
+  test "what is retried is what the switch counts as a failure of the deployment, but for size and long routes" do
+    state = %{output: false, no_retry: false, long: false}
+
+    counted? = fn reason ->
+      upstream = Requester.owner_end({:ended, Upstream.public_reason(reason), %{}})
+      Health.verdict({:failed, :no_winner}, upstream, 0, 1) == :failed
     end
+
+    for status <- 100..599, marked? <- [false, true] do
+      reason = {:upstream_status, status, ""}
+      class = Upstream.failure(reason, %{state | no_retry: marked?})
+      assert {status, class != nil} == {status, counted?.(reason)}
+      refused? = status == 429 or (status == 503 and not marked?)
+      assert {status, marked?, class == :upstream_refused} == {status, marked?, refused?}
+    end
+
+    others = [
+      {:dispatch_error, :kept_connection},
+      {:upstream_timeout, 1},
+      {:upstream_broken, :closed, %{done_held: false}},
+      {:upstream_error_event, "x"},
+      {:done_without_finish_reason, :no_finish},
+      {:protocol_violation, {:unsupported, 1}},
+      :upstream_ended_without_done,
+      :no_semantic_content
+    ]
+
+    for reason <- others do
+      assert {reason, Upstream.failure(reason, state)} == {reason, :attempt_failed}
+      assert {reason, counted?.(reason)} == {reason, true}
+      assert {reason, Upstream.failure(reason, %{state | output: true})} == {reason, nil}
+      long = if match?({:upstream_timeout, _}, reason), do: nil, else: :attempt_failed
+      assert {reason, Upstream.failure(reason, %{state | long: true})} == {reason, long}
+    end
+
+    # The size limits are the one other exception.
+    for kind <- [:max_event, :hard_cap] do
+      assert Upstream.failure({:overflow, {kind, 1}}, state) == nil
+      assert counted?.({:overflow, {kind, 1}})
+    end
+
+    # Ends by the gateway itself, the client or the deadline.
+    for reason <- [
+          :finished,
+          :deadline,
+          :guard_stop,
+          :finish_unconfirmed,
+          {:cancelled, :deadline},
+          {:handoff_down, :killed},
+          {:stopped, :after_connect, :deadline},
+          {:attach, :cancel, :admission_refused},
+          {:dispatch_refused, :closed},
+          {:cancelled_before_dispatch, :closed},
+          {:lost, :closed},
+          {:ready_error, :timeout},
+          {:transfer_refused, :closed},
+          {:finish_refused, :closed}
+        ],
+        do: assert({reason, Upstream.failure(reason, state)} == {reason, nil})
   end
 
   test "control: the count does see a second arrival at the same deployment", ctx do
@@ -232,10 +351,94 @@ defmodule RouteStore.RefusalRetryTest do
     stopped!(g)
   end
 
+  # ── retry_failures: time, failed connects and the switch ────────────────
+
+  test "with retry_failures, a silent upstream: the backup after response_timeout_ms, once; without, a 504",
+       ctx do
+    for retry? <- [true, false] do
+      g = gateway!(ctx, retry: retry?, limits: %{response_timeout_ms: 300})
+      # It never answers a close either, for which an ordinary one waits 5 s.
+      {ms, r} = timed(fn -> ask!(g, a: [:freeze], b: whole()) end)
+
+      if retry? do
+        assert {r.status, r.lanes} == {200, ["a", "b"]}
+        assert kinds(r) == ~w(ingress dispatch attempt_failed dispatch commit terminal)
+        assert {"attempt_failed", 1, "a", "none", "possible"} in r.events
+        assert ms in 300..4_500
+      else
+        assert {r.status, r.lanes, r.no_retry} == {504, ["a"], ["false"]}
+        assert kinds(r) == ~w(ingress dispatch terminal)
+      end
+
+      stopped!(g)
+    end
+  end
+
+  test "with retry_failures: no second send once the deadline has passed", ctx do
+    g = gateway!(ctx, retry: true, deadline_ms: 1_000)
+    r = ask!(g, a: [], b: whole())
+    assert r.status in [502, 504]
+    assert {r.lanes, r.no_retry} == {["a"], ["false"]}
+    refute "attempt_failed" in kinds(r)
+    stopped!(g)
+  end
+
+  for {name, lane} <- [{"TLS fails", :untrusted}, {"TLS never answers", :mute}] do
+    @lane lane
+    test "a connect that is not refused, #{name}: the backup only with retry_failures, and nothing went to the first",
+         ctx do
+      for retry? <- [true, false] do
+        g = gateway!(ctx, a: @lane, retry: retry?, limits: %{connect_timeout_ms: 300})
+        r = ask!(g, b: whole())
+
+        if retry? do
+          assert {r.status, r.lanes} == {200, ["b"]}
+          assert kinds(r) == ~w(ingress attempt_failed dispatch commit terminal)
+          assert {"attempt_failed", 1, "a", "none", "none"} in r.events
+
+          # Only one deployment was sent it: its 429 stays the client's to repeat.
+          home!(g)
+          r = ask!(g, b: [answer(429, @json)])
+          assert {r.status, r.lanes, r.no_retry} == {429, ["b"], []}
+        else
+          assert {r.status, r.lanes, r.no_retry} == {502, [], []}
+          assert kinds(r) == ~w(ingress terminal)
+        end
+
+        stopped!(g)
+      end
+    end
+  end
+
+  test "with retry_failures: one failure for the switch per request, so the sixth goes straight to the backup",
+       ctx do
+    g = gateway!(ctx, retry: true)
+    set(g, a: [:close], b: whole())
+    rs = for _ <- 1..6, do: ask!(g)
+    assert Enum.map(rs, & &1.status) == List.duplicate(200, 6)
+    assert Enum.map(rs, & &1.lanes) == List.duplicate(["a", "b"], 5) ++ [["b"]]
+    stopped!(g)
+  end
+
+  test "with retry_failures and only one deployment bound: one send", ctx do
+    g = gateway!(ctx, retry: true, bound: ["a"])
+    r = ask!(g, a: [answer(500, @json)])
+    assert {r.status, r.lanes, r.no_retry} == {502, ["a"], ["false"]}
+    stopped!(g)
+  end
+
   # ── the backup is opened and never sent the request ─────────────────────
 
   # What each first answer gives without a backup.
   @firsts [{429, 429, []}, {503, 502, ["false"]}]
+
+  # With `retry_failures`: what ends the first attempt, and the same.
+  @other_firsts [
+    {[:answer_500], {["a"], 502, 500, ["7"], ["false"]}},
+    {[:close], {["a"], 502, nil, [], ["false"]}},
+    # Silent, until response_timeout_ms.
+    {[], {["a"], 504, nil, [], ["false"]}}
+  ]
 
   for {name, lane} <- [{"refuses the connection", :refusing}, {"is not trusted", :untrusted}] do
     @lane lane
@@ -252,7 +455,30 @@ defmodule RouteStore.RefusalRetryTest do
 
       stopped!(g)
     end
+
+    test "with retry_failures, and the backup #{name}: the first error too", ctx do
+      g = gateway!(ctx, b: @lane, retry: true, limits: %{response_timeout_ms: 300})
+
+      for {steps, want} <- @other_firsts do
+        home!(g)
+        r = ask!(g, a: steps(steps))
+        assert {steps, first_answer(r)} == {steps, want}
+        assert "attempt_failed" in kinds(r)
+      end
+
+      stopped!(g)
+
+      # Neither was sent it, so the client may repeat it.
+      g = gateway!(ctx, a: :untrusted, b: @lane, retry: true)
+      r = ask!(g)
+      assert first_answer(r) == {[], 502, nil, [], []}
+      assert "attempt_failed" in kinds(r)
+      stopped!(g)
+    end
   end
+
+  defp steps([:answer_500]), do: [answer(500, @json, "retry-after: 7\r\n")]
+  defp steps(steps), do: steps
 
   test "between the attempts: no slot, no launch, no time, no authority: the first answer, and nothing is sent",
        ctx do
@@ -272,7 +498,7 @@ defmodule RouteStore.RefusalRetryTest do
         end
 
       g = gateway!(ctx, opts)
-      {client, body, resume} = between!(g, answer(upstream, @json, "retry-after: 7\r\n"))
+      {client, body, resume} = between!(g, [answer(upstream, @json, "retry-after: 7\r\n")])
       between.(g, resume)
       raw = Task.await(client, @t)
       resume.()
@@ -284,9 +510,28 @@ defmodule RouteStore.RefusalRetryTest do
     end
   end
 
+  test "between the attempts, with retry_failures: no slot or no launch: the first error, and nothing is sent",
+       ctx do
+    for {between, opts} <- [
+          {&take_slots!/2, []},
+          {fn _g, _resume -> :ok end, [activation_ms: 300]}
+        ],
+        {[_ | _] = steps, want} <- @other_firsts do
+      g = gateway!(ctx, [retry: true] ++ opts)
+      {client, body, resume} = between!(g, steps(steps))
+      between.(g, resume)
+      raw = Task.await(client, @t)
+      resume.()
+      r = result!(g, body, raw)
+      assert {steps, first_answer(r)} == {steps, want}
+      assert Enum.count(kinds(r), &(&1 == "dispatch")) == 1
+      stopped!(g)
+    end
+  end
+
   test "between the attempts: the client's process dies: nothing more is sent", ctx do
     g = gateway!(ctx)
-    {client, body, resume} = between!(g, answer(429, @json))
+    {client, body, resume} = between!(g, [answer(429, @json)])
     [{_, coordinator, _, _}] = DynamicSupervisor.which_children(g.c.tree.coordinators)
     {:monitors, monitors} = Process.info(coordinator, :monitors)
     down = Process.monitor(coordinator)
@@ -323,6 +568,17 @@ defmodule RouteStore.RefusalRetryTest do
     assert conns(:a) == 1
     assert_receive {:a, {:closed, 1}}, @t
     refute_received {:b, {:closed, _}}
+    stopped!(g)
+  end
+
+  test "with retry_failures, a kept connection that breaks after the request: the backup, once",
+       ctx do
+    g = gateway!(ctx, retry: true)
+    assert ask!(g).lanes == ["a"]
+    r = ask!(g, a: [:close])
+    assert {r.status, r.lanes} == {200, ["a", "b"]}
+    assert "attempt_failed" in kinds(r)
+    assert conns(:a) == 1
     stopped!(g)
   end
 
@@ -416,9 +672,9 @@ defmodule RouteStore.RefusalRetryTest do
 
   # ── between the attempts ────────────────────────────────────────────────
 
-  # A request whose first attempt was refused with `refusal`, and whose backup the requester
+  # A request whose first attempt ended after `ending` from its upstream, and whose backup the requester
   # is launching: that call waits at the suspended guards branch until `resume` is called.
-  defp between!(g, refusal) do
+  defp between!(g, ending) do
     set(g, a: [:hold])
     body = unique()
     client = Task.async(fn -> quiet_send(g, post(body)) end)
@@ -428,7 +684,7 @@ defmodule RouteStore.RefusalRetryTest do
     {:messages, ms} = Process.info(self(), :messages)
     # The last one: an earlier gateway of the same test had its own upstreams.
     conn = List.last(for {:a, {:conn, ^n, pid}} <- ms, do: pid)
-    :ok = Peer.tell(%{n => conn}, n, [refusal])
+    :ok = Peer.tell(%{n => conn}, n, ending)
 
     until!(fn ->
       {:messages, ms} = Process.info(guards, :messages)
@@ -473,8 +729,9 @@ defmodule RouteStore.RefusalRetryTest do
   defp set(g, lanes),
     do: for({lane, steps} <- lanes, do: true = :ets.insert(g.does, {lane, steps}))
 
-  # Options: `a` and `b` for a lane that is not scripted, `attempts`, `deadline_ms` and
-  # `activation_ms`.
+  # Options: `a` and `b` for a lane that is not scripted, `attempts`, `deadline_ms`,
+  # `activation_ms`, `retry` for `retry_failures`, `limits` to replace some of
+  # `Telelem.Wire.Limits`, and `bound` for the lanes that have a target.
   defp gateway!(%{tmp_dir: dir}, opts \\ []) do
     dir = Path.join(dir, "#{System.unique_integer([:positive])}")
     pki = pki()
@@ -483,7 +740,7 @@ defmodule RouteStore.RefusalRetryTest do
     ca_pem = :public_key.pem_encode([{:Certificate, pki.ca, :not_encrypted}])
 
     targets =
-      for lane <- [:a, :b], into: %{} do
+      for lane <- [:a, :b], "#{lane}" in (opts[:bound] || ["a", "b"]), into: %{} do
         port = lane!(opts[lane], pki, &{lane, &1}, fn _ -> :ets.lookup_element(does, lane, 2) end)
         {"#{lane}", %{"host" => "127.0.0.1", "port" => port, "ca_pem" => ca_pem}}
       end
@@ -503,7 +760,8 @@ defmodule RouteStore.RefusalRetryTest do
         preferred: "a",
         fallback_on_refusal: attempts == 2,
         deadline_ms: opts[:deadline_ms] || 30_000,
-        max_attempts: attempts
+        max_attempts: attempts,
+        retry_failures: opts[:retry] || false
       )
 
     :ok = FileStore.provision(store_dir, @tenant, rev)
@@ -533,6 +791,7 @@ defmodule RouteStore.RefusalRetryTest do
     {:ok, c} = C.start(spec)
     on_exit(fn -> C.stop(c) end)
     c = if ms = opts[:activation_ms], do: put_in(c.http.primary.activation_ms, ms), else: c
+    c = update_in(c.http.primary.limits, &struct!(&1, opts[:limits] || %{}))
     %{c: c, ca: pki.ca, does: does, port: listen!(pki, c.http)}
   end
 
@@ -548,6 +807,14 @@ defmodule RouteStore.RefusalRetryTest do
 
   # Its certificate is another CA's.
   defp lane!(:untrusted, _pki, wrap, script), do: Peer.start(pki(), script, wrap).port
+  # The kernel completes the connection, and nobody answers on it.
+  defp lane!(:mute, _pki, _wrap, _script) do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false)
+    {:ok, port} = :inet.port(l)
+    on_exit(fn -> :gen_tcp.close(l) end)
+    port
+  end
+
   defp lane!(nil, pki, wrap, script), do: Peer.start(pki, script, wrap).port
 
   # The gateway's own policy. `Telelem.Serve.Listener` is not used: its fence would halt
@@ -597,6 +864,7 @@ defmodule RouteStore.RefusalRetryTest do
 
   defp chunk(b), do: Integer.to_string(byte_size(b), 16) <> "\r\n" <> b <> "\r\n"
   defp event(text), do: sse(%{"content" => text}, nil)
+  defp role, do: sse(%{"role" => "assistant", "content" => ""}, nil)
 
   defp sse(delta, finish) do
     choice = %{"index" => 0, "delta" => delta, "finish_reason" => finish}
@@ -610,6 +878,12 @@ defmodule RouteStore.RefusalRetryTest do
       now() >= until -> flunk("not reached in time")
       true -> until!(f, until)
     end
+  end
+
+  defp timed(fun) do
+    t0 = now()
+    result = fun.()
+    {now() - t0, result}
   end
 
   defp now, do: System.monotonic_time(:millisecond)

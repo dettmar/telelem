@@ -128,8 +128,9 @@ defmodule Telelem.Serve.Requester do
   Writer error reasons are not kept or forwarded.
 
   `sends` is how many attempts had a send permission: `0..2`, or `:unknown`.
-  `2` means that the primary ended in an upstream's refusal and that the backup
-  may have sent the request too.
+  `2` means that the primary failed after its permission, by an upstream's refusal or, on a
+  route with `retry_failures`, in another way, and that the backup may have sent the
+  request too.
 
   `exposure` is `:none` only with proof that no attempt had a send permission,
   so that nothing was sent upstream; else `:possible`. There are two proofs,
@@ -152,8 +153,8 @@ defmodule Telelem.Serve.Requester do
   `upstream` says how the owner of the attempt that the answer is about ended (see
   "The owner's report"). That is the last launched attempt, only for the outcome
   `{:failed, :no_winner}`; or, whatever ended the request, **the primary, if the
-  backup was opened after the primary's send permission and provably had none
-  itself**. It is `{:status, 100..599}` (a complete upstream answer that was not a usable
+  backup was opened and provably had no send permission**, unless the primary's connect
+  was refused. It is `{:status, 100..599}` (a complete upstream answer that was not a usable
   stream), `:deadline` (the owner saw `D` pass), `:timeout` (no upstream data
   for the response timeout) or `:other`; else `:not_observed`. `retry_after`
   is the whole seconds, `0..3600`, that a `{:status, _}` answer asked to wait,
@@ -189,8 +190,8 @@ defmodule Telelem.Serve.Requester do
   A backup that was opened but never sent changes nothing for the client: it gets the
   primary's error, whether the backup found no slot, was refused, could not be launched
   or ran out of time. So the one message is then the primary owner's, also after another
-  outcome than `:no_winner`, or none. If the primary's connect was refused there was no
-  answer, and none of this applies. In both cases the requester waits at most `observe_ms`, not beyond the stream
+  outcome than `:no_winner`, or none. If that message says that the primary's connect was
+  refused, there is no such error, and the backup's end counts as above. In both cases the requester waits at most `observe_ms`, not beyond the stream
   bound below, and no longer than the owner lives. Nothing is sent, launched or
   retried for it, and the outcome stands whatever it says.
 
@@ -206,8 +207,8 @@ defmodule Telelem.Serve.Requester do
   ## Protocol (one request, `D = handle.deadline_ms`)
 
     * `{:fallback, :backup}`: the coordinator accepted the primary's refused
-      connect, or its upstream's complete refusal of the request, and opened the
-      backup. `Telelem.Serve.Primary.launch_backup/1`
+      connect, its upstream's complete refusal of the request or, with
+      `retry_failures`, another failure before output, and opened the backup. `Telelem.Serve.Primary.launch_backup/1`
       runs once with `handle.backup`, here in the requester process (see "The
       backup launch blocks"). Nothing was written before it (the coordinator
       sends it only while no attempt was elected).
@@ -549,36 +550,56 @@ defmodule Telelem.Serve.Requester do
   # See "The owner's report" in the moduledoc.
   defp owner_report(%{opened: true, sent: [:primary]} = s, _outcome), do: primary_report(s)
 
-  defp owner_report(s, {:failed, :no_winner}), do: report_of(s, s.backup_owner || s.owner)
-  defp owner_report(s, _outcome), do: s
+  defp owner_report(s, outcome) do
+    case primary_report(s) do
+      %{ev: %{upstream: :not_observed}} = s when outcome == {:failed, :no_winner} ->
+        put_report(s, event_of(s, s.backup_owner || s.owner))
+
+      s ->
+        s
+    end
+  end
 
   # The primary's, if the backup was opened and never had a permission.
-  defp primary_report(%{opened: true, sent: [:primary]} = s), do: report_of(s, s.owner)
+  defp primary_report(%{opened: true, sent: sent} = s) when sent in [[], [:primary]] do
+    case event_of(s, s.owner) do
+      {:connect_failed, :refused, _} -> s
+      event -> put_report(s, event)
+    end
+  end
+
   defp primary_report(s), do: s
 
   # The owner sends it before it exits, so its :DOWN means that there is none.
-  defp report_of(%{controller: c} = s, owner) when c == self() do
+  defp event_of(%{controller: c} = s, owner) when c == self() do
     mon = Process.monitor(owner)
 
-    {upstream, retry_after} =
+    event =
       receive do
-        {:telelem_wire, ^owner, _id, event} -> {owner_end(event), retry_after(event)}
-        {:DOWN, ^mon, :process, _, _} -> {:not_observed, nil}
+        {:telelem_wire, ^owner, _id, event} -> event
+        {:DOWN, ^mon, :process, _, _} -> nil
       after
-        min(s.observe_ms, wait(s.bound)) -> {:not_observed, nil}
+        min(s.observe_ms, wait(s.bound)) -> nil
       end
 
     Process.demonitor(mon, [:flush])
-    s |> put_ev(:upstream, upstream) |> put_ev(:retry_after, retry_after)
+    event
   end
 
-  defp report_of(s, _owner), do: s
+  defp event_of(_s, _owner), do: nil
 
-  defp owner_end({:ended, {:upstream_status, code}, _}) when code in 100..599, do: {:status, code}
-  defp owner_end({:ended, :deadline, _}), do: :deadline
-  defp owner_end({:ended, {:stopped, _stage, :deadline}, _}), do: :deadline
-  defp owner_end({:ended, :upstream_timeout, _}), do: :timeout
-  defp owner_end(_event), do: :other
+  defp put_report(s, nil), do: s
+
+  defp put_report(s, event),
+    do: s |> put_ev(:upstream, owner_end(event)) |> put_ev(:retry_after, retry_after(event))
+
+  @doc false
+  # What an owner's message to its controller says about the upstream.
+  def owner_end({:ended, {:upstream_status, code}, _}) when code in 100..599, do: {:status, code}
+  def owner_end({:ended, :deadline, _}), do: :deadline
+  def owner_end({:ended, {:stopped, _stage, :deadline}, _}), do: :deadline
+  def owner_end({:ended, :upstream_timeout, _}), do: :timeout
+  def owner_end(_event), do: :other
 
   defp retry_after({:ended, {:upstream_status, code}, %{retry_after: n}})
        when code in 100..599 and n in 0..3600,
