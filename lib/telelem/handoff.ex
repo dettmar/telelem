@@ -240,7 +240,8 @@ defmodule Telelem.Handoff do
     3. The backup was never opened, nor closed by `:register_timeout`. So the
        reporting attempt is the primary, and opening it uses it up. An election
        and an outcome close an unopened backup, so one check covers 2 and 3.
-    4. The deadline has not passed.
+    4. The deadline has not passed, checked after the close and its observer
+       callback.
     5. The class is in `:retry_on`, and fits what the coordinator permitted:
        `:upstream_refused` needs the primary's send permission, and
        `:attempt_failed` a reserved or permitted grant.
@@ -1536,7 +1537,10 @@ defmodule Telelem.Handoff do
 
   def handle_call({:failed, id, class}, {pid, _}, s) do
     attempt_reports(s, id, pid, fn _a ->
-      if retry?(s, class), do: retry(s, id, class), else: report_closes(s, id)
+      # The close runs the observer callback, which can take any time. So it comes
+      # first, and nothing but the evidence is between the decision and the opening.
+      s = close(s, id, :ack, :none)
+      if retry?(s, class), do: retry(s, id, class), else: after_close(s, id, :winner_closed)
     end)
   end
 
@@ -2157,8 +2161,9 @@ defmodule Telelem.Handoff do
 
   # ── Retry (see "Retry after another failure" in the moduledoc) ───────────
 
-  # The whole decision about a second send. attempt_reports/4 has already checked
-  # that the report comes from the registered attempt, which had not closed.
+  # The whole decision about a second send, asked once the reporting attempt is closed.
+  # attempt_reports/4 has already checked that the report comes from the registered
+  # attempt, which had not closed before.
   defp retry?(s, class) do
     # In this order: the request allows this class. The one backup is still free. The
     # claim fits what the coordinator permitted. The deadline has not passed.
@@ -2176,12 +2181,11 @@ defmodule Telelem.Handoff do
   defp permission_fits?(:reserved, class), do: class == :attempt_failed
   defp permission_fits?(_phase, _class), do: false
 
-  # Evidence first, then the close, then the backup, all in this step.
+  # Evidence first, then the backup, in the step that decided it. No callback runs here.
   defp retry(s, id, class) do
     s
     |> receipt(class)
     |> trace({:attempt_retried, id, class})
-    |> close(id, :ack, :none)
     |> open_backup()
   end
 

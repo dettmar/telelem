@@ -680,6 +680,43 @@ defmodule Telelem.HandoffFallbackTest do
     end
   end
 
+  @tag sends: 2
+  test "an observer callback that holds the primary's close past the deadline: no backup", ctx do
+    test = self()
+
+    # Runs in the coordinator, inside the step that would open the backup.
+    hold = fn
+      {:attempt_closed, :primary, _} ->
+        send(test, {:closing, now()})
+        receive do: (:go_on -> :ok)
+
+      _ ->
+        :ok
+    end
+
+    d = now() + @window
+    r = start_h!(ctx, "held-close", deadline: d, retry_on: [:upstream_refused], on_event: hold)
+    %{h: h} = r
+    p = sent!(r, :primary)
+    ref = step_async(p, {:failed, :upstream_refused})
+    assert_receive {:closing, at}, @t
+    assert at < d, "setup took longer than the #{@window} ms window"
+
+    await_mailbox!(
+      h,
+      &Enum.any?(&1, fn m -> match?({:terminal_deadline, _}, m) end),
+      @window + @t
+    )
+
+    send(h, :go_on)
+
+    assert :ok = await_step!(p, ref)
+    assert_receive {@tag_h, ^h, {:failed, :no_winner}}, @t
+    _ = closed!(r)
+    refute_received {@tag_h, ^h, {:fallback, _}}
+    assert [:ingress, :dispatch, :terminal] = kinds!(ctx, "held-close")
+  end
+
   @tag sends: 3
   test "only the registered attempt can report a failure, and only once", ctx do
     r = start_h!(ctx, "retry-callers", retry_on: [:attempt_failed])
@@ -814,7 +851,7 @@ defmodule Telelem.HandoffFallbackTest do
       trace: self(),
       cleanup_timeout: 60_000,
       register_timeout: Keyword.get(opts, :register_timeout, 60_000)
-    ] ++ Keyword.take(opts, [:retry_on])
+    ] ++ Keyword.take(opts, [:retry_on, :on_event])
   end
 
   defp start_h!(ctx, request_id, opts \\ []) do
