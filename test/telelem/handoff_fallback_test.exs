@@ -617,24 +617,24 @@ defmodule Telelem.HandoffFallbackTest do
            ] = events!(ctx, "unsent")
   end
 
-  # Each case fails exactly one condition of the coordinator's step. Everything else
-  # would allow the backup, also the units.
-  @tag sends: 2
-  test "each condition alone keeps the backup closed, and the answer is that of a cleanup",
-       ctx do
-    both = [:upstream_refused, :attempt_failed]
+  # Each case fails one condition of the coordinator's step. Everything else would
+  # allow the backup, also the units. The answer is that of a cleanup.
+  @both [:upstream_refused, :attempt_failed]
+  for {id, _, _, _, _} = retry_case <- [
+        {"off", nil, :upstream_refused, :sent, :no_winner},
+        {"class-1", [:upstream_refused], :attempt_failed, :sent, :no_winner},
+        {"class-2", [:attempt_failed], :upstream_refused, :sent, :no_winner},
+        {"not-sent", @both, :upstream_refused, :attached, :no_winner},
+        {"elected", @both, :attempt_failed, :elected, :winner_closed},
+        {"cancelled", @both, :attempt_failed, :cancelled, :client_gone},
+        {"no-backup", @both, :attempt_failed, :backup_closed, :no_winner},
+        {"asked", @both, :attempt_failed, :asked, :no_winner},
+        {"late", @both, :attempt_failed, :late, :no_winner}
+      ] do
+    @tag sends: 2, retry_case: retry_case
+    test "a failure that opens no backup: #{id}", ctx do
+      {id, retry_on, class, before, reason} = ctx.retry_case
 
-    for {id, retry_on, class, before, reason} <- [
-          {"off", nil, :upstream_refused, :sent, :no_winner},
-          {"class-1", [:upstream_refused], :attempt_failed, :sent, :no_winner},
-          {"class-2", [:attempt_failed], :upstream_refused, :sent, :no_winner},
-          {"not-sent", both, :upstream_refused, :attached, :no_winner},
-          {"elected", both, :attempt_failed, :elected, :winner_closed},
-          {"cancelled", both, :attempt_failed, :cancelled, :client_gone},
-          {"no-backup", both, :attempt_failed, :backup_closed, :no_winner},
-          {"asked", both, :attempt_failed, :asked, :no_winner},
-          {"late", both, :attempt_failed, :late, :no_winner}
-        ] do
       opts =
         case before do
           :late -> [deadline: now() + @window]
@@ -673,13 +673,10 @@ defmodule Telelem.HandoffFallbackTest do
 
       assert_receive {@tag_h, ^h, {:failed, ^reason}}, @t
       _ = closed!(r)
-      refute_received {@tag_h, ^h, {:fallback, _}}, id
+      refute_received {@tag_h, ^h, {:fallback, _}}
 
       dispatch = if before in [:attached, :asked], do: [], else: [:dispatch]
-      assert {id, kinds!(ctx, id)} == {id, [:ingress] ++ dispatch ++ [:terminal]}
-
-      Process.exit(p, :kill)
-      settle_all!(ctx.auth)
+      assert kinds!(ctx, id) == [:ingress] ++ dispatch ++ [:terminal]
     end
   end
 

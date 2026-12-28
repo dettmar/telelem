@@ -238,7 +238,8 @@ defmodule Telelem.Handoff do
     1. The caller is the registered attempt, which had not closed.
     2. Nothing was elected, and there is no outcome, so no cancel.
     3. The backup was never opened, nor closed by `:register_timeout`. So the
-       reporting attempt is the primary, and opening it uses it up.
+       reporting attempt is the primary, and opening it uses it up. An election
+       and an outcome close an unopened backup, so one check covers 2 and 3.
     4. The deadline has not passed.
     5. The class is in `:retry_on`, and fits what the coordinator permitted:
        `:upstream_refused` needs the primary's send permission, and
@@ -2159,12 +2160,11 @@ defmodule Telelem.Handoff do
   # The whole decision about a second send. attempt_reports/4 has already checked
   # that the report comes from the registered attempt, which had not closed.
   defp retry?(s, class) do
-    # In this order: the request allows this class. Nothing was elected, so there was no
-    # output; there is no outcome, so no cancel either. The one backup was never opened;
-    # that is false too if the backup itself reports. The claim fits what the
-    # coordinator permitted. The deadline has not passed.
+    # In this order: the request allows this class. The one backup is still free. The
+    # claim fits what the coordinator permitted. The deadline has not passed.
+    # An election (the first output), an outcome and so a cancel each close a backup
+    # that nobody attached, so the second check stands for those too.
     class in s.retry_on and
-      s.phase == :open and s.outcome == nil and
       backup_waiting?(s) and
       permission_fits?(s.grant.phase, class) and
       not past_deadline?(s)
@@ -2213,8 +2213,8 @@ defmodule Telelem.Handoff do
     end
   end
 
-  # Asked only while the reporting attempt was still open. The backup is opened by the
-  # end of the primary, so an opened one is attached or its primary has closed.
+  # Asked only for a report of an attempt that was still open. The backup is opened by
+  # the end of the primary, so then an opened one has attached: it is what reports.
   defp backup_waiting?(s), do: match?(%{pid: nil, cleanup: nil}, s.attempts[:backup])
 
   # The cancel is sent before the backup can attach, so before its reserve:
