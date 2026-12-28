@@ -6,9 +6,10 @@
   integration/sdk/run [cases.py options]     # offline from here on, a few minutes
 
 It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox`, and runs cases.py in a second
-container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, two more parts follow:
-the slow reader again, against a test process that can also list its own processes, and lifecycle.py, which starts, stops and
-kills more gateways of the same artifact, on a store of its own. Synthetic data and throwaway keys only.
+container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, three more parts follow:
+the slow reader again, against a test process that can also list its own processes; one case against a second gateway, whose
+route was made with `up --retry-failures`; and lifecycle.py, which starts, stops and kills more gateways of the same artifact, on
+a store of its own. Synthetic data and throwaway keys only.
 Commit first: the build takes the source from HEAD.
 
 Everything goes into a new private directory, which it prints and never removes. evidence/ in it is what to read.
@@ -30,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
 READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
-CHECKS = {"cases": 164, "processes": 8, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
+CHECKS = {"cases": 164, "processes": 8, "retry": 11, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
 STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
 
 
@@ -79,33 +80,20 @@ def main():
     identity = text("sha256sum", artifact / "MANIFEST.sha256").split()[0]
     print(f"==> artifact {identity} of commit {commit}, image {image}", flush=True)
 
-    with open(out / "up.jsonl", "wb") as o, open(out / "up.err", "wb") as e:
-        up = subprocess.Popen([ROOT / "scripts/telelem", "up", "--sandbox", "--dir", sandbox, "--out", artifact,
-                               "--artifact-sha256", identity],
-                              cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
-    code = 3
-    try:
-        code = drive(up, sandbox, out, image, env)
-    finally:
-        if up.poll() is None:
-            up.terminate()
-        try:
-            up.wait(STOP_S)
-        except subprocess.TimeoutExpired:
-            print("the gateway did not stop: see \"manual recovery\" in scripts/route-store/launch")
-        last = (events(out / "up.jsonl") or [{}])[-1]
-        stopped = [up.returncode, last.get("event"), last.get("store")]
-        print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
-
+    code, stopped = gateway("up", "cases", [], sandbox, artifact, identity, out, image, env, sys.argv[1:])
     full = not sys.argv[1:]
     # Not after a gateway that did not stop: it would hold the same store. The missing results are then a failure.
     if full and stopped == STOPPED and not processes(work / "processes", artifact, sandbox, out, image, env):
         code = code or 3
+    if full:
+        second, ended = gateway("up-retry", "retry", ["--retry-failures"], work / "sandbox-retry", artifact, identity, out, image, env,
+                                ["--only", "retry_failures"])
+        code = code or second or (0 if ended == STOPPED else 3)
     if full and not lifecycle(work / "lifecycle", artifact, identity, out, env):
         code = code or 3
 
     # Nothing of the evidence is shown before this.
-    keys = [f.read_bytes() for d in (sandbox, work / "lifecycle/sandbox") for f in (d / "keys").glob("*-token")]
+    keys = [f.read_bytes() for d in (sandbox, work / "sandbox-retry", work / "lifecycle/sandbox") for f in (d / "keys").glob("*-token")]
     if any(k in f.read_bytes() for f in out.iterdir() for k in keys):
         print("a key is in the evidence: do not pass it on")
         return 3
@@ -117,12 +105,35 @@ def main():
             print(f"{name}: not a pass: {why}")
             code = code or 1
     if code or stopped != STOPPED:
-        for name in ("up.jsonl", "up.err", "cases.err", "node.jsonl", "node.err", "processes.err", "lifecycle.err"):
+        for name in ("up.jsonl", "up.err", "cases.err", "node.jsonl", "node.err", "processes.err", "up-retry.jsonl", "up-retry.err",
+                     "retry.err", "lifecycle.err"):
             if (out / name).exists():
                 print(f"--- {name}\n{(out / name).read_text(errors='replace')[-4000:]}")
         code = code or 3
     print(f"==> exit {code}; evidence in {out}")
     return code
+
+
+def gateway(log, results, flags, sandbox, artifact, identity, out, image, env, options):
+    """One gateway from `up` to its stop, with cases.py in between: the exit status of that, and how the gateway stopped."""
+    with open(out / f"{log}.jsonl", "wb") as o, open(out / f"{log}.err", "wb") as e:
+        up = subprocess.Popen([ROOT / "scripts/telelem", "up", "--sandbox", "--dir", sandbox, "--out", artifact,
+                               "--artifact-sha256", identity, *flags],
+                              cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
+    code = 3
+    try:
+        code = drive(up, log, results, sandbox, out, image, env, options)
+    finally:
+        if up.poll() is None:
+            up.terminate()
+        try:
+            up.wait(STOP_S)
+        except subprocess.TimeoutExpired:
+            print("the gateway did not stop: see \"manual recovery\" in scripts/route-store/launch")
+        last = (events(out / f"{log}.jsonl") or [{}])[-1]
+        stopped = [up.returncode, last.get("event"), last.get("store")]
+        print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
+    return code, stopped
 
 
 def ready_line(process, log, what):
@@ -136,13 +147,13 @@ def ready_line(process, log, what):
     return ready
 
 
-def drive(up, sandbox, out, image, env):
+def drive(up, log, results, sandbox, out, image, env, options):
     """cases.py in the gateway's network, once the gateway is ready."""
-    if not (ready := ready_line(up, out / "up.jsonl", "the gateway")):
+    if not (ready := ready_line(up, out / f"{log}.jsonl", "the gateway")):
         return 3
-    run = Path(re.search(r"this run: +(/\S+)$", (out / "up.err").read_text(), re.M)[1])
+    run = Path(re.search(r"this run: +(/\S+)$", (out / f"{log}.err").read_text(), re.M)[1])
     name = re.search(r"^container (\S+)$", (run / "launch").read_text(), re.M)[1]
-    return cases(name, ready["listener_port"], run, sandbox, out / "cases", image, env, {}, sys.argv[1:])
+    return cases(name, ready["listener_port"], run, sandbox, out / results, image, env, {}, options)
 
 
 def cases(name, port, run, sandbox, results, image, env, mounts, options):

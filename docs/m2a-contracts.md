@@ -63,6 +63,7 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 *How to set it.* Only when the route is created, and never afterwards: no route operation changes it, and `read`, the MCP tools and the operator page show it.
 
+- *Sandbox:* `scripts/telelem up --sandbox ... --retry-failures`, on the first run with a new `--dir`. Later runs keep it, and refuse the option.
 - *Provisioning by hand:* `scripts/route-store/provision ... --retry-failures true`. Without the option it is `false`.
 
 | The first attempt, before any output | Without `retry_failures` | With it |

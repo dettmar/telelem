@@ -458,6 +458,35 @@ class Check:
             s = call(c, "retry-500")
             check("500: the error at once, 1 send", ["InternalServerError", 1], [(s.error or {}).get("type"), len(self.since(mark))])
 
+    def retry_failures(self):
+        """Only on a route with `retry_failures`: the other failures before any output go to b too, once, and so can be carried out and
+        paid for twice. Never after output, and never a third time, whatever the SDK's own two retries do."""
+        kinds = ("ingress", "dispatch", "attempt_failed", "dispatch", "commit", "terminal")
+        self.up.scripts |= {"broken from both": ([ROLE], False), "cut after output": ([ROLE, HELLO], False)}
+        with self.client(retries=openai.DEFAULT_MAX_RETRIES) as c:
+            for status in (500, 401):
+                self.up.set_fault("a", "status", code=status)
+                mark = self.mark()
+                s = call(c, f"served-{status}")
+                check(f"{status} from a only: the right answer from b, sent once to each", [True, 1, 1],
+                      [s.right("b"), len(self.since(mark)), len(self.since(mark, "b"))])
+                self.receipts([s], "done", kinds=kinds)
+            for lane in PORTS:
+                self.up.set_fault(lane, "status", code=500)
+            mark = self.mark()
+            s = call(c, "500 from both")
+            check("500 from both, always: the error at once, sent once to each", ["InternalServerError", "false", 1, 1],
+                  [(s.error or {}).get("type"), (s.error or {}).get("should_retry"), len(self.since(mark)), len(self.since(mark, "b"))])
+            self.receipts([s], "failed", kinds=(*kinds[:4], "terminal"))
+            for lane in PORTS:
+                self.up.set_fault(lane, "valid")
+            self.apply_route()  # so that these failures of a do not add up to a move to b
+            for prompt, error, sent in (("broken from both", "InternalServerError", [1, 1]), ("cut after output", "APIConnectionError", [1, 0])):
+                mark = self.mark()
+                s = call(c, prompt)
+                check(f"{prompt}: the error, and what was sent", [error, *sent],
+                      [(s.error or {}).get("type"), len(self.since(mark)), len(self.since(mark, "b"))])
+
     def cut_stream(self):
         """The upstream breaks off once the SDK has the fragment. Any sooner, and a reset could overtake it."""
         def cut(seen):
@@ -744,6 +773,7 @@ class Check:
 
 CASES = ("sequential", "drained", "thousand", "concurrent", "idle", "tool_calls", "length", "usage", "upstream_errors", "default_retries",
          "cut_stream", "endings", "slow_reader", "trust", "cancel", "refusals", "fallback", "backup", "slots", "connections")
+OPT_IN = ("retry_failures",)  # only by name: they need a route that was made with that setting
 
 
 def main():
@@ -756,7 +786,7 @@ def main():
     ap.add_argument("--operator-token-file", required=True)
     ap.add_argument("--node-in", help="the fault process serves; its commands go here")
     ap.add_argument("--node-out", help="and its answers come here")
-    ap.add_argument("--only", choices=CASES, action="append")
+    ap.add_argument("--only", choices=CASES + OPT_IN, action="append")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: os._exit(143))  # as PID 1 the default action is ignored
     timer = threading.Timer(LIMIT_S, os._exit, (124,))
