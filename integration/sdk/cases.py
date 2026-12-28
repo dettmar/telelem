@@ -199,11 +199,18 @@ class Node:
                 raise TimeoutError("the node gave no answer")
         return json.loads(line)["processes"]
 
-    def more(self, idle, until=0.0):
-        """The processes that are there now and were not in `idle`. With `until`, it waits so long for there to be none."""
-        while (more := {k: n - idle.get(k, 0) for k, n in self.processes().items() if n > idle.get(k, 0)}) and time.monotonic() < until:
+    def more(self, idle):
+        """The processes that are there now and were not in `idle`."""
+        return {k: n - idle.get(k, 0) for k, n in self.processes().items() if n > idle.get(k, 0)}
+
+    def gone(self, idle, until):
+        """Asks until there are no more than in `idle`, or until the time is up: what the last answer had, and whether it came in time."""
+        while True:
+            more = self.more(idle)
+            in_time = time.monotonic() < until
+            if not more or not in_time:
+                return [more, in_time]
             time.sleep(0.01)
-        return more
 
 
 class Check:
@@ -487,8 +494,8 @@ class Check:
               [ok, [r["outcome"] for r in self.up.requests("a")[mark[0]:]], took < bound])
         say(note=f"{name}: ms from cancel to the upstream's close", got=took)
         if idle:
-            check(f"{name}: attempt, handoff, handler and every other process of the request are gone within {bound} ms", {},
-                  self.node.more(idle, start + bound / 1000))
+            check(f"{name}: attempt, handoff, handler and every other process of the request are gone within {bound} ms", [{}, True],
+                  self.node.gone(idle, start + bound / 1000))
         self.receipts([seen], "incomplete")
 
     def slow_reader(self):
