@@ -363,13 +363,14 @@ defmodule RouteStore.LargeBodiesTest do
   test "a complete answer before the upstream reads, but after it has the whole body: a success that gets there whole",
        ctx do
     # Longer than `ssl` waits for the other side to close (5 s).
-    g = gateway!(ctx, a: {:reads_later, IO.iodata_to_binary(whole()), 6_000})
     body = body(2 * @mib)
+    g = gateway!(ctx, a: {:reads_later, IO.iodata_to_binary(whole()), byte_size(body), 6_000})
     raw = chat!(g, body)
     assert %{status: 200} = r = parsed(raw)
     assert r.body =~ "[DONE]"
     assert outcome!(g, raw) == "done"
-    assert_receive {:read_later, got}, @t
+    assert_receive {:read_later, unread, got}, @t
+    assert unread >= div(@mib, 8)
     assert String.ends_with?(got, body)
     empty!(g)
     stopped!(g)
@@ -741,6 +742,21 @@ defmodule RouteStore.LargeBodiesTest do
     _, _ -> 0
   end
 
+  # What this VM has read from a port's socket, or given it to send.
+  defp octets(port, which) do
+    {:ok, [{^which, n}]} = :inet.getstat(port, [which])
+    n
+  end
+
+  # What the kernel has received and acknowledged, read or not: `tcpi_bytes_received` of its
+  # `struct tcp_info`.
+  defp received(port) do
+    {:ok, [{:raw, 6, 11, <<_::binary-size(128), n::native-64>>}]} =
+      :inet.getopts(port, [{:raw, 6, 11, 136}])
+
+    n
+  end
+
   # Traces what every new process, so each attempt too, is told when it looks at its send queue.
   defp looks! do
     session = :trace.session_create(:looks, self(), [])
@@ -940,20 +956,36 @@ defmodule RouteStore.LargeBodiesTest do
     end
   end
 
-  # Its kernel takes the whole body, and it reads that only `ms` after its answer.
-  defp unread(l, test, {:reads_later, bytes, ms}) do
+  # Its TCP has the whole request, of more than `size` bytes, before it answers. It reads that
+  # only `ms` after the answer: until then its kernel keeps the last 128 KiB, and the rest is
+  # held back from its TLS process. The kernel would not keep all of it: what a socket may ask
+  # for is capped (`net.core.rmem_max`), at 208 KiB, 1 MiB or 4 MiB on common hosts.
+  defp unread(l, test, {:reads_later, bytes, size, ms}) do
     {:ok, t} = :ssl.transport_accept(l)
     {:ok, s} = :ssl.handshake(t, 5_000)
     {:sslsocket, port, tls, _} = List.to_tuple(for i <- 0..3, do: elem(s, i))
     true = :erlang.suspend_process(tls)
-    :ok = :inet.setopts(port, active: false, recbuf: 4 * @mib)
+    :ok = :inet.setopts(port, active: false, recbuf: 212_992)
+    tail = div(@mib, 8)
+    {:ok, held} = :gen_tcp.recv(port, size - tail - octets(port, :recv_oct), @t)
+    # The gateway's end of this connection, in the same VM.
+    {:ok, peer} = :inet.peername(port)
+    [near] = for p <- Port.list(), :inet.sockname(p) == {:ok, peer}, do: p
+
     # Until everything has come: the answer must not be early.
-    Process.sleep(1_000)
+    until!(fn ->
+      sent = octets(near, :send_oct)
+      sent > size and pend(near) == 0 and received(port) == sent
+    end)
+
+    unread = received(port) - octets(port, :recv_oct)
     :ok = :ssl.send(s, bytes)
     Process.sleep(ms)
+    # As if the port had sent it, and before what it sends from here on.
+    send(tls, {:tcp, port, held})
     :ok = :inet.setopts(port, active: true)
     true = :erlang.resume_process(tls)
-    send(test, {:read_later, all_of(s, [])})
+    send(test, {:read_later, unread, all_of(s, [])})
   end
 
   # Reads nothing, answers, and then resets the connection or ends its sending.
