@@ -3,8 +3,8 @@ defmodule Telelem.HandoffFallbackTest do
   The proved pre-send refusal of `Telelem.Handoff` (`refused/2`), its
   `connect_refused` evidence, and the one backup it can open
   (`coordinator_grant: {:refusal_backup, units}`). Then the same backup after another
-  failure of the primary (`failed/3` with `retry_on`), which nothing on the serving path
-  uses yet: what it records, and each condition that keeps it closed.
+  failure of the primary (`failed/3` with `retry_on`): what it records, and each condition
+  that keeps it closed. `route_store/refusal_retry_test.exs` has the serving path.
 
   Listener-free except for the one case named below. One `Telelem.Instance`,
   its real `Telelem.Admission.Authority` (one slot, units for exactly one

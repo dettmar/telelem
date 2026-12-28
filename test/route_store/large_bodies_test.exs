@@ -14,7 +14,8 @@ defmodule RouteStore.LargeBodiesTest do
   but only once the processes that can hold a copy are gone: after a success, each kind of
   failure, a killed process, and with a client or an upstream that ignores the close.
 
-  Every body is unique, and no body may arrive twice, over both upstreams together.
+  Every body is unique, and no body may arrive twice, over both upstreams together, but for
+  one refused with 429 or 503: that one may arrive once at each.
 
   Not covered: how much memory the VM uses, a real network, and the real SDK.
 
@@ -43,6 +44,7 @@ defmodule RouteStore.LargeBodiesTest do
   @mib 1_048_576
   @head "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
   @last "0\r\n\r\n"
+  @limited "HTTP/1.1 429 Slow\r\nretry-after: 7\r\ncontent-length: 2\r\n\r\n{}"
   @close [{"connection", "close"}]
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
@@ -279,45 +281,114 @@ defmodule RouteStore.LargeBodiesTest do
 
   # ── the share comes back after every ending ─────────────────────────────
 
-  test "after an upstream error, a cut answer, a rate limit and an answer that does not wait for the body",
+  test "after an upstream error, a cut answer, a rate limit at both deployments and an answer that does not wait for the body",
        ctx do
     g = gateway!(ctx)
 
-    for {steps, status} <- [
-          {["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502},
-          {["HTTP/1.1 429 Slow\r\nretry-after: 7\r\ncontent-length: 2\r\n\r\n{}"], 429},
-          {[@head, chunk(event("one")), :close], :cut},
-          {["nonsense\r\n\r\n", :close], 502}
+    for {steps, status, lanes} <- [
+          {["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502, [:a]},
+          {[@limited], 429, [:a, :b]},
+          {[@head, chunk(event("one")), :close], :cut, [:a]},
+          {["nonsense\r\n\r\n", :close], 502, [:a]}
         ] do
       script(g, steps)
-      raw = chat!(g, body(4 * @mib))
+      body = body(4 * @mib)
+      raw = chat!(g, body)
 
       if status == :cut,
         do: assert(RawClient.parse(raw) == :more and raw =~ "one"),
         else: assert(%{status: ^status} = parsed(raw))
 
+      assert for({^body, lane} <- arrivals(), do: lane) == lanes
       empty!(g)
     end
 
-    once!()
     stopped!(g)
   end
 
-  for {status, want} <- [{413, 502}, {429, 429}] do
-    test "an upstream that answers #{status} and never reads the body: a truthful answer, sent once",
+  test "an upstream that answers 413 and never reads the body: a truthful answer, sent once",
+       ctx do
+    g = gateway!(ctx, a: {:answers_unread, "HTTP/1.1 413 No\r\ncontent-length: 2\r\n\r\n{}"})
+    raw = chat!(g, body(12 * @mib))
+    assert %{status: 502} = r = parsed(raw)
+    assert JSON.decode!(r.body)["error"]["upstream_status"] == 413
+    assert_receive :unread_connection, @t
+    refute_received :unread_connection
+    assert arrivals() == []
+    # It had megabytes queued for that upstream.
+    empty!(g)
+    stopped!(g)
+  end
+
+  # ── two attempts, one share ─────────────────────────────────────────────
+
+  for status <- [429, 503] do
+    test "#{status}, and the body never read: the backup gets all of it, once, and the share comes back",
          ctx do
       answer = "HTTP/1.1 #{unquote(status)} No\r\ncontent-length: 2\r\n\r\n{}"
-      g = gateway!(ctx, a: {:answers_unread, answer})
-      raw = chat!(g, body(12 * @mib))
-      assert %{status: unquote(want)} = r = parsed(raw)
-      assert JSON.decode!(r.body)["error"]["upstream_status"] == unquote(status)
-      assert_receive :unread_connection, @t
-      refute_received :unread_connection
-      assert arrivals() == []
-      # It had megabytes queued for that upstream.
-      empty!(g)
+      g = gateway!(ctx, a: {:answers_unread, answer}, limit: 16 * @mib)
+
+      # The second one needs the whole share of the first.
+      for _ <- 1..2 do
+        body = body(16 * @mib)
+        assert %{status: 200} = parsed(chat!(g, body))
+        assert_receive :unread_connection, @t
+        refute_received :unread_connection
+        assert for({^body, lane} <- arrivals(), do: lane) == [:b]
+        empty!(g)
+      end
+
       stopped!(g)
     end
+  end
+
+  test "refused, then served by the backup: one share for both, held to the end; the first connection is gone by then, also if that upstream ignores the close",
+       ctx do
+    g = gateway!(ctx, limit: 17 * @mib)
+    script(g, [:hold], :a)
+    script(g, [@head, chunk(event("one")), :hold], :b)
+    body = body(16 * @mib)
+    client = Task.async(fn -> chat!(g, body) end)
+    assert_receive {:a, {:holding, n}}, @t
+    # The client's connection and its two TLS processes, the attempt and its two.
+    until!(fn -> length(holders(g)) == 6 end)
+    first = holders(g)
+
+    Peer.tell(conns(:a), n, [@limited, :freeze])
+    assert_receive {:b, {:holding, n}}, @t
+    assert arrivals() == [{body, :a}, {body, :b}]
+    until!(fn -> length(holders(g)) == 6 end)
+    # Only the client's three are the same.
+    assert [_, _, _] = Enum.filter(first, &Process.alive?/1)
+    assert BodyBudget.counts(g.c.bodies) == %{used: 16 * @mib, shares: 1}
+    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+
+    Peer.tell(conns(:b), n, [chunk(all("two")), @last])
+    assert %{status: 200} = parsed(Task.await(client, @t))
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "killed between or during the two attempts: the share comes back, and nothing is sent again",
+       ctx do
+    g = gateway!(ctx, limit: 5 * @mib)
+    script(g, [@limited], :a)
+    script(g, [:hold], :b)
+
+    for victim <- [:attempt, :connection] do
+      body = body(4 * @mib)
+      client = Task.async(fn -> chat!(g, body) end)
+      assert_receive {:b, {:holding, _}}, @t
+      until!(fn -> length(attempts(g)) == 1 end)
+      assert taken(g) == 4 * @mib
+      Process.exit(process!(g, victim), :kill)
+      raw = Task.await(client, @t)
+      if victim == :attempt, do: assert(%{status: 502} = parsed(raw)), else: assert(raw == "")
+      assert for({^body, lane} <- arrivals(), do: lane) == [:a, :b]
+      empty!(g)
+    end
+
+    stopped!(g)
   end
 
   for {name, bytes} <- [{"12 MiB", 12 * @mib}, {"a byte above 1 MiB", @mib + 1}] do
@@ -552,7 +623,7 @@ defmodule RouteStore.LargeBodiesTest do
 
   # ── all of it at once ───────────────────────────────────────────────────
 
-  test "many clients, failing upstreams, too little room and killed processes: never above the limit, never twice, and empty at the end",
+  test "many clients, failing upstreams, too little room and killed processes: never above the limit, never twice at an upstream, and empty at the end",
        ctx do
     limit = 16 * @mib
     g = gateway!(ctx, limit: limit)
@@ -576,6 +647,7 @@ defmodule RouteStore.LargeBodiesTest do
       whole(),
       ["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"],
       [@head, chunk(event("x")), :close],
+      [@limited],
       [:close]
     ]
 
@@ -622,7 +694,11 @@ defmodule RouteStore.LargeBodiesTest do
     assert most > 8 * @mib
     assert Map.get(statuses, 200, 0) > 0
     assert Map.get(statuses, 503, 0) > 0, inspect(statuses)
-    once!()
+
+    # Once at an upstream, or once at each.
+    arrived = arrivals()
+    assert arrived == Enum.uniq(arrived)
+    assert length(arrived) > arrived |> Enum.uniq_by(&elem(&1, 0)) |> length()
 
     script(g, whole())
     assert %{status: 200} = parsed(chat!(g, body(limit)))
@@ -823,8 +899,9 @@ defmodule RouteStore.LargeBodiesTest do
 
   # ── gateway ─────────────────────────────────────────────────────────────
 
-  # What both lanes do with their next requests.
-  defp script(g, steps), do: true = :ets.insert(g.does, {:steps, steps})
+  # What both lanes, or one, do with their next requests.
+  defp script(g, steps), do: for(lane <- [:a, :b], do: script(g, steps, lane))
+  defp script(g, steps, lane), do: true = :ets.insert(g.does, {lane, steps})
   defp whole, do: [@head, chunk(all("answer")), @last]
 
   # Options: `deadline_ms`, `body_ms`, `limit` of the budget, `new` (the one deployment whose
@@ -833,14 +910,14 @@ defmodule RouteStore.LargeBodiesTest do
     dir = Path.join(dir, "#{System.unique_integer([:positive])}")
     pki = pki()
     does = :ets.new(:does, [:public])
-    :ets.insert(does, {:steps, whole()})
+    for lane <- [:a, :b], do: :ets.insert(does, {lane, whole()})
 
     ports =
       for lane <- [:a, :b], into: %{} do
         port =
           case opts[lane] do
             nil ->
-              Peer.start(pki, fn _ -> :ets.lookup_element(does, :steps, 2) end, &{lane, &1}).port
+              Peer.start(pki, fn _ -> :ets.lookup_element(does, lane, 2) end, &{lane, &1}).port
 
             :refusing ->
               refusing_port()

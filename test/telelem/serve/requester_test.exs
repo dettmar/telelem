@@ -787,6 +787,56 @@ defmodule Telelem.Serve.RequesterTest do
     end
   end
 
+  test "the primary was refused by its upstream and the backup has no permission: the primary owner's report is taken, whatever ended the request",
+       ctx do
+    refusal = {:ended, {:upstream_status, 503}, %{retry_after: 9}}
+
+    for {ending, want} <- [
+          {:launch, {:fallback, :not_prepared}},
+          {:closed, {:outcome, {:failed, :no_winner}}},
+          {:cancel, {:outcome, {:failed, :deadline}}}
+        ] do
+      c =
+        start!(ctx, 5_000,
+          handoff: [
+            attempts: [:primary, :backup],
+            coordinator_grant: {:refusal_backup, 1},
+            retry_on: [:upstream_refused]
+          ]
+        )
+
+      assert {:ok, _} = att!(c, fn -> Handoff.attach(c.h, :primary, deadline: c.d) end)
+      assert att!(c, fn -> Handoff.begin_dispatch(c.h, :primary, deadline: c.d) end) == :ok
+      assert att!(c, fn -> Handoff.failed(c.h, :primary, :upstream_refused) end) == :ok
+
+      # The request can have ended before the fallback is handled.
+      b = actor()
+
+      if ending == :closed do
+        attached = att!(%{att: b}, fn -> Handoff.attach(c.h, :backup, deadline: c.d) end)
+        assert {:ok, _} = attached
+        assert att!(%{att: b}, fn -> Handoff.cleaned(c.h, :backup, :none) end) == :ok
+      end
+
+      w = writer(self())
+
+      go(c.req, fn ->
+        if ending == :cancel, do: :ok = Handoff.cancel(c.h, :deadline)
+        Requester.serve(c.handle, w)
+      end)
+
+      {req, report} = {c.req, {:telelem_wire, c.att, :primary, refusal}}
+      att!(c, fn -> send(req, report) end)
+      assert_receive {:result, _, {:no_write, why, ev, _} = res}, @t
+      safe!(res)
+      assert why == want
+      assert %{sends: 1, exposure: :possible, upstream: {:status, 503}, retry_after: 9} = ev
+
+      for pid <- [c.att, b], do: Process.exit(pid, :kill)
+      reconcile_all!(ctx.auth)
+    end
+  end
+
   # The killed authority is reported by its supervisor; keep it out of the output.
   @tag :capture_log
   test "no report from the owner: its death ends the wait, else observe_ms or D + grace does; other outcomes do not wait",

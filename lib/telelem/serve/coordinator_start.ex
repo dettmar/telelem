@@ -22,7 +22,7 @@ defmodule Telelem.Serve.CoordinatorStart do
   the trusted options given to `start/3`, in the fixed order of
   `trusted_keys/0`. Only those keys are accepted
   (`:admission_authority`, `:terminal_deadline`, `:coordinator_grant` and
-  `:receipts` required; `:observer`, `:trace`, `:cleanup_timeout`,
+  `:receipts` required; `:retry_on`, `:observer`, `:trace`, `:cleanup_timeout`,
   `:register_timeout` optional), each at most once; anything else (a fixed
   key, `:on_event`, `:authority`, a request body, headers or authentication
   input) raises `ArgumentError` naming the key, never a value, before
@@ -146,7 +146,7 @@ defmodule Telelem.Serve.CoordinatorStart do
   @tag :telelem_coordinator_start
   @max_wait 4_294_967_295
   @required_keys [:admission_authority, :terminal_deadline, :coordinator_grant, :receipts]
-  @optional_keys [:observer, :trace, :cleanup_timeout, :register_timeout]
+  @optional_keys [:retry_on, :observer, :trace, :cleanup_timeout, :register_timeout]
   @trusted_keys @required_keys ++ @optional_keys
 
   @type not_sent ::

@@ -246,8 +246,14 @@ defmodule Telelem.Serve.CoordinatorStartTest do
     assert {:error, {:not_sent, {:start_refused, {:bad_option, :activation_limit}}}} =
              req_call!(r, fn -> CoordinatorStart.start(ctx.sup, now() + 20_000, opts2) end)
 
+    # It is handed on as given: this request has no backup.
+    {opts3, col3} = trusted(ctx, r, "retry", retry_on: [:upstream_refused])
+
+    assert {:error, {:not_sent, {:start_refused, {:bad_option, :retry_on}}}} =
+             req_call!(r, fn -> CoordinatorStart.start(ctx.sup, now() + 20_000, opts3) end)
+
     assert %{active: 0} = DynamicSupervisor.count_children(ctx.sup)
-    assert collected(col) == [] and collected(col2) == []
+    assert collected(col) == [] and collected(col2) == [] and collected(col3) == []
     assert Store.stats(ctx.store).receipts == 0
     assert {:monitors, []} = Process.info(r.req, :monitors)
     req_quiet!(r)
@@ -767,6 +773,7 @@ defmodule Telelem.Serve.CoordinatorStartTest do
           mode: :sandbox
         }
       ],
+      retry_on: Keyword.get(over, :retry_on, []),
       observer: col,
       trace: col,
       cleanup_timeout: 60_000,

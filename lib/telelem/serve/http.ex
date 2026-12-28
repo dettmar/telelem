@@ -403,9 +403,11 @@ defmodule Telelem.Serve.HTTP do
       sent: no body, other header or reason phrase.
     * **No automatic retry**: an answer to a request that may have been sent
       upstream also has `x-should-retry: false`, which the OpenAI SDKs obey. That is
-      every error answer after `run/5` was called, but for two: an upstream's 429,
-      whose retry is left to the client, and an answer with proof that nothing was
-      sent. The proof is Requester's `exposure: :none`; for a failed start, that no GO
+      every error answer after `run/5` was called, but for two: an upstream's 429 to a
+      request that only one deployment can have got, whose retry is left to the client,
+      and an answer with proof that nothing was sent. After two sends (`sends: 2`) a 429
+      has the header too (D-075): else the SDK's two retries could make six sends of one
+      call. The proof is Requester's `exposure: :none`; for a failed start, that no GO
       was sent; or that Requester refused its arguments. Missing evidence is no proof,
       so the fixed `:internal` response after an unknown result has the header too.
     * **Stream**: status 200, `content-type: text/event-stream;
@@ -439,7 +441,9 @@ defmodule Telelem.Serve.HTTP do
       response.
         * `upstream: {:status, n}`: `:upstream_rate_limited` (429) for 429, else
           `:upstream_error` (502). A 401 is not passed on as one: it is about the
-          gateway's credential, not the client's.
+          gateway's credential, not the client's. This comes before everything below:
+          the status can be the primary's refusal after a backup that was never sent
+          the request, for whatever reason (`Telelem.Serve.Requester`).
         * A recorded timeout: `:gateway_timeout`. That is one that the
           coordinator, the requester or the attempt's owner reported (`upstream:
           :deadline | :timeout`), or a backup launch that ran out of time
@@ -1196,7 +1200,8 @@ defmodule Telelem.Serve.HTTP do
   defp failed(conn, why, ev) do
     upstream = if is_map(ev), do: Map.get(ev, :upstream)
     code = code(why, upstream)
-    no_retry = if code == :upstream_rate_limited or unsent?(why, ev), do: [], else: @no_retry
+    limited? = code == :upstream_rate_limited and not match?(%{sends: 2}, ev)
+    no_retry = if limited? or unsent?(why, ev), do: [], else: @no_retry
 
     with id when is_binary(id) <- failed_id(why, ev),
          {:ok, message} <- Map.fetch(@failed_messages, code) do
@@ -1238,8 +1243,9 @@ defmodule Telelem.Serve.HTTP do
   end
 
   # Response codes from the log-safe `why` and the owner's report only.
-  defp code({:outcome, {:failed, :no_winner}}, {:status, 429}), do: :upstream_rate_limited
-  defp code({:outcome, {:failed, :no_winner}}, {:status, _}), do: :upstream_error
+  # A status is there only if the answer is about that attempt, whatever ended the request.
+  defp code(_why, {:status, 429}), do: :upstream_rate_limited
+  defp code(_why, {:status, _}), do: :upstream_error
 
   defp code({:outcome, {:failed, :no_winner}}, r) when r in [:deadline, :timeout],
     do: :gateway_timeout

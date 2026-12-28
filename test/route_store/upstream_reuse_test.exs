@@ -15,7 +15,8 @@ defmodule RouteStore.UpstreamReuseTest do
   not a shared client connection. The receipt is read over the same listener.
 
   A dead kept connection must never be taken for a refusal, and no request may be sent
-  twice. So every failure here has fallback switched on and a "b" that would answer.
+  twice because of one. So every failure here has fallback switched on and a "b" that would
+  answer. The second send after a 429 or 503 is in `refusal_retry_test.exs`.
 
   For the same reason, each way to fail before a response starts, on a new connection too,
   is checked for `x-should-retry: false`: there if the request may have been sent, else not.
@@ -421,7 +422,8 @@ defmodule RouteStore.UpstreamReuseTest do
 
   for {name, steps, status} <- [
         {"a 500", ["HTTP/1.1 500 Oops\r\n" <> @error], 502},
-        {"a 503 with Retry-After", ["HTTP/1.1 503 Busy\r\nretry-after: 1\r\n" <> @error], 502},
+        {"a 503 that says not to retry",
+         ["HTTP/1.1 503 Busy\r\nretry-after: 1\r\nx-should-retry: false\r\n" <> @error], 502},
         {"a 401", ["HTTP/1.1 401 No\r\n" <> @error], 502},
         {"a 200 that is no stream", ["HTTP/1.1 200 OK\r\n" <> @error], 502},
         {"a close and no answer", [:close], 502},
@@ -447,16 +449,21 @@ defmodule RouteStore.UpstreamReuseTest do
 
   @limited "HTTP/1.1 429 Slow\r\nretry-after: 1\r\n" <> @error
 
-  test "an upstream's 429 stays retryable, with its Retry-After", ctx do
-    g = gateway!(ctx, a: fn _ -> [@limited] end)
+  test "an upstream's 429 stays retryable, with its Retry-After, if the backup was not sent the request",
+       ctx do
+    g = gateway!(ctx, a: fn _ -> [@limited] end, b: :refusing)
     assert {:ok, %{status: 429} = response} = RawClient.parse(chat(g, "one"))
     assert {no_retry(response), RawClient.values(response, "retry-after")} == {[], ["1"]}
-    assert receipt!(g, id!(response)) == {"failed", @failed_events}
-    untouched!(:b)
+    assert {"failed", events} = receipt!(g, id!(response))
+
+    assert for(e <- events, do: elem(e, 0)) ==
+             ~w(ingress dispatch upstream_refused connect_refused terminal)
+
+    assert requests(:a) == [{1, 1, "one"}]
     stopped!(g)
   end
 
-  # The backup runs only because nothing was sent to the primary. So its answer is about the
+  # Here the backup runs because nothing was sent to the primary. So its answer is about the
   # only request that was sent.
   test "the backup's 429 stays retryable, its 500 does not", ctx do
     failed = "HTTP/1.1 500 Oops\r\n" <> @error
