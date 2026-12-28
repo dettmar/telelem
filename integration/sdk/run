@@ -6,13 +6,14 @@
   integration/sdk/run [cases.py options]     # offline from here on, a few minutes
 
 It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox`, and runs cases.py in a second
-container in the gateway's network, which is loopback only. Then it stops the gateway. Synthetic data and throwaway keys
-only. Commit first: the build takes the source from HEAD.
+container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, lifecycle.py then
+starts, stops and kills more gateways of the same artifact, on a store of its own. Synthetic data and throwaway keys only.
+Commit first: the build takes the source from HEAD.
 
 Everything goes into a new private directory, which it prints and never removes. evidence/ in it is what to read.
 
-Exit 0: every check ran and passed, by the results themselves and not only by the exit status of cases.py. 1: a check
-failed or did not run. 2: the build failed. 3: the gateway did not start or did not stop in order, cases.py did not end in
+Exit 0: every check ran and passed, by the results themselves and not only by the exit status of the two scripts. 1: a check
+failed or did not run. 2: the build failed. 3: the gateway did not start or did not stop in order, a script did not end in
 time, or a key is in the evidence. Anything else is the exit status of cases.py.
 """
 import json
@@ -26,8 +27,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
-READY_S, CASES_S, STOP_S = 180, 660, 30
-CHECKS = 108  # in a full run; change it together with cases.py
+READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
+CHECKS = {"cases": 150, "lifecycle": 58}  # in a full run; change it together with cases.py and lifecycle.py
 
 
 def text(*cmd, **kw):
@@ -39,14 +40,14 @@ def events(path):
     return [json.loads(x) for x in path.read_bytes().split(b"\n")[:-1] if x.startswith(b"{")]
 
 
-def incomplete(results, full):
-    """Why these results of cases.py are not a pass, or None. A run with --only has no fixed number of checks."""
+def incomplete(results, number):
+    """Why these results are not a pass, or None. A run with --only has no fixed number of checks."""
     checks = [x for x in results if "check" in x]
     bad = [x for x in checks if x.get("ok") is not True]
     if bad:
         return f"{len(bad)} checks failed"
-    if not checks or full and len(checks) != CHECKS:
-        return f"{len(checks)} checks ran, not {CHECKS if full else 'at least 1'}"
+    if not checks or number and len(checks) != number:
+        return f"{len(checks)} checks ran, not {number or 'at least 1'}"
     if results[-1] != {"event": "end", "checks": len(checks), "failed": []}:
         return "the last line is not the summary of a pass"
     return None
@@ -93,19 +94,24 @@ def main():
         stopped = [up.returncode, last.get("event"), last.get("store")]
         print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
 
+    full = not sys.argv[1:]
+    if full and not lifecycle(work / "lifecycle", artifact, identity, out, env):
+        code = code or 3
+
     # Nothing of the evidence is shown before this.
-    keys = [f.read_bytes() for f in (sandbox / "keys").glob("*-token")]
+    keys = [f.read_bytes() for d in (sandbox, work / "lifecycle/sandbox") for f in (d / "keys").glob("*-token")]
     if any(k in f.read_bytes() for f in out.iterdir() for k in keys):
         print("a key is in the evidence: do not pass it on")
         return 3
-    results = events(out / "cases.jsonl") if (out / "cases.jsonl").exists() else []
-    for x in results:
-        print(json.dumps(x))
-    if why := incomplete(results, full=not sys.argv[1:]):
-        print(f"not a pass: {why}")
-        code = code or 1
+    for name in CHECKS if full else ("cases",):
+        results = events(out / f"{name}.jsonl") if (out / f"{name}.jsonl").exists() else []
+        for x in results:
+            print(json.dumps(x))
+        if why := incomplete(results, full and CHECKS[name]):
+            print(f"{name}: not a pass: {why}")
+            code = code or 1
     if code or stopped != [0, "stopped", "closed"]:
-        for name in ("up.jsonl", "up.err", "cases.err"):
+        for name in ("up.jsonl", "up.err", "cases.err", "lifecycle.err"):
             if (out / name).exists():
                 print(f"--- {name}\n{(out / name).read_text(errors='replace')[-4000:]}")
         code = code or 3
@@ -143,6 +149,22 @@ def drive(up, sandbox, out, image, env):
         except subprocess.TimeoutExpired:
             print("cases.py did not end in time")
             return 3
+
+
+def lifecycle(work, artifact, identity, out, env):
+    """lifecycle.py on the host, with the same artifact. False if it did not end in time; its results say the rest."""
+    work.mkdir()
+    cmd = [sys.executable, "-I", "-B", ROOT / "integration/sdk/lifecycle.py", "--out", artifact, "--artifact-sha256", identity, "--work", work]
+    with open(out / "lifecycle.jsonl", "wb") as o, open(out / "lifecycle.err", "wb") as e:
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e)
+        try:
+            p.wait(LIFE_S)
+            return True
+        except subprocess.TimeoutExpired:
+            print("lifecycle.py did not end in time")
+            p.terminate()  # it stops its gateways
+            p.wait()
+            return False
 
 
 if __name__ == "__main__":

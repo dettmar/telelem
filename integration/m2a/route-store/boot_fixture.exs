@@ -1,4 +1,4 @@
-# Throwaway boot inputs for the boot-validated cases of integration/m2a/route-store/run.
+# Throwaway boot inputs for one start of the gateway (scripts/telelem up --sandbox).
 # Runs inside the runner image (offline):
 #
 #   elixir boot_fixture.exs OUT_DIR TENANT [--peer-dir DIR] \

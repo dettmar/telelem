@@ -8,13 +8,13 @@
 #
 #   TENANT ROUTE     ids [a-zA-Z0-9_-]{1,64} not starting with "-" (they become -s
 #                    arguments of erl)
-#   BOOT_SHA256      SHA-256 of /sbx/boot/manifest.json (boot inputs; BootCheck.inputs/1)
+#   BOOT_SHA256      SHA-256 of /sbx/boot/manifest.json (boot inputs; BootCheck.inputs_with_auth/1)
 #   ARTIFACT_SHA256  the artifact identity: SHA-256 of MANIFEST.sha256, supplied
 #                    independently of the artifact directory
 #   COMMIT           the 40-hex source commit the artifact's PROVENANCE must name
 #
-# Fixed mounts (each a non-recursive, private bind; BootCheck profile :artifact and
-# boot_mounts.sh `rs_profile artifact` hold the same closed set):
+# Fixed mounts (each a non-recursive, private bind; BootCheck and boot_mounts.sh hold
+# the same closed set):
 #   read-only  /opt/artifact/rt, /opt/artifact/PROVENANCE, /opt/artifact/MANIFEST.sha256
 #              (the build's OUT/rt, OUT/PROVENANCE, OUT/MANIFEST.sha256; nothing else of
 #              OUT), /opt/route-store/{artifact_entry.sh,boot_mounts.sh,inetrc},
@@ -83,7 +83,6 @@ boot_refuse() { echo "route-store: boot refused: $1" >&2; exit 5; }
 # closed, static set.
 [ -f /opt/route-store/boot_mounts.sh ] || boot_refuse entry_mount_check_missing
 . /opt/route-store/boot_mounts.sh
-rs_profile artifact || boot_refuse entry_mount_check_missing
 rs_mounts /proc/self/mountinfo || boot_refuse "entry_$RS_MOUNTS_CODE"
 
 # 2. Exact environment, entry by entry (rs_env_exact: NUL-terminated `env -0` entries in

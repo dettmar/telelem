@@ -28,7 +28,7 @@
 #      code was loaded.                                                            -> 6
 #   5. trusted store directory                                                     -> 2
 #   6. L1: this OS process holds the store lock (RouteStore.StoreLock)             -> 4
-#   7. env, resolver, mounts (BootCheck profile :artifact), then the output sinks: this
+#   7. env, resolver, mounts (BootCheck), then the output sinks: this
 #      VM's open fd 2 (stderr_sink/2), then fd 1 (stdout_sink/3), are the null device by
 #      stat, not by name, and the event channel ("Output", below) is open (refusals
 #      stderr_unexpected and stdout_unexpected, as events only), then the boot inputs
@@ -1652,10 +1652,10 @@ defmodule RouteStore.Foreground do
   defp pre_boot_checks do
     env = System.get_env()
 
-    with :ok <- BootCheck.env(env, :artifact, @otp_root),
+    with :ok <- BootCheck.env(env, @otp_root),
          :ok <- BootCheck.resolver(env),
          {:ok, mi} <- read_file("/proc/self/mountinfo", :mountinfo_unreadable) do
-      BootCheck.mounts(mi, :artifact)
+      BootCheck.mounts(mi)
     end
   end
 
