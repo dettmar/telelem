@@ -87,6 +87,18 @@ defmodule Telelem.Ops.FileStoreTest do
     :exit, _ -> :ok
   end
 
+  # Call after observing a killed owner's death, before asserting on the guard.
+  # `:global` drops a dead owner's lock when it handles its own `:DOWN`, which
+  # is not ordered with the one the test receives; until then the directory
+  # still reads as held (`:already_open` / `:busy`). Taking the lock proves it
+  # was dropped. The abandonment marker is neither read nor changed here.
+  defp await_lock_dropped(dir) do
+    lock = {FileStore.dir_key(File.lstat!(dir)), self()}
+    assert :global.set_lock(lock, [node()], 10), "the dead owner's lock was never dropped"
+    :global.del_lock(lock, [node()])
+    :ok
+  end
+
   defp ctx(name), do: %Context{mode: :sandbox, store: {FileStore, name}, revisions: Revision}
 
   defp provisioned(%{dir: dir, rev1: rev1}) do
@@ -430,6 +442,7 @@ defmodule Telelem.Ops.FileStoreTest do
       Process.exit(store, :kill)
       assert_receive {:DOWN, ^ref, :process, ^store, :killed}, 5000
       assert {:error, :killed} = Task.await(opener)
+      await_lock_dropped(c.dir)
 
       before = snapshot(c.dir)
       assert {:error, :abandoned_in_this_vm} = open(c.dir)
@@ -532,6 +545,7 @@ defmodule Telelem.Ops.FileStoreTest do
       end)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5000
+    await_lock_dropped(c.dir)
   end
 
   ## Pre-staging check: canonical size bound and read round trip
@@ -1049,6 +1063,7 @@ defmodule Telelem.Ops.FileStoreTest do
     assert {:error, {:apply_outcome_unknown, %{cause: :store_unavailable, plan_digest: ^d}}} =
              Route.apply(@op, ctx(name), "chat", 1, "b", d)
 
+    await_lock_dropped(c.dir)
     {name, d}
   end
 end
