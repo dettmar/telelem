@@ -16,6 +16,11 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       lowercase-hex SHA-256 in the same order, for verifier enrollment. There
       is no fallback to the OS trust store: `tls_opts/1` passes `cacerts:`
       only.
+    * `connections` says whether a connection to the target may carry more than
+      one request: `:new`, the default of `build/5`, never; `:keep_http1`, as in
+      `Telelem.Wire.Upstream`, "Kept connections". Only
+      `Telelem.Sandbox.Bootstrap` asks for the second. A target made in any
+      other way gets a new connection for every request.
     * `tls_opts/1` also fixes the OTP `ssl` connection option
       `log_level: :none`, so this client connection does not emit the
       handshake/alert reports that OTP `ssl` gates on that option (by default
@@ -30,7 +35,7 @@ defmodule Telelem.Sandbox.VerifiedTarget do
 
   **Remembered CA verdicts.** `check/2` runs many times per request. Whether a
   certificate is a canonical CA certificate depends on its bytes alone, so
-  `build/4` remembers the certificates of each target it accepts, and `check/2`
+  `build/5` remembers the certificates of each target it accepts, and `check/2`
   decodes only certificates it does not find there.
 
     * The key is the complete DER, compared byte for byte. Any other bytes, one
@@ -84,8 +89,8 @@ defmodule Telelem.Sandbox.VerifiedTarget do
   @targets {__MODULE__, :accepted_targets}
 
   @enforce_keys [:deployment_id, :scheme, :host, :address, :port, :cacerts, :ca_sha256]
-  defstruct @enforce_keys
-  @all_keys Enum.sort([:__struct__ | @enforce_keys])
+  defstruct @enforce_keys ++ [connections: :new]
+  @all_keys Enum.sort([:__struct__, :connections | @enforce_keys])
 
   @type t :: %__MODULE__{
           deployment_id: String.t(),
@@ -94,12 +99,14 @@ defmodule Telelem.Sandbox.VerifiedTarget do
           address: :inet.ip_address(),
           port: 1..65535,
           cacerts: [binary()],
-          ca_sha256: [String.t()]
+          ca_sha256: [String.t()],
+          connections: :new | :keep_http1
         }
 
   @doc "Build from already-decoded parts; returns the same errors `check/2` would."
-  @spec build(String.t(), String.t(), term(), [binary()]) :: {:ok, t()} | {:error, atom()}
-  def build(id, host, port, cacerts) do
+  @spec build(String.t(), String.t(), term(), [binary()], :new | :keep_http1) ::
+          {:ok, t()} | {:error, atom()}
+  def build(id, host, port, cacerts, connections \\ :new) do
     with {:ok, addr} <- loopback(host) do
       t = %__MODULE__{
         deployment_id: id,
@@ -108,7 +115,8 @@ defmodule Telelem.Sandbox.VerifiedTarget do
         address: addr,
         port: port,
         cacerts: cacerts,
-        ca_sha256: Enum.map(List.wrap(cacerts), &sha256/1)
+        ca_sha256: Enum.map(List.wrap(cacerts), &sha256/1),
+        connections: connections
       }
 
       with :ok <- check(t, id) do
@@ -147,6 +155,7 @@ defmodule Telelem.Sandbox.VerifiedTarget do
       t.scheme != :https -> {:error, :scheme_not_https}
       loopback(t.host) != {:ok, t.address} -> {:error, :non_loopback_host}
       not (is_integer(t.port) and t.port in 1..65535) -> {:error, :invalid_port}
+      t.connections not in [:new, :keep_http1] -> {:error, :invalid_connections}
       not ca_set?(t.cacerts) -> {:error, :invalid_fixture_ca}
       t.ca_sha256 != Enum.map(t.cacerts, &sha256/1) -> {:error, :ca_digest_mismatch}
       true -> :ok

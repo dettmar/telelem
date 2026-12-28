@@ -65,6 +65,8 @@ defmodule Telelem.Sandbox.BootstrapTest do
              b.fixture_targets
 
     assert [_] = a.cacerts
+    # Reuse is asked for here and nowhere else.
+    for {_, t} <- b.fixture_targets, do: assert(t.connections == :keep_http1)
     assert VerifiedTarget.tls_opts(a)[:verify] == :verify_peer
     assert VerifiedTarget.tls_opts(a)[:log_level] == :none
 
@@ -534,6 +536,22 @@ defmodule Telelem.Sandbox.BootstrapTest do
     assert {:error, :invalid_fixture_ca} = VerifiedTarget.build("a", "127.0.0.1", 1, [der, der])
     assert {:error, :non_canonical_host} = VerifiedTarget.build("a", "0:0:0:0:0:0:0:1", 1, [der])
     assert {:error, :invalid_port} = VerifiedTarget.build("a", "127.0.0.1", 0, [der])
+  end
+
+  test "a target is not reused unless it says so, and the document cannot say it", %{tmp_dir: d} do
+    %{cert: der} = :public_key.pkix_test_root_cert(~c"x", [])
+    assert {:ok, %{connections: :new}} = VerifiedTarget.build("a", "127.0.0.1", 1, [der])
+
+    for c <- [nil, true, "new", :keep, :http2] do
+      assert {:error, :invalid_connections} =
+               VerifiedTarget.build("a", "127.0.0.1", 1, [der], c)
+    end
+
+    r = setup_roots(d)
+    t = Map.put(doc(r)["fixture_targets"]["b"], "connections", "new")
+
+    assert {:error, {:unknown_or_missing_target_keys, "b"}} =
+             Bootstrap.from_map(doc(r, target(r, "b", t)), r.opts)
   end
 
   test "rejected documents never reach the filesystem checks", %{tmp_dir: d} do

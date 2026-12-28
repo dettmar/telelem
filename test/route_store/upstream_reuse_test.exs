@@ -109,6 +109,92 @@ defmodule RouteStore.UpstreamReuseTest do
     stopped!(g)
   end
 
+  # ── targets without reuse ───────────────────────────────────────────────
+
+  # The sandbox bootstrap marks its targets for reuse. `new:` takes that mark away, which
+  # is what a target made in any other way has.
+  test "a target that does not allow reuse: a new connection for every request, none kept", ctx do
+    g = gateway!(ctx, a: fn {n, k} -> ok("#{n}, #{k}") end, new: [:a])
+
+    ids =
+      for n <- 1..2 do
+        id = served!(g, "body #{n}", "#{n}, 1")
+        none_kept!(g)
+        id
+      end
+
+    for id <- ids, do: assert(receipt!(g, id) == {"done", @done_events})
+    for n <- 1..2, do: assert_receive({:a, {:closed, ^n}}, @t)
+    assert requests(:a) == [{1, 1, "body 1"}, {2, 1, "body 2"}]
+    assert conns(:a) == 2
+    untouched!(:b)
+    stopped!(g)
+  end
+
+  # The same bytes as in the "KNOWN LIMIT" tests below, sent on the first connection while
+  # the second request waits for its answer.
+  for {name, stray} <- [
+        {"the start of a stream", :start},
+        {"a whole stream", :answer},
+        {"an error answer", @timeout}
+      ] do
+    @stray stray
+    test "without reuse, bytes of another request reach nobody: #{name}", ctx do
+      # A frozen upstream does not close its side, so it can go on sending.
+      script = fn {n, _} -> if n == 1, do: ok("from 1") ++ [:freeze], else: [:hold] end
+      g = gateway!(ctx, a: script, new: [:a])
+      served!(g, "one", "from 1")
+      ask = Task.async(fn -> chat(g, "two") end)
+      assert_receive {:a, {:holding, 2}}, @t
+      conns = peers()
+      Peer.tell(conns, 1, [bytes(@stray)])
+      Peer.tell(conns, 2, ok("from 2"))
+      id = whole!(Task.await(ask, @t), "from 2")
+      assert receipt!(g, id) == {"done", @done_events}
+      assert requests(:a) == [{1, 1, "one"}, {2, 1, "two"}]
+      none_kept!(g)
+      Process.exit(conns[1], :kill)
+      untouched!(:b)
+      stopped!(g)
+    end
+  end
+
+  for {name, new, a_conns, b_conns} <- [
+        {"a kept primary with a backup that is not", :b, 1, 2},
+        {"a primary that is not kept with a kept backup", :a, 2, 1}
+      ] do
+    @new new
+    @want {a_conns, b_conns}
+    test "each target decides for itself: #{name}", ctx do
+      g = gateway!(ctx, new: [@new])
+      {a_conns, b_conns} = @want
+
+      for body <- ["one", "two"] do
+        id = served!(g, body, "from a")
+        if @new == :a, do: none_kept!(g), else: kept!(g, 1)
+        assert receipt!(g, id) == {"done", @done_events}
+      end
+
+      assert conns_of(requests(:a)) == [1, a_conns]
+      untouched!(:b)
+
+      # Now "a" refuses, and its kept connection, if any, is gone.
+      Peer.stop(g.a)
+      if @new == :b, do: Peer.tell(peers(), 1, [:close])
+      kept!(g, 0)
+
+      for body <- ["three", "four"] do
+        id = served!(g, body, "from b")
+        if @new == :b, do: none_kept!(g), else: kept!(g, 1)
+        assert receipt!(g, id) == {"done", @backup_events}
+      end
+
+      assert conns_of(requests(:b)) == [1, b_conns]
+      assert {conns(:a), conns(:b)} == @want
+      stopped!(g)
+    end
+  end
+
   # ── dead before the permission ──────────────────────────────────────────
 
   for {name, steps} <- [
@@ -646,6 +732,8 @@ defmodule RouteStore.UpstreamReuseTest do
     end
   end
 
+  defp conns_of(requests), do: for({n, _, _} <- requests, do: n)
+
   # Not even a handshake.
   defp untouched!(lane) do
     {:messages, ms} = Process.info(self(), :messages)
@@ -667,6 +755,12 @@ defmodule RouteStore.UpstreamReuseTest do
     end)
   end
 
+  # One look, without a wait: the idle limit would empty the holder in the end.
+  defp none_kept!(g) do
+    counts = g.c.holder |> Holder.current() |> Holder.counts()
+    assert counts == %{idle: 0, offered: 0, lent: 0, closing: 0}
+  end
+
   # Returns the dead one, once there is another.
   defp kill_holder!(g) do
     old = Holder.current(g.c.holder)
@@ -680,7 +774,9 @@ defmodule RouteStore.UpstreamReuseTest do
   # ── gateway ─────────────────────────────────────────────────────────────
 
   # `lanes`: a `Peer` script, or see lane!/3, for "a" and "b". Both answer by default.
+  # `new:` lists the lanes whose target does not allow reuse.
   defp gateway!(%{tmp_dir: dir}, lanes, deadline_ms \\ 30_000) do
+    {new, lanes} = Keyword.pop(lanes, :new, [])
     pki = pki()
     lanes = Keyword.merge([a: fn _ -> ok("from a") end, b: fn _ -> ok("from b") end], lanes)
     peers = for {lane, script} <- lanes, into: %{}, do: {lane, lane!(pki, lane, script)}
@@ -727,6 +823,12 @@ defmodule RouteStore.UpstreamReuseTest do
     }
 
     {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
+
+    bindings =
+      for lane <- new, reduce: bindings do
+        b -> put_in(b.fixture_targets["#{lane}"].connections, :new)
+      end
+
     auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
     {:ok, c} = C.start(spec)

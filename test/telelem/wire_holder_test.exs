@@ -509,6 +509,18 @@ defmodule Telelem.WireHolderTest do
     end
   end
 
+  test ":reuse is refused for a target that does not allow it, which is the default", ctx do
+    c = kept!(ctx, fn _ -> [] end)
+    {:ok, new} = VerifiedTarget.build("a", "127.0.0.1", c.peer.port, [ctx.pki.ca])
+    assert new == %{c.target | connections: :new}
+    opts = payload(c, self(), now() + 10_000, target: new)
+    e = assert_raise ArgumentError, fn -> Upstream.validate_guarded!(opts) end
+    assert e.message == "Upstream gate: :reuse is not allowed for this target"
+    # Without it, or with nil, the same payload is valid.
+    assert %{} = Upstream.validate_guarded!(Keyword.delete(opts, :reuse))
+    assert %{} = Upstream.validate_guarded!(Keyword.put(opts, :reuse, nil))
+  end
+
   # ── changing hands ──────────────────────────────────────────────────────
 
   test "the attempt dies at each step of giving back: no socket stays open", ctx do
@@ -1198,7 +1210,7 @@ defmodule Telelem.WireHolderTest do
   # ── helpers ─────────────────────────────────────────────────────────────
 
   defp target!(id, port, cas) do
-    {:ok, t} = VerifiedTarget.build(id, "127.0.0.1", port, cas)
+    {:ok, t} = VerifiedTarget.build(id, "127.0.0.1", port, cas, :keep_http1)
     t
   end
 
