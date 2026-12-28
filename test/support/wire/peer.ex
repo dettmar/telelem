@@ -69,7 +69,7 @@ defmodule Telelem.Test.Wire.Peer do
       {:ok, s} ->
         report(test, {:conn, n, self()})
         :ok = :ssl.setopts(s, active: true)
-        serve(%{s: s, n: n, k: 1, buf: "", test: test, script: script})
+        serve(%{s: s, n: n, k: 1, buf: "", missing: 0, test: test, script: script})
 
       _ ->
         report(test, {:handshake_failed, n})
@@ -78,21 +78,36 @@ defmodule Telelem.Test.Wire.Peer do
 
   defp serve(%{s: s} = c) do
     receive do
-      {:ssl, ^s, data} -> requests(%{c | buf: c.buf <> data})
+      {:ssl, ^s, data} -> received(c, data)
       {:ssl_closed, ^s} -> report(c.test, {:closed, c.n})
       {:ssl_error, ^s, _} -> report(c.test, {:closed, c.n})
       {:steps, from, ref, steps} -> steps(c, steps, {from, ref})
     end
   end
 
+  # `missing` is what a body still lacks once its head is there. Until then its parts are only
+  # collected: to join and split the buffer at every record copies it each time, which took
+  # 4 s for 16 MiB.
+  defp received(%{missing: 0} = c, data), do: requests(%{c | buf: c.buf <> data})
+
+  defp received(c, data) when byte_size(data) < c.missing,
+    do: serve(%{c | buf: [c.buf | data], missing: c.missing - byte_size(data)})
+
+  defp received(c, data),
+    do: requests(%{c | buf: IO.iodata_to_binary([c.buf | data]), missing: 0})
+
   defp requests(c) do
-    with [head, rest] <- String.split(c.buf, "\r\n\r\n", parts: 2),
-         [_, len] = Regex.run(~r/content-length: (\d+)/i, head),
-         len = String.to_integer(len),
-         true <- byte_size(rest) >= len do
-      {body, rest} = :erlang.split_binary(rest, len)
-      report(c.test, {:request, c.n, c.k, body})
-      steps(%{c | buf: rest, k: c.k + 1}, c.script.({c.n, c.k}), nil)
+    with [head, rest] <- String.split(c.buf, "\r\n\r\n", parts: 2) do
+      [_, len] = Regex.run(~r/content-length: (\d+)/i, head)
+      len = String.to_integer(len)
+
+      if byte_size(rest) >= len do
+        {body, rest} = :erlang.split_binary(rest, len)
+        report(c.test, {:request, c.n, c.k, body})
+        steps(%{c | buf: rest, k: c.k + 1}, c.script.({c.n, c.k}), nil)
+      else
+        serve(%{c | missing: len - byte_size(rest)})
+      end
     else
       _ -> serve(c)
     end
@@ -131,7 +146,7 @@ defmodule Telelem.Test.Wire.Peer do
 
   defp steps(c, [], told) do
     told(told)
-    if c.buf == "", do: serve(c), else: requests(c)
+    if c.buf == "" or c.missing > 0, do: serve(c), else: requests(c)
   end
 
   defp report({pid, wrap}, message), do: send(pid, wrap.(message))
