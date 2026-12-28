@@ -5,8 +5,8 @@ defmodule Telelem.Wire.Holder do
   never sends, never parses and never starts a connection.
 
   The ordinary composition starts one, under `start_supervisor/1`, and
-  `Telelem.Serve.Primary` passes it to every attempt (`:reuse`, see
-  `Telelem.Wire.Upstream`, "Kept connections").
+  `Telelem.Serve.Primary` passes it to every attempt whose target allows it (`:reuse`,
+  see `Telelem.Wire.Upstream`, "Kept connections").
 
   ## What it promises
 

@@ -151,6 +151,15 @@ defmodule Telelem.Serve.FallbackTest do
     refusal_reported!(c)
   end
 
+  # Each target decides for itself. `upstream_reuse_test.exs` shows the effect.
+  test "a backup that does not allow reuse gets no holder", ctx do
+    c = opened!(ctx, new: "b")
+    assert c.handle.backup.guard_opts[:upstream][:reuse] == nil
+    send(c.r, :serve)
+    assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, _, _}}, @io
+    refusal_reported!(c)
+  end
+
   # ── the backup serves ───────────────────────────────────────────────────
 
   # Both role assignments: the backup is the plan's, not a fixed lane.
@@ -712,7 +721,7 @@ defmodule Telelem.Serve.FallbackTest do
       Ingress.config(
         authenticate: fn _ -> Principal.new(@tenant, "caller", :sandbox, [:dispatch]) end,
         context: %Context{mode: :sandbox, store: {MemoryStore, ctx.routes}, revisions: Revision},
-        bindings: bindings!(ctx, ports),
+        bindings: bindings!(ctx, ports, opts[:new]),
         route_id: "chat",
         max_attempts: Keyword.get(opts, :max_attempts, 2),
         deadline_ceiling_ms: 60_000,
@@ -742,7 +751,8 @@ defmodule Telelem.Serve.FallbackTest do
   defp holder_spec,
     do: %{id: :holder, start: {Holder, :start_supervisor, []}, type: :supervisor}
 
-  defp bindings!(ctx, ports) do
+  # `new`: the one target that does not allow reuse, or nil.
+  defp bindings!(ctx, ports, new) do
     fx = Path.join(ctx.dir, "fx")
     sb = Path.join(ctx.dir, "sbx")
     store_dir = Path.join(sb, "store")
@@ -763,7 +773,7 @@ defmodule Telelem.Serve.FallbackTest do
     }
 
     {:ok, b} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
-    b
+    if new, do: put_in(b.fixture_targets[new].connections, :new), else: b
   end
 
   # Bound and never listening: the kernel refuses every connect, and nothing

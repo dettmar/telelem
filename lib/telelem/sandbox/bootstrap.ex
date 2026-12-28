@@ -254,7 +254,8 @@ defmodule Telelem.Sandbox.Bootstrap do
     Enum.reduce_while(specs, {:ok, %{}}, fn {id, s}, {:ok, acc} ->
       with {:ok, pem} <- ca_source(s.ca, pol),
            {:ok, ders} <- ca_ders(pem),
-           {:ok, t} <- VerifiedTarget.build(id, s.host, s.port, ders) do
+           # The one place that asks for reuse: these are synthetic fixtures (D-035).
+           {:ok, t} <- VerifiedTarget.build(id, s.host, s.port, ders, :keep_http1) do
         {:cont, {:ok, Map.put(acc, id, t)}}
       else
         {:error, r} -> {:halt, {:error, {r, id}}}

@@ -1,5 +1,5 @@
 defmodule Telelem.Sandbox.VerifiedTargetCACheckTest do
-  # `VerifiedTarget.build/4` remembers the CA certificates it accepted, so that
+  # `VerifiedTarget.build/5` remembers the CA certificates it accepted, so that
   # `check/2` does not decode them on every call. These tests hold that this
   # saves work and changes no answer:
   #

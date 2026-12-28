@@ -119,6 +119,8 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 **Upstream connections (D-034).** After a complete exchange the gateway keeps the connection to the deployment, and a later attempt may use it instead of opening one. While a request runs, its attempt is the connection's only owner. In between, one process, the holder, owns it. That process sends nothing and parses nothing.
 
+*For which targets.* Only for one that is marked for it, and only the sandbox bootstrap marks its synthetic targets. A target that says nothing gets a new connection for every request, which is closed at the end. That holds for a server on loopback too, and for each deployment of a route by itself: a backup without reuse can stand behind a preferred deployment with it. The bootstrap document has no setting for this. The rest of this section is about marked targets.
+
 *What is kept.* Only a connection whose stream was a completed answer (below) and ended exactly where its framing says, with nothing after it, and not one that carried a request body above 1 MiB. The upstream did not say `Connection: close`, and no cancel, stop or deadline had arrived. After every other end the attempt closes the connection.
 
 *Who can use it.* An attempt for the same tenant, deployment, address and port, with the same TLS and socket options, CA certificates included.
@@ -151,7 +153,7 @@ The rest, about 250, is for the gateway's own files (about 20 in a test) and for
 
 *Known limits:*
 
-- **Bytes that nobody asked for.** Directly before the request the attempt looks once more whether anything arrived on a kept connection. If the upstream sends something after that look and before it has the request, the gateway takes it for the answer; HTTP/1.1 has no way to tell. **So a client can get output that belongs to another request.** That request was for the same tenant and deployment, because only those share a connection. What the client sees depends on the bytes:
+- **Bytes that nobody asked for** (sandbox targets only: without reuse, no connection has carried an earlier request). Directly before the request the attempt looks once more whether anything arrived on a kept connection. If the upstream sends something after that look and before it has the request, the gateway takes it for the answer; HTTP/1.1 has no way to tell. **So a client can get output that belongs to another request.** That request was for the same tenant and deployment, because only those share a connection. What the client sees depends on the bytes:
 
   | The upstream sent, unasked | The client gets | Receipt |
   | --- | --- | --- |

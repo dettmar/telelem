@@ -103,6 +103,30 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
+  for {name, lane, opts} <- [
+        {"the preferred deployment", :a, [new: "a"]},
+        {"the backup, with a preferred one that is", :b, [new: "b", a: :refusing]}
+      ] do
+    @lane lane
+    @opts opts
+    test "a target that does not allow reuse, #{name}: a new connection for every body, small or large, and none kept",
+         ctx do
+      g = gateway!(ctx, @opts)
+
+      for {bytes, n} <- Enum.with_index([100, 2 * @mib, @mib, @mib + 1, 100], 1) do
+        assert %{status: 200} = parsed(chat!(g, body(bytes)))
+        # One look, without a wait: the idle limit would empty the holder in the end.
+        counts = g.c.holder |> Telelem.Wire.Holder.current() |> Telelem.Wire.Holder.counts()
+        assert counts == %{idle: 0, offered: 0, lent: 0, closing: 0}
+        assert_received {@lane, {:request, ^n, 1, _}}
+        assert_receive {@lane, {:closed, ^n}}, @soon
+      end
+
+      empty!(g)
+      stopped!(g)
+    end
+  end
+
   test "too large for any route, or for this one: 413, with nothing taken and nothing sent",
        ctx do
     g = gateway!(ctx)
@@ -803,8 +827,8 @@ defmodule RouteStore.LargeBodiesTest do
   defp script(g, steps), do: true = :ets.insert(g.does, {:steps, steps})
   defp whole, do: [@head, chunk(all("answer")), @last]
 
-  # Options: `deadline_ms`, `body_ms`, `limit` of the budget, and for a lane `:refusing`,
-  # `:deaf`, `{:reads_all, bytes}` or `{:answers_unread, bytes}`.
+  # Options: `deadline_ms`, `body_ms`, `limit` of the budget, `new` (the one deployment whose
+  # target does not allow reuse), and for a lane `:refusing`, `:deaf`, `{:reads_all, bytes}` or `{:answers_unread, bytes}`.
   defp gateway!(%{tmp_dir: dir}, opts \\ []) do
     dir = Path.join(dir, "#{System.unique_integer([:positive])}")
     pki = pki()
@@ -873,6 +897,12 @@ defmodule RouteStore.LargeBodiesTest do
     }
 
     {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
+
+    bindings =
+      if new = opts[:new],
+        do: put_in(bindings.fixture_targets[new].connections, :new),
+        else: bindings
+
     auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
 
