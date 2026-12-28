@@ -13,7 +13,16 @@ defmodule Telelem.Receipts.ReceiptTest do
   alias Telelem.Receipts.{Event, Receipt}
 
   @clean %{lost?: false, evicted?: false, writer_conflict?: false}
-  @kinds [:ingress, :dispatch, :connect_refused, :commit, :terminal, :authority_down]
+  @kinds [
+    :ingress,
+    :dispatch,
+    :connect_refused,
+    :upstream_refused,
+    :attempt_failed,
+    :commit,
+    :terminal,
+    :authority_down
+  ]
 
   defp event(kind, outcome \\ :done) do
     {:ok, e} =

@@ -53,7 +53,7 @@ defmodule Telelem.Receipts.EventTest do
           deployment_id: id,
           route_rev: 0x7FFFFFFFFFFFFFFF,
           at_ms: -0x8000000000000000,
-          kind: :connect_refused,
+          kind: :upstream_refused,
           outcome: :incomplete,
           exposure: :possible
       })
@@ -61,9 +61,9 @@ defmodule Telelem.Receipts.EventTest do
     assert byte_size(Event.encode(e)) <= 512
 
     # `fits?/2` skips the encoding from this size on.
-    assert byte_size(Event.encode(e)) == 313
-    assert Event.fits?(e, 313)
-    refute Event.fits?(e, 312)
+    assert byte_size(Event.encode(e)) == 314
+    assert Event.fits?(e, 314)
+    refute Event.fits?(e, 313)
 
     {:ok, small} = Event.new(@example)
     size = byte_size(Event.encode(small))

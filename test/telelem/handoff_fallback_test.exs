@@ -2,7 +2,9 @@ defmodule Telelem.HandoffFallbackTest do
   @moduledoc """
   The proved pre-send refusal of `Telelem.Handoff` (`refused/2`), its
   `connect_refused` evidence, and the one backup it can open
-  (`coordinator_grant: {:refusal_backup, units}`).
+  (`coordinator_grant: {:refusal_backup, units}`). Then the same backup after another
+  failure of the primary (`failed/3` with `retry_on`), which nothing on the serving path
+  uses yet: what it records, and each condition that keeps it closed.
 
   Listener-free except for the one case named below. One `Telelem.Instance`,
   its real `Telelem.Admission.Authority` (one slot, units for exactly one
@@ -46,14 +48,14 @@ defmodule Telelem.HandoffFallbackTest do
     permissions: [:receipt_read]
   }
 
-  setup %{tmp_dir: dir} do
-    # One slot and one attempt's units: a backup fits only if the refused
-    # primary's grant is released before the backup reserves.
+  setup %{tmp_dir: dir} = tags do
+    # One slot: a backup fits only if the primary's grant freed it before the
+    # backup reserves. Units for one attempt too, unless the test's tag says two.
     sup =
       start_supervised!({
         Instance,
         id: :handoff_fallback_gw,
-        limits: %{slots: 1, units: @units},
+        limits: %{slots: 1, units: @units * Map.get(tags, :sends, 1)},
         spool_dir: Path.join(dir, "spool"),
         reserve_ttl: nil
       })
@@ -498,6 +500,247 @@ defmodule Telelem.HandoffFallbackTest do
     assert [:ingress, :connect_refused, :terminal] = kinds!(ctx, "register")
   end
 
+  # ── retry after another failure (`failed/3`) ────────────────────────────
+
+  test "retry_on takes only the two classes, and only with a backup", ctx do
+    base = h_opts(ctx, "retry-opts", [])
+
+    for bad <- [nil, :upstream_refused, [:connect_refused], [:upstream_refused, :other]] do
+      assert {:error, {:bad_option, :retry_on}} = Handoff.start([retry_on: bad] ++ base),
+             inspect(bad)
+    end
+
+    one = h_opts(ctx, "retry-opts", one_primary: true, retry_on: [:upstream_refused])
+    assert {:error, {:bad_option, :retry_on}} = Handoff.start(one)
+  end
+
+  @tag sends: 2
+  test "R3: refused by the upstream, then the backup completes: two sends, one per deployment",
+       ctx do
+    trace_receive!(ctx.auth)
+    r = start_h!(ctx, "r3", retry_on: [:upstream_refused])
+    %{h: h} = r
+    p = sent!(r, :primary)
+    assert :ok = step!(p, {:failed, :upstream_refused})
+    assert_receive {@tag_h, ^h, {:fallback, :backup}}, @t
+
+    # The evidence is there as soon as the requester can know.
+    assert [_, _, {:upstream_refused, 1, "a", :none, :possible}] = events!(ctx, "r3")
+
+    b = sent!(r, :backup)
+    # The primary's slot is free, its units are not.
+    assert [{gid1, %{owner: ^p, state: :unresolved}}, {gid2, %{owner: ^b, state: :dispatched}}] =
+             grants(ctx.auth)
+
+    snap = Authority.snapshot(ctx.auth)
+    assert {snap.active, snap.encumbered_units} == {1, 2 * @units}
+
+    assert :release = step!(b, :ready)
+    assert :ok = step!(b, {:transfer, "chunk"})
+    assert :ok = step!(b, {:finish, :t, @marker})
+    assert :ok = Handoff.terminal_written(h, :ok)
+    assert_receive {@tag_h, ^h, {:done, :t}}, @t
+
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:dispatch, 1, "a", :none, :possible},
+             {:upstream_refused, 1, "a", :none, :possible},
+             {:dispatch, 2, "b", :none, :possible},
+             {:commit, 2, "b", :none, :possible},
+             {:terminal, 0, :none, :done, :possible}
+           ] = events!(ctx, "r3")
+
+    assert %{completeness: :complete, exposure: :possible} = lookup!(ctx, "r3")
+
+    assert :ok = step!(b, {:cleanup, :possible})
+    assert %{winner: :backup, possible_charges: [:primary, :backup]} = closed!(r)
+
+    # The slot is freed before the backup asks for one.
+    assert [
+             {:reserve, _, ^p, @units},
+             {:authorize, ^gid1},
+             {:cancel, ^gid1},
+             {:reserve, _, ^b, @units},
+             {:authorize, ^gid2}
+           ] = authority_requests!(ctx.auth, h)
+
+    # One permission each, which the requester can count.
+    assert_received {@tag_h, ^h, {:permitted, :primary}}
+    assert_received {@tag_h, ^h, {:permitted, :backup}}
+    refute_received {@tag_h, ^h, {:permitted, _}}
+    refute_received {:fake_http, _}
+    refute_received {@tag_h, ^h, {:fallback, _}}
+  end
+
+  @tag sends: 3
+  test "R4: the backup fails too: the end, although units for a third send are left", ctx do
+    r = start_h!(ctx, "r4", retry_on: [:upstream_refused, :attempt_failed])
+    %{h: h} = r
+    p = sent!(r, :primary)
+    assert :ok = step!(p, {:failed, :attempt_failed})
+    assert_receive {@tag_h, ^h, {:fallback, :backup}}, @t
+    b = sent!(r, :backup)
+    assert :ok = step!(b, {:failed, :upstream_refused})
+    assert_receive {@tag_h, ^h, {:failed, :no_winner}}, @t
+    assert %{possible_charges: [:primary, :backup]} = closed!(r)
+    refute_received {@tag_h, ^h, {:fallback, _}}
+
+    # Only what opened the backup is recorded.
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:dispatch, 1, "a", :none, :possible},
+             {:attempt_failed, 1, "a", :none, :possible},
+             {:dispatch, 2, "b", :none, :possible},
+             {:terminal, 0, :none, :failed, :possible}
+           ] = events!(ctx, "r4")
+  end
+
+  test "a failure before the send permission: nothing was sent, and the unit comes back", ctx do
+    r = start_h!(ctx, "unsent", retry_on: [:attempt_failed])
+    %{h: h} = r
+    p = fake(r, :primary)
+    assert {:ok, _} = step!(p, :attach)
+    assert :ok = step!(p, {:failed, :attempt_failed})
+    assert_receive {@tag_h, ^h, {:fallback, :backup}}, @t
+
+    # There are units for one attempt only.
+    b = sent!(r, :backup)
+    assert :ok = step!(b, {:cleanup, :possible})
+    assert_receive {@tag_h, ^h, {:failed, :no_winner}}, @t
+    assert %{possible_charges: [:backup]} = closed!(r)
+
+    assert [
+             {:ingress, 0, :none, :none, :none},
+             {:attempt_failed, 1, "a", :none, :none},
+             {:dispatch, 2, "b", :none, :possible},
+             {:terminal, 0, :none, :failed, :possible}
+           ] = events!(ctx, "unsent")
+  end
+
+  # Each case fails exactly one condition of the coordinator's step. Everything else
+  # would allow the backup, also the units.
+  @tag sends: 2
+  test "each condition alone keeps the backup closed, and the answer is that of a cleanup",
+       ctx do
+    both = [:upstream_refused, :attempt_failed]
+
+    for {id, retry_on, class, before, reason} <- [
+          {"off", nil, :upstream_refused, :sent, :no_winner},
+          {"class-1", [:upstream_refused], :attempt_failed, :sent, :no_winner},
+          {"class-2", [:attempt_failed], :upstream_refused, :sent, :no_winner},
+          {"not-sent", both, :upstream_refused, :attached, :no_winner},
+          {"elected", both, :attempt_failed, :elected, :winner_closed},
+          {"cancelled", both, :attempt_failed, :cancelled, :client_gone},
+          {"no-backup", both, :attempt_failed, :backup_closed, :no_winner},
+          {"asked", both, :attempt_failed, :asked, :no_winner},
+          {"late", both, :attempt_failed, :late, :no_winner}
+        ] do
+      opts =
+        case before do
+          :late -> [deadline: now() + @window]
+          :backup_closed -> [register_timeout: @window]
+          _ -> []
+        end
+
+      r = start_h!(ctx, id, opts ++ if(retry_on, do: [retry_on: retry_on], else: []))
+      %{h: h} = r
+      p = fake(r, :primary)
+      assert {:ok, _} = step!(p, :attach)
+
+      if before not in [:attached, :asked],
+        do: assert(:ok = step!(p, :begin_dispatch))
+
+      case before do
+        :elected ->
+          assert :release = step!(p, :ready)
+
+        :cancelled ->
+          assert :ok = Handoff.cancel(h, :client_gone)
+
+        :backup_closed ->
+          assert_receive {@trace, ^h, {:attempt_closed, :backup, :never_registered, :none}},
+                         @window + @t
+
+        _ ->
+          :ok
+      end
+
+      case before do
+        :asked -> fail_while_asking!(ctx.auth, h, p, class)
+        :late -> fail_late!(h, p, class)
+        _ -> assert :ok = step!(p, {:failed, class})
+      end
+
+      assert_receive {@tag_h, ^h, {:failed, ^reason}}, @t
+      _ = closed!(r)
+      refute_received {@tag_h, ^h, {:fallback, _}}, id
+
+      dispatch = if before in [:attached, :asked], do: [], else: [:dispatch]
+      assert {id, kinds!(ctx, id)} == {id, [:ingress] ++ dispatch ++ [:terminal]}
+
+      Process.exit(p, :kill)
+      settle_all!(ctx.auth)
+    end
+  end
+
+  @tag sends: 3
+  test "only the registered attempt can report a failure, and only once", ctx do
+    r = start_h!(ctx, "retry-callers", retry_on: [:attempt_failed])
+    %{h: h} = r
+    b = fake(r, :backup)
+    p = sent!(r, :primary)
+
+    assert {:error, :not_attached} = Handoff.failed(h, :primary, :attempt_failed)
+    assert {:error, :unknown_attempt} = Handoff.failed(h, :other, :attempt_failed)
+    assert {:error, :not_attached} = step!(b, {:failed, :attempt_failed})
+    assert %{grant: :authorized, outcome: nil} = Handoff.status(h)
+    refute_received {@tag_h, ^h, {:fallback, _}}
+
+    assert :ok = step!(p, {:failed, :attempt_failed})
+    assert_receive {@tag_h, ^h, {:fallback, :backup}}, @t
+
+    for again <- [{:failed, :attempt_failed}, :refused, {:cleanup, :possible}],
+        do: assert({:error, :duplicate} = step!(p, again))
+
+    assert {:cancel, :closed} = step!(p, :begin_dispatch)
+    refute_received {@tag_h, ^h, {:fallback, _}}
+    assert [:ingress, :dispatch, :attempt_failed] = kinds!(ctx, "retry-callers")
+  end
+
+  @tag sends: 2
+  test "between the attempts: the deadline or a taken slot ends it, with the first send's exposure",
+       ctx do
+    for {id, opts, reason} <- [
+          {"retry-slot", [], :admission_refused},
+          {"retry-deadline", [deadline: now() + @window], :dispatch_deadline}
+        ] do
+      r = start_h!(ctx, id, [retry_on: [:upstream_refused]] ++ opts)
+      %{h: h} = r
+      p = sent!(r, :primary)
+      assert :ok = step!(p, {:failed, :upstream_refused})
+      assert_receive {@tag_h, ^h, {:fallback, :backup}}, @t
+
+      if reason == :admission_refused do
+        other = idle()
+        assert {:ok, _} = Authority.reserve(ctx.auth, :other_work, other, @units)
+        b = fake(r, :backup)
+        assert {:cancel, :admission_refused} = step!(b, :attach)
+        assert :ok = step!(b, {:cleanup, :none})
+        Process.exit(other, :kill)
+      end
+
+      assert_receive {@tag_h, ^h, {:failed, ^reason}}, @window + @t
+      assert %{possible_charges: [:primary]} = closed!(r)
+      refute_received {:fake_http, _}
+
+      assert [_, _, {:upstream_refused, 1, "a", _, _}, {:terminal, 0, :none, :failed, :possible}] =
+               events!(ctx, id)
+
+      Process.exit(p, :kill)
+      settle_all!(ctx.auth)
+    end
+  end
+
   # ── the real gated attempt ──────────────────────────────────────────────
 
   test "real dials refused by the kernel: classified, recorded and failed over once", ctx do
@@ -574,7 +817,7 @@ defmodule Telelem.HandoffFallbackTest do
       trace: self(),
       cleanup_timeout: 60_000,
       register_timeout: Keyword.get(opts, :register_timeout, 60_000)
-    ]
+    ] ++ Keyword.take(opts, [:retry_on])
   end
 
   defp start_h!(ctx, request_id, opts \\ []) do
@@ -613,6 +856,7 @@ defmodule Telelem.HandoffFallbackTest do
   defp fake_step(:attach, s), do: Handoff.attach_grant(s.h, s.id, deadline: s.d)
   defp fake_step(:legacy_attach, s), do: Handoff.attach(s.h, s.id)
   defp fake_step(:refused, s), do: Handoff.refused(s.h, s.id)
+  defp fake_step({:failed, class}, s), do: Handoff.failed(s.h, s.id, class)
   defp fake_step(:ready, s), do: Handoff.ready(s.h, s.id)
   defp fake_step({:transfer, chunk}, s), do: Handoff.transfer(s.h, chunk)
   defp fake_step({:finish, t, m}, s), do: Handoff.finish(s.h, t, m, deadline: s.d)
@@ -636,6 +880,53 @@ defmodule Telelem.HandoffFallbackTest do
   end
 
   defp step!(fake, step), do: await_step!(fake, step_async(fake, step))
+
+  # A new fake attempt that was permitted and has sent.
+  defp sent!(r, id) do
+    pid = fake(r, id)
+    assert {:ok, _} = step!(pid, :attach)
+    assert :ok = step!(pid, :begin_dispatch)
+    assert_receive {:fake_http, ^pid}, @t
+    pid
+  end
+
+  # The report arrives while the authorize has no reply yet. The attempt itself is
+  # blocked in that call, so the test sends it in the attempt's name.
+  defp fail_while_asking!(auth, h, p, class) do
+    :ok = :sys.suspend(auth)
+    ref = step_async(p, :begin_dispatch)
+    await_mailbox!(auth, &Enum.any?(&1, fn m -> match?({_, {^h, _}, {:authorize, _}}, m) end))
+    send(h, {:"$gen_call", {p, make_ref()}, {:failed, :primary, class}})
+    assert {:cancel, :closed} = await_step!(p, ref)
+    :ok = :sys.resume(auth)
+  end
+
+  # Queued before the deadline, handled after it.
+  defp fail_late!(h, p, class) do
+    :ok = :sys.suspend(h)
+    ref = step_async(p, {:failed, class})
+
+    await_mailbox!(
+      h,
+      &Enum.any?(&1, fn m -> match?({:terminal_deadline, _}, m) end),
+      @window + @t
+    )
+
+    :ok = :sys.resume(h)
+    assert :ok = await_step!(p, ref)
+  end
+
+  # Ends every case's work, so that the next one finds all units and the slot.
+  defp settle_all!(auth, until \\ now() + @t) do
+    snap = Authority.snapshot(auth)
+    for {gid, %{state: :unresolved}} <- snap.grants, do: Authority.reconcile(auth, gid, 0)
+
+    cond do
+      snap.available_units == snap.limits.units and snap.active == 0 -> :ok
+      now() >= until -> flunk("grants are still held: #{inspect(snap)}")
+      true -> settle_all!(auth, until)
+    end
+  end
 
   # ── real gated attempt ──────────────────────────────────────────────────
 

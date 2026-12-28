@@ -744,6 +744,49 @@ defmodule Telelem.Serve.RequesterTest do
     end
   end
 
+  # The coordinator can open the backup after the primary may have sent (`retry_on`).
+  test "a backup that is never launched proves nothing about a primary that was permitted", ctx do
+    for {steps, backup_too?, want} <- [
+          {[:attach], false, {{:fallback, :not_prepared}, :none}},
+          {[:attach, :begin_dispatch], false, {{:fallback, :not_prepared}, :possible}},
+          # The request has already ended when the fallback is handled.
+          {[:attach, :begin_dispatch], true, {{:outcome, {:failed, :no_winner}}, :possible}}
+        ] do
+      c =
+        start!(ctx, 5_000,
+          handoff: [
+            attempts: [:primary, :backup],
+            coordinator_grant: {:refusal_backup, 1},
+            retry_on: [:attempt_failed]
+          ]
+        )
+
+      run = fn att, id, steps ->
+        for step <- steps do
+          reply = att!(%{att: att}, fn -> apply(Handoff, step, [c.h, id, [deadline: c.d]]) end)
+          assert reply == :ok or match?({:ok, _}, reply)
+        end
+
+        assert att!(%{att: att}, fn -> Handoff.failed(c.h, id, :attempt_failed) end) == :ok
+      end
+
+      b = actor()
+      run.(c.att, :primary, steps)
+      if backup_too?, do: run.(b, :backup, steps)
+
+      # The handle has no backup, so that its launch fails.
+      serve!(c, writer(self()))
+      assert_receive {:result, req, {:no_write, why, ev, _}}, @t
+      assert {why, ev.exposure} == want
+
+      # Both permissions were taken: the process may serve another request.
+      refute Enum.any?(mailbox(req), &match?({_, _, {:permitted, _}}, &1))
+
+      for pid <- [c.att, b], do: Process.exit(pid, :kill)
+      reconcile_all!(ctx.auth)
+    end
+  end
+
   # The killed authority is reported by its supervisor; keep it out of the output.
   @tag :capture_log
   test "no report from the owner: its death ends the wait, else observe_ms or D + grace does; other outcomes do not wait",
@@ -1139,7 +1182,8 @@ defmodule Telelem.Serve.RequesterTest do
           admission_authority: ctx.auth,
           terminal_deadline: d,
           terminal_ack: true
-        ] ++ Keyword.get(opts, :handoff, [])
+        ]
+        |> Keyword.merge(Keyword.get(opts, :handoff, []))
       )
 
     on_exit(fn -> Process.exit(h, :kill) end)
@@ -1415,6 +1459,14 @@ defmodule Telelem.Serve.RequesterTest do
       now() >= until -> flunk("grant never freed: #{inspect(snap.grants)}")
       true -> await_no_live_grant!(auth, until)
     end
+  end
+
+  # Also gives back the units of attempts that may have sent.
+  defp reconcile_all!(auth) do
+    await_no_live_grant!(auth)
+
+    for {gid, %{state: :unresolved}} <- Authority.snapshot(auth).grants,
+        do: assert({:ok, ^gid} = Authority.reconcile(auth, gid, 0))
   end
 
   defp wait_until!(t) do

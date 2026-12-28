@@ -133,9 +133,11 @@ defmodule Telelem.Serve.Requester do
     * an outcome from the coordinator, but not `:handoff_down`, with no
       `{:permitted, _}` before it (both come from that one process, so in that
       order; `serve/3` relies on a coordinator with a grant, as Primary starts it);
-    * a backup launch that sent no GO (every `launch_why` but `:unconfirmed`):
-      the coordinator opened the backup only because the primary had no
-      permission.
+    * a backup launch that sent no GO (every `launch_why` but `:unconfirmed`),
+      also with no `{:permitted, _}` before it. The launch alone proves only that
+      the backup sent nothing: the primary may have been permitted before the
+      coordinator opened the backup (`Telelem.Handoff`, "Retry after another
+      failure"), and its permission comes before the fallback.
 
   Without an observed outcome (`:handoff_down`, `:receive_timeout`) there is no
   proof, nor from a coordinator that crashed. For a failed start, `go` in
@@ -194,9 +196,10 @@ defmodule Telelem.Serve.Requester do
       refusal and opened the backup. `Telelem.Serve.Primary.launch_backup/1`
       runs once with `handle.backup`, here in the requester process (see "The
       backup launch blocks"). Nothing was written before it (the coordinator
-      sends it only while no attempt ever had a send permission).
-    * `{:permitted, id}`: left in the mailbox until an outcome arrives, and then
-      taken for `exposure`. At most one per request.
+      sends it only while no attempt was elected).
+    * `{:permitted, id}`: left in the mailbox until an outcome arrives or the
+      backup's launch fails, and then taken for `exposure`. At most one per
+      attempt.
     * `{:elected, id}`: informational for the writer; recorded, nothing
       written. It decides which owner gets credit.
     * `{:data, chunk}`: `chunk` must be a non-empty binary (else no write,
@@ -572,9 +575,10 @@ defmodule Telelem.Serve.Requester do
     end
   end
 
-  # Without a GO the backup never ran, and the primary was refused.
+  # Without a GO the backup never ran. The primary's permission, if it had one, is in
+  # the mailbox: the coordinator sent it before the fallback.
   defp launch_failed(s, why) do
-    s = if why == :unconfirmed, do: s, else: put_ev(s, :exposure, :none)
+    s = if why != :unconfirmed and permissions(s.h) == 0, do: put_ev(s, :exposure, :none), else: s
     cancel_end(s, Primary.cancel_reason(), {:fallback, why})
   end
 
@@ -810,11 +814,14 @@ defmodule Telelem.Serve.Requester do
   # unless the coordinator crashed before it sent that.
   defp exposure(_s, {_, :handoff_down}), do: :possible
 
-  defp exposure(%{h: h}, _category) do
+  defp exposure(%{h: h}, _category), do: if(permissions(h) == 0, do: :none, else: :possible)
+
+  # Takes the permissions that are here: none, one or, after a retry, two.
+  defp permissions(h, n \\ 0) do
     receive do
-      {@tag, ^h, {:permitted, _}} -> :possible
+      {@tag, ^h, {:permitted, _}} -> permissions(h, n + 1)
     after
-      0 -> :none
+      0 -> n
     end
   end
 
