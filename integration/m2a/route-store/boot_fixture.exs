@@ -71,8 +71,8 @@ if peer_dir do
     do: refuse.("--peer-dir must be apart from OUT_DIR")
 end
 
-# SHA-256 signatures, key identifiers and the loopback names, as in
-# Telelem.Wire.Gateway: strict verifiers (Python 3.13 VERIFY_X509_STRICT) need them.
+# SHA-256 signatures, key identifiers and the loopback names: strict verifiers (Python
+# 3.13 VERIFY_X509_STRICT) need them.
 new_key = fn -> :public_key.generate_key({:namedCurve, :secp256r1}) end
 key_id = fn key -> :crypto.hash(:sha, elem(key, 4)) end
 ski = fn key -> {:Extension, {2, 5, 29, 14}, false, key_id.(key)} end

@@ -2,9 +2,11 @@
 
 **M1 decision: keep the credit-driven reader.** Each attempt owns its upstream TLS socket for the socket’s lifetime. The downstream writer returns byte credit only after a successful write. Deployment fallback therefore needs no transfer of a live socket to a new process. The independently verified implementation is `3988f31c74eb6393d935450677e346b0dfc25cd9`; the experiment covers chunked HTTP/1.1 against local scripted deployments with `openai` Python `3.52.0` and SDK retries disabled.
 
+This is a record. The experiment's test gateway, its SDK suite and `integration/m1/run` were removed once the built gateway had the same checks; they are in the tag `m1-experiment`. For today's code, run `integration/sdk/run`: refusal, resets, slow reader, stream endings and certificates are cases of `integration/sdk/cases.py`.
+
 ### Replay the experiment
 
-From the repo root on Linux with Docker and `uv`:
+From a checkout of the tag `m1-experiment`, on Linux with Docker and `uv`:
 
 ```sh
 # One-time dependency setup (network needed if uncached).
@@ -18,7 +20,7 @@ scripts/mix test --seed 424242
 integration/m1/run
 ```
 
-The default `mix test` suite **skips** the real-SDK cases. `integration/m1/run` runs them with seed `0` and prints the evidence directory. Start there with `refusal_before_connection.json`, `reset_after_commit.json`, `slow_consumer.declared.json` and `slow_consumer.json`. For terminal edge cases, open `grammar_*.json`. The `grammar` cases use a scripted TLS primary, the real gateway and the real SDK; the basic failover cases use the independent Python fixture.
+There, the default `mix test` suite **skips** the real-SDK cases. `integration/m1/run` runs them with seed `0` and prints the evidence directory. Start there with `refusal_before_connection.json`, `reset_after_commit.json`, `slow_consumer.declared.json` and `slow_consumer.json`. For terminal edge cases, open `grammar_*.json`. The `grammar` cases use a scripted TLS primary, the real gateway and the real SDK; the basic failover cases use the independent Python fixture.
 
 ### What a reviewer should look for
 
