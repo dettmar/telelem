@@ -117,7 +117,6 @@ defmodule Telelem.Serve.FallbackTest do
         id: :serve_fallback_gw,
         limits: %{slots: 1, units: @units},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

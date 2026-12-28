@@ -310,12 +310,10 @@ defmodule Telelem.Integration.FaultNode do
 
   # ── Processes ───────────────────────────────────────────────────────────
 
-  # How many live processes were started by each function (a behaviour's own init/1), and
-  # whether the M1 recorder's code is loaded.
+  # How many live processes were started by each function (a behaviour's own init/1).
   defp command("processes", node) do
     counts = Process.list() |> Enum.flat_map(&started_by/1) |> Enum.frequencies()
-    loaded = :code.is_loaded(Telelem.Wire.Recorder) != false
-    {%{processes: counts, recorder_loaded: loaded}, node}
+    {%{processes: counts}, node}
   end
 
   # Unknown, or not possible now (an observer command without one, a second observer).

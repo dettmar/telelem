@@ -236,11 +236,7 @@ defmodule Telelem.Serve.FaultNodeTest do
   test "observer and coordinator loss and a paused receipts store", %{tmp_dir: tmp} do
     node = start_node(tmp)
 
-    # Control: the recorder is searched for in a list that does show the receipts store.
-    assert %{"processes" => %{"Telelem.Receipts.Store.init/1" => 1} = running} =
-             ask(node, "processes")
-
-    refute Enum.any?(Map.keys(running), &String.contains?(&1, "Recorder"))
+    assert %{"processes" => %{"Telelem.Receipts.Store.init/1" => 1}} = ask(node, "processes")
 
     # The observer really observes: it is told that the first request's owner is gone.
     assert %{"error" => "refused"} = ask(node, "observer")

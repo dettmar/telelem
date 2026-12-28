@@ -26,7 +26,7 @@ One command per line. The node answers each with one JSON object on one line, in
 | `holder` | How many upstream connections the holder has, by state (`idle`, `offered`, `lent`, `closing`), or `null` without a holder, and how many files the whole process has open | Upstream connection reuse |
 | `kill-holder` | The killed pid and the reason in its `:DOWN`. Its supervisor starts another, at most three times in 60 seconds. Losing it costs no request | Upstream connection reuse |
 | `break-connection` | Makes the next bytes on the one open client connection crash the process that holds it. If there is not exactly one, it breaks nothing and says how many there are | Crash output |
-| `processes` | How many live processes each function started, and whether the M1 recorder's code is loaded | No recorder |
+| `processes` | How many live processes each function started | One receipts store |
 | `second-receipt` | Writes one complete receipt for tenant `second` and returns its request ID | Tenant isolation |
 | `stop` | An orderly stop, then exit 0. Finish every client and resume the store first | |
 

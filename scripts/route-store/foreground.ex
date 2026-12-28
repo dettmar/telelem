@@ -519,8 +519,6 @@ defmodule RouteStore.Foreground.Composition do
       limits: %{slots: @slots, units: @units},
       keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
-      # No worker is ever started, so this transport is never called.
-      transport: {:telelem_no_transport, nil},
       reserve_ttl: nil,
       max_restarts: @authority_restarts,
       max_seconds: @authority_restart_s

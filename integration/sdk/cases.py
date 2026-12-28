@@ -23,14 +23,17 @@ import os
 import signal
 import ssl
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 sys.path[:0] = ["/src", "/site"]
 import httpx2  # noqa: E402
 import openai  # noqa: E402
+from telelem_wire import certs  # noqa: E402
 from telelem_wire.server import TOOL_ARGS, TOOL_FRAGMENT, WireFixture  # noqa: E402
 
 PORTS = {"a": 18443, "b": 18444}
@@ -62,8 +65,34 @@ def reused(name, connections, calls, least=1):
     check(f"{name}: connections are used again", True, least <= n <= calls // 2, connections=n, calls=calls)
 
 
+def event(delta, finish=None):
+    return b"data: " + json.dumps({"id": "chatcmpl-script", "object": "chat.completion.chunk", "created": 1_700_000_000, "model": "check",
+                                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).encode() + b"\n\n"
+
+
+ROLE, HELLO, STOP, DONE = event({"role": "assistant", "content": ""}), event({"content": "Hello"}), event({}, "stop"), b"data: [DONE]\n\n"
+
+
 class Upstream(WireFixture):
     """The answer repeats the prompt, so a swapped or repeated answer is seen."""
+
+    scripts = {}  # prompt: (the events of its answer, whether the HTTP body then ends as it should)
+
+    def _stream(self, lane, conn, rec, body, spec):
+        script = self.scripts.get(body["messages"][0]["content"])
+        if not script:
+            return super()._stream(lane, conn, rec, body, spec)
+        events, whole = script
+        self._sse_head(conn, rec)
+        for e in events:
+            self._chunk(conn, rec, e)
+        if whole:
+            self._end_chunked(conn, rec)
+            self._finish(lane, rec, "complete")
+        else:
+            self._finish(lane, rec, "fin_truncated")
+            self._abort(conn, "fin")
+        return whole
 
     def _script(self, rec, body, spec):
         if not spec.get("tool_call") and spec.get("text"):
@@ -106,10 +135,10 @@ class Seen:
 
     def fail(self, e):
         cause = e.__cause__ or e.__context__
-        self.error = {"type": type(e).__name__, "cause": type(cause).__name__ if cause else None}
+        self.error = {"type": type(e).__name__, "cause": type(cause).__name__ if cause else None, "message": str(e), "why": str(cause)}
         if isinstance(e, openai.APIStatusError):
             self.head(e.response)
-            self.error |= {"status": e.status_code, "code": e.code, "body": e.body, "message": str(e),
+            self.error |= {"status": e.status_code, "code": e.code, "body": e.body,
                            "retry_after": e.response.headers.get("retry-after"),
                            "should_retry": e.response.headers.get("x-should-retry")}
 
@@ -160,12 +189,12 @@ class Check:
         self.url = f"https://localhost:{a.port}/v1"
         self.sync = self.client()
 
-    def tls(self):
-        return ssl.create_default_context(cafile=self.ca)
+    def tls(self, ca=None):
+        return ssl.create_default_context(cafile=ca or self.ca)
 
-    def client(self, retries=0, key=None, url=None, **http):
+    def client(self, retries=0, key=None, url=None, ca=None, **http):
         return openai.OpenAI(api_key=key or self.key, base_url=url or self.url, max_retries=retries,
-                             http_client=openai.DefaultHttpx2Client(verify=self.tls(), trust_env=False, **http))
+                             http_client=openai.DefaultHttpx2Client(verify=self.tls(ca), trust_env=False, **http))
 
     def aclient(self, url=None, **http):
         return openai.AsyncOpenAI(api_key=self.key, base_url=url or self.url, max_retries=0,
@@ -380,19 +409,109 @@ class Check:
             check(f"{cause}: sent once, not to b", [1, 0], [len(self.since(mark)), len(self.since(mark, "b"))])
             say(note=f"{cause}: cause below the SDK's exception", got=(s.error or {}).get("cause"))
             self.receipts([s], "incomplete")
+
+        # Without the wait the reset may overtake the fragment, and even the first output. It is never a success or a retry.
+        self.up.set_fault("a", "reset_after_tool_fragment", close="rst")
+        mark = self.mark()
+        s = call(self.sync, "cut at once", tools=TOOLS)
+        e = s.error or {}
+        path = "nothing committed" if e.get("status") == 502 else "committed, then cut" if e.get("type") == "APIConnectionError" else None
+        check("a reset at once: an error, whichever comes first", [True, None], [path is not None and TOOL_FRAGMENT.startswith(s.args), s.finish])
+        check("a reset at once: sent once, not to b", [1, 0], [len(self.since(mark)), len(self.since(mark, "b"))])
+        say(note="a reset at once: what came first", got=[path, s.args])
         self.up.set_fault("a", "valid")
         check("the next call works", True, call(self.sync, "after cut").right())
+
+    def endings(self):
+        """An answer is complete only with a finish reason, exactly [DONE] and the end of the HTTP body. The SDK stops at any data that
+        starts with [DONE] and takes it for a success, so the gateway must keep back every one that it does not accept."""
+        error = b'data: {"error": {"message": "scripted upstream error", "type": "server_error"}}\n\n'
+        for name, events, whole, want, outcome in (
+                ("control, a whole answer", [HELLO, STOP, DONE], True, [None, "Hello", "stop"], "done"),
+                ("[DONE], then a cut", [HELLO, STOP, DONE], False, ["APIConnectionError", "Hello", "stop"], "incomplete"),
+                ("[DONE] with more behind it", [HELLO, STOP, b"data: [DONE]junk\n\n"], True, ["APIConnectionError", "Hello", "stop"], "incomplete"),
+                ("[DONE] without a finish reason", [HELLO, DONE], True, ["APIConnectionError", "Hello", None], "incomplete"),
+                ("an error event, then [DONE]", [HELLO, error, DONE], True, ["APIError", "Hello", None], "incomplete"),
+                ("an error event before any text", [error, DONE], True, ["InternalServerError", "", None], "failed")):
+            self.up.scripts[name] = ([ROLE] + events, whole)
+            mark = self.mark()
+            s = call(self.sync, name)
+            e = s.error or {}
+            check(f"{name}: exception, text, finish", want, [e.get("type"), s.text, s.finish])
+            check(f"{name}: sent once, not to b", [1, 0], [len(self.since(mark)), len(self.since(mark, "b"))])
+            if want[0] == "APIError":
+                check(f"{name}: the SDK has the upstream's message", "scripted upstream error", e.get("message"))
+            if outcome == "failed":
+                check(f"{name}: status", 502, e.get("status"))
+                self.receipts([s], outcome, kinds=("ingress", "dispatch", "terminal"))
+            else:
+                self.receipts([s], outcome)
+
+    def left(self, name, mark, seen, start, bound=3000):
+        """The upstream sees the close soon after `start`, when the client left. The receipt says incomplete."""
+        ok = self.up.wait_for(lambda f: f.requests("a")[mark[0]:] and f.requests("a")[-1]["outcome"] is not None, 10)
+        took = round((time.monotonic() - start) * 1000)
+        check(f"{name}: the upstream sees the close within {bound} ms", [True, ["client_closed"], True],
+              [ok, [r["outcome"] for r in self.up.requests("a")[mark[0]:]], took < bound])
+        say(note=f"{name}: ms from cancel to the upstream's close", got=took)
+        self.receipts([seen], "incomplete")
+
+    def slow_reader(self):
+        """The SDK stops reading. The gateway holds only so much, so it stops reading too, and the upstream stands still in the middle of
+        its answer. Then the SDK closes the stream, and both sides end, well before the route's deadline could end them."""
+        pieces, size = 400, 30_000
+        self.up.scripts["slow"] = ([ROLE] + [event({"content": "x" * size})] * pieces + [STOP, DONE], True)
+        mark, start, s = self.mark(), time.monotonic(), Seen("slow")
+        stream = self.sync.chat.completions.create(**ask("slow", {}))
+        s.head(stream.response)
+        for _ in range(3):
+            next(stream)
+        sent, since = -1, start
+        while (now := time.monotonic()) - since < 1 and now - start < DEADLINE_S - 1:
+            if (n := self.up.requests("a")[mark[0]]["body_bytes_sent"]) != sent:
+                sent, since = n, now
+            time.sleep(0.05)
+        check("the upstream stands still for 1 s in the middle of its answer", [True, True], [now - since >= 1, 0 < sent < pieces * size],
+              sent=sent, planned=pieces * size)
+        closing = time.monotonic()
+        stream.close()
+        self.left("stream.close() of a reader that had stopped", mark, s, closing, bound=1000)
+        check("before the deadline, and nothing to b", [True, 0], [closing + 1 - start < DEADLINE_S, len(self.since(mark, "b"))])
+        check("the next call works", True, call(self.sync, "after slow").right())
+
+    def trust(self):
+        """A certificate from another CA, on either side: no request goes over that connection, and none goes to b instead."""
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as d:  # nothing else here can be written to
+            other = certs.generate(Path(d))
+            mark = self.mark()
+            with self.client(ca=other.ca_file) as c:
+                e = call(c, "untrusted gateway").error or {}
+            check("a client that trusts another CA refuses the gateway", ["APIConnectionError", True],
+                  [e.get("type"), "CERTIFICATE_VERIFY_FAILED" in e.get("why", "")])
+            check("nothing was sent for it", [0, 0], [len(self.since(mark)), len(self.since(mark, "b"))])
+
+            time.sleep(4.5)  # past the idle limit of kept upstream connections, which need no new handshake
+            self.up.reset_counts()
+            wrong = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            wrong.load_cert_chain(other.cert_file, other.key_file)
+            wrong.set_alpn_protocols(["http/1.1"])
+            right, self.up._ssl = self.up._ssl, wrong
+            try:
+                s = call(self.sync, "untrusted upstream")
+                self.up.wait_counter("a", "tls_failed", 1)
+            finally:
+                self.up._ssl = right
+        a, b = self.up.counts("a"), self.up.counts("b")
+        check("an upstream with a certificate from another CA: a 502", ["InternalServerError", 502],
+              [(s.error or {}).get("type"), (s.error or {}).get("status")])
+        check("one failed handshake with a, no request, no connection to b", [1, 1, 0, 0],
+              [a["tcp_accepts"], a["tls_failed"], a["requests"], b["tcp_accepts"]])
+        self.receipts([s], "failed", exposure="none", kinds=("ingress", "terminal"))
+        check("the next call works", True, call(self.sync, "after trust").right())
 
     def cancel(self):
         """The gateway notices a client that left at its next write, or at the route's 5 s deadline if the upstream is silent
         (docs/transport-experiment.md). So the upstream's close comes at once in the first case and late in the second."""
-        def cancelled(name, mark, seen, start, bound=3000):
-            ok = self.up.wait_for(lambda f: f.requests("a")[mark[0]:] and f.requests("a")[-1]["outcome"] is not None, 10)
-            took = round((time.monotonic() - start) * 1000)
-            check(f"{name}: the upstream sees the close within {bound} ms", [True, ["client_closed"], True],
-                  [ok, [r["outcome"] for r in self.up.requests("a")[mark[0]:]], took < bound])
-            say(note=f"{name}: ms from cancel to the upstream's close", got=took)
-            self.receipts([seen], "incomplete")
         def closed(name, **bound):
             mark, s = self.mark(), Seen("cancel")
             stream = self.sync.chat.completions.create(**ask("cancel", {}))
@@ -400,7 +519,7 @@ class Check:
             next(stream), next(stream)
             start = time.monotonic()
             stream.close()
-            cancelled(name, mark, s, start, **bound)
+            self.left(name, mark, s, start, **bound)
         self.up.set_fault("a", "stall", after_events=2)
         closed("sync stream.close(), silent upstream", bound=8000)
         self.up.set_fault("a", "slow", events=40, interval=0.1)
@@ -426,7 +545,7 @@ class Check:
         mark = self.mark()
         s, start, was = asyncio.run(run())
         check("async task.cancel(): the task ends as cancelled", True, was)
-        cancelled("async task.cancel(), text every 100 ms", mark, s, start)
+        self.left("async task.cancel(), text every 100 ms", mark, s, start)
         self.up.set_fault("a", "valid")
         check("the next call works", True, call(self.sync, "after cancel").right())
 
@@ -451,6 +570,9 @@ class Check:
         time.sleep(4.5)  # past the idle limit of kept upstream connections, which still work
         s = call(self.sync, "refused")
         check("lane a refuses: the answer comes from b", True, s.right("b"))
+        self.up.wait_settled(timeout=10)
+        a, b = self.up.counts("a"), self.up.counts("b")
+        check("nothing arrived at a, one request at b", [0, 0, 1], [a["tcp_accepts"], a["requests"], b["requests"]])
         self.receipts([s], "done", kinds=("ingress", "connect_refused", "dispatch", "commit", "terminal"))
 
     def backup(self):
@@ -548,7 +670,7 @@ class Check:
 
 
 CASES = ("sequential", "drained", "thousand", "concurrent", "idle", "tool_calls", "length", "usage", "upstream_errors", "default_retries",
-         "cut_stream", "cancel", "refusals", "fallback", "backup", "slots", "connections")
+         "cut_stream", "endings", "slow_reader", "trust", "cancel", "refusals", "fallback", "backup", "slots", "connections")
 
 
 def main():

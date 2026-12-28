@@ -4,8 +4,7 @@ defmodule Telelem.Admission.AuthorityWaitTest do
   wait. A timeout ends the caller's wait only; it does not cancel or roll
   back a request already queued at the authority.
 
-  Listener-free: one `Telelem.Instance` with no workers (the transport is
-  never started), owners are plain spawned processes, no network.
+  Listener-free: one `Telelem.Instance`, owners are plain spawned processes, no network.
 
   Ordering is deterministic. The authority is held with `:sys.suspend/1`,
   so a call to it cannot be answered and its caller wait must expire. The
@@ -33,11 +32,9 @@ defmodule Telelem.Admission.AuthorityWaitTest do
     sup =
       start_supervised!({
         Instance,
-        # No worker is started, so no transport is ever opened.
         id: :wait_gw,
         limits: %{slots: 2, units: 10},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 
