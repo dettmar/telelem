@@ -38,10 +38,10 @@ scripts/setup
 ### See how broken streams are handled
 
 ```sh
-integration/m1/run
+integration/sdk/run
 ```
 
-This runs the real SDK against a test gateway and scripted upstreams that refuse connections or break off mid-stream. It prints the folder with the evidence; [the results guide](docs/m1-results.md) explains what to look for.
+This builds the gateway from your last commit and runs the real SDK against it, with scripted upstreams that refuse connections or break off mid-stream. It takes a few minutes, prints every check and names the folder with the evidence.
 
 ### Start the sandbox gateway
 

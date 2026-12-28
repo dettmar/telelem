@@ -149,10 +149,9 @@ defmodule Telelem.Wire.Upstream do
   deadline, `:reuse` ("Kept connections"), `:long`, a boolean ("Long routes"), and
   `:share` ("Large bodies"), without which a body above `BodyBudget.free_bytes/0` is
   refused; each once. Legacy attempts and
-  the `Limits` defaults are not affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
+  the `Limits` defaults are not affected by these checks. `:lane`, `:path` and
   any other key are refused: the destination, trust and transport options
-  come only from the target and the limits (plus a fixed `nodelay: true`),
-  and no Recorder runs.
+  come only from the target and the limits (plus a fixed `nodelay: true`).
   `:gate` is exactly `[target: t, deadline: d]`:
 
     * `t` is a `Telelem.Sandbox.VerifiedTarget` that
@@ -409,7 +408,7 @@ defmodule Telelem.Wire.Upstream do
 
   alias Telelem.Handoff
   alias Telelem.Sandbox.{Id, VerifiedTarget}
-  alias Telelem.Wire.{BodyBudget, Holder, Limits, Recorder, SSE}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits, SSE}
 
   @tag :telelem_handoff
   # How often an attempt asks whether the request has arrived ("An answer that is too early").
@@ -429,8 +428,8 @@ defmodule Telelem.Wire.Upstream do
   @doc """
   Starts an attempt. Options: `:handoff`, `:id`, `:controller` (PID),
   `:lane` (`%{name:, host:, port:, cacerts: | cacertfile:}`), `:path`,
-  `:body`, `:limits` (`Telelem.Wire.Limits`), `:recorder`, `:rid`, and
-  optionally `:terminal_deadline`.
+  `:body`, `:limits` (`Telelem.Wire.Limits`), and optionally
+  `:terminal_deadline`.
 
   `:terminal_deadline` is the coordinator's absolute `:terminal_deadline`
   (`System.monotonic_time(:millisecond)`), the same integer the coordinator
@@ -703,8 +702,6 @@ defmodule Telelem.Wire.Upstream do
         ),
       body: Keyword.fetch!(opts, :body),
       limits: limits,
-      rec: if(gate, do: nil, else: Keyword.get(opts, :recorder)),
-      rid: if(gate, do: nil, else: Keyword.get(opts, :rid)),
       # Absolute, shared with the coordinator; nil = legacy finish/3.
       terminal_deadline: if(gate, do: gate.deadline, else: Keyword.get(opts, :terminal_deadline)),
       # nil = legacy; else %{target:, deadline:} (see "Gated attempt").
@@ -762,7 +759,7 @@ defmodule Telelem.Wire.Upstream do
       ended: nil,
       held_done: nil,
       terminal: nil,
-      paused: nil,
+      paused: false,
       starved: false,
       stats: %{
         deliveries: 0,
@@ -797,8 +794,7 @@ defmodule Telelem.Wire.Upstream do
       {:ok, hmon} ->
         connect(%{s | hmon: hmon})
 
-      other ->
-        note(s, {:attach_refused, other})
+      _refused ->
         exit(:normal)
     end
   end
@@ -973,7 +969,6 @@ defmodule Telelem.Wire.Upstream do
 
   defp connect(s) do
     %{host: host, port: port} = s.lane
-    note(s, {:connect_attempt, s.lane.name, host, port})
 
     trust =
       cond do
@@ -1000,11 +995,7 @@ defmodule Telelem.Wire.Upstream do
 
     case Mint.HTTP.connect(:https, host, port, opts) do
       {:ok, conn} ->
-        sock = Mint.HTTP.get_socket(conn)
-        {:ok, info} = :ssl.connection_information(sock, [:protocol, :selected_cipher_suite])
-        {:ok, {_, local_port}} = :ssl.sockname(sock)
-        note(s, {:connected, s.lane.name, %{tls: info[:protocol], local_port: local_port}})
-        dispatch(%{s | conn: conn, sock: sock})
+        dispatch(%{s | conn: conn, sock: Mint.HTTP.get_socket(conn)})
 
       {:error, %Mint.TransportError{reason: reason}} ->
         connect_failed(s, reason)
@@ -1038,7 +1029,6 @@ defmodule Telelem.Wire.Upstream do
 
   defp connect_failed(s, reason) do
     class = if reason == :econnrefused, do: :refused, else: :ambiguous
-    note(s, {:connect_failed, s.lane.name, class, reason})
 
     # No request byte was written: the attempt's own claim is :none. Gated:
     # only the exact refusal is reported as one; the coordinator decides from
@@ -1124,7 +1114,6 @@ defmodule Telelem.Wire.Upstream do
 
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do
       {:ok, conn, ref} ->
-        note(s, {:dispatched, s.lane.name, byte_size(s.body)})
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
         by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
@@ -1348,7 +1337,6 @@ defmodule Telelem.Wire.Upstream do
   defp response({:headers, ref, hs}, %{ref: ref, phase: :awaiting_status} = s) do
     ct = for({"content-type", v} <- hs, do: v) |> List.first()
     framing = framing(s.wire, hs)
-    note(s, {:upstream_headers, s.status, ct, framing})
 
     cond do
       not (s.status == 200 and is_binary(ct) and String.starts_with?(ct, "text/event-stream")) ->
@@ -1412,14 +1400,12 @@ defmodule Telelem.Wire.Upstream do
         violation(s, {:event_after_done, kind})
 
       kind == :done ->
-        note(s, {:done_held, %{terminal: s.terminal}})
         %{s | held_done: ev}
 
       kind in [:bad_sentinel, :unsupported] ->
         violation(s, {kind, byte_size(ev)})
 
       kind == :error_event ->
-        note(s, {:upstream_error_event, byte_size(ev)})
         %{push(s, kind, ev) | ended: {:error_event, error_message(ev)}}
 
       kind == :semantic ->
@@ -1440,10 +1426,7 @@ defmodule Telelem.Wire.Upstream do
 
   defp bump(s, key), do: put_in(s.stats[key], s.stats[key] + 1)
 
-  defp violation(s, what) do
-    note(s, {:protocol_violation, what})
-    %{s | ended: {:violation, what}}
-  end
+  defp violation(s, what), do: %{s | ended: {:violation, what}}
 
   defp track_finish(s, []), do: s
 
@@ -1480,10 +1463,7 @@ defmodule Telelem.Wire.Upstream do
     if r > s.limits.hard_cap, do: throw_overflow(s, {:hard_cap, r}), else: s
   end
 
-  defp throw_overflow(s, what) do
-    note(s, {:overflow, what, :abort})
-    stop(s, {:overflow, what})
-  end
+  defp throw_overflow(s, what), do: stop(s, {:overflow, what})
 
   # ── election ────────────────────────────────────────────────────────────
 
@@ -1491,7 +1471,6 @@ defmodule Telelem.Wire.Upstream do
     if Enum.any?(:queue.to_list(s.pending), fn {k, _} -> k == :semantic end) do
       case Handoff.ready(s.h, s.id) do
         :release ->
-          note(s, {:released, s.lane.name})
           %{s | role: :winner}
 
         {:cancel, reason} ->
@@ -1550,11 +1529,10 @@ defmodule Telelem.Wire.Upstream do
             stop(s, {:transfer_refused, reason})
         end
 
-      {:no_credit, head} ->
+      :no_credit ->
         if s.starved do
           s
         else
-          note(s, {:credit_wait, %{credit: s.credit, head: head, retained: retained(s)}})
           %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
         end
 
@@ -1574,8 +1552,8 @@ defmodule Telelem.Wire.Upstream do
       {:value, {_kind, ev}} when byte_size(ev) <= credit ->
         join(:queue.drop(q), min(credit, @write_limit), [ev], byte_size(ev), 1)
 
-      {:value, {_kind, ev}} ->
-        {:no_credit, byte_size(ev)}
+      {:value, _event} ->
+        :no_credit
 
       :empty ->
         :empty
@@ -1628,7 +1606,6 @@ defmodule Telelem.Wire.Upstream do
     if s.starved do
       s
     else
-      note(s, {:credit_wait, %{credit: credit, head: byte_size(done), retained: retained(s)}})
       %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
     end
   end
@@ -1637,7 +1614,6 @@ defmodule Telelem.Wire.Upstream do
     # Guarded owners: a scoped stop already delivered prevents the terminal
     # finish; the held [DONE] is then dropped (legacy: never matches).
     if guard_stop?(s), do: stop(s, :guard_stop)
-    note(s, {:done_released, %{terminal: s.terminal}})
 
     case finish(s, {:upstream_done, reason}, done) do
       :ok ->
@@ -1760,11 +1736,6 @@ defmodule Telelem.Wire.Upstream do
   defp end_reason(%{ended: {:error_event, m}}), do: {:upstream_error_event, m}
 
   defp broken(s, reason) do
-    note(
-      s,
-      {:upstream_error, reason, %{partial_frame: byte_size(s.rest), pending: s.pending_bytes}}
-    )
-
     s = put_in(s.stats.partial_discarded, s.stats.partial_discarded + byte_size(s.rest))
     # An earlier end (complete body, violation, error event) keeps its reason.
     loop(%{s | rest: "", ended: s.ended || {:broken, reason}})
@@ -1780,8 +1751,7 @@ defmodule Telelem.Wire.Upstream do
 
       case :ssl.setopts(sock, active: if(n == 1, do: :once, else: n)) do
         :ok ->
-          s = if s.paused, do: note_resume(s), else: s
-          %{s | armed: true, left: n, stats: %{s.stats | arms: s.stats.arms + 1}}
+          %{s | paused: false, armed: true, left: n, stats: %{s.stats | arms: s.stats.arms + 1}}
 
         {:error, reason} ->
           broken(s, {:setopts, reason})
@@ -1790,8 +1760,7 @@ defmodule Telelem.Wire.Upstream do
       if s.paused do
         s
       else
-        note(s, {:paused, %{retained: r, credit: s.credit, pending: s.pending_bytes}})
-        %{s | paused: now(), stats: %{s.stats | pauses: s.stats.pauses + 1}}
+        %{s | paused: true, stats: %{s.stats | pauses: s.stats.pauses + 1}}
       end
     end
   end
@@ -1804,11 +1773,6 @@ defmodule Telelem.Wire.Upstream do
   # top of less than `high_water`, whether it was asked for alone or not.
   def deliveries(r, %Limits{high_water: high, upstream_recbuf: recbuf}),
     do: if(r + (@deliveries - 1) * 2 * recbuf < high, do: @deliveries, else: 1)
-
-  defp note_resume(s) do
-    note(s, {:resumed, %{paused_us: now() - s.paused, retained: retained(s)}})
-    %{s | paused: nil}
-  end
 
   # ── end ─────────────────────────────────────────────────────────────────
 
@@ -1827,14 +1791,12 @@ defmodule Telelem.Wire.Upstream do
         do: put_in(s.stats.partial_discarded, s.stats.partial_discarded + byte_size(s.rest)),
         else: s
 
-    note(s, {:socket_closed, s.lane.name})
     charge = if s.dispatched, do: :possible, else: :none
     ack = Handoff.cleaned(s.h, s.id, charge)
 
     stats =
       Map.merge(s.stats, %{claim: charge, cleaned_ack: ack, unsent_pending: s.pending_bytes})
 
-    note(s, {:ended, reason, stats})
     send(s.ctl, {:telelem_wire, self(), s.id, {:ended, reason, stats}})
     exit(:normal)
   end
@@ -1989,38 +1951,18 @@ defmodule Telelem.Wire.Upstream do
       role: s.role,
       armed: s.armed,
       due: if(s.armed, do: s.left, else: 0),
-      paused: s.paused != nil,
+      paused: s.paused,
       retained: if(s.conn, do: retained(s), else: 0),
       pending: s.pending_bytes,
       partial: byte_size(s.rest),
       credit: s.credit,
       in_flight: initial_credit(s.gate, s.limits) - s.credit,
-      ssl_process_memory: ssl_memory(s.sock),
       stats: s.stats
     }
   end
 
-  # Sampled memory (bytes) of the OTP ssl processes behind this socket. Evidence
-  # only: their internal buffers are not part of the declared application bound.
-  defp ssl_memory(sock) do
-    for p <- pids_in(sock), into: %{} do
-      {inspect(p), with({:memory, m} <- Process.info(p, :memory), do: m)}
-    end
-  end
-
-  defp pids_in(p) when is_pid(p), do: [p]
-  defp pids_in(t) when is_tuple(t), do: t |> Tuple.to_list() |> Enum.flat_map(&pids_in/1)
-  defp pids_in(l) when is_list(l), do: Enum.flat_map(l, &pids_in/1)
-  defp pids_in(_), do: []
-
   defp err(%{reason: r}), do: r
   defp err(other), do: other
 
-  defp note(s, ev) do
-    if s.rec, do: Recorder.note(s.rec, s.rid, {:upstream, s.id, ev})
-    s
-  end
-
-  defp now, do: System.monotonic_time(:microsecond)
   defp now_ms, do: System.monotonic_time(:millisecond)
 end

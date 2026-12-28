@@ -160,8 +160,7 @@ defmodule RouteStore.CompositionTest do
     authority = authority(c)
     assert :proc_lib.translate_initial_call(authority) == {Authority, :init, 1}
 
-    assert [{:authority, ^authority, :worker, _}, {:workers, _, :supervisor, _}] =
-             c.instance |> Supervisor.which_children() |> List.keysort(0)
+    assert [{:authority, ^authority, :worker, _}] = Supervisor.which_children(c.instance)
 
     assert {:ok, %Pins{} = p} = Tree.resolve(c.tree.root)
     assert p == c.tree

@@ -615,7 +615,6 @@ defmodule Telelem.HandoffStatusRedactionTest do
         id: :handoff_status_redaction_gw,
         limits: %{slots: 4, units: 40},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

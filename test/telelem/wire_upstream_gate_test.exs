@@ -58,7 +58,6 @@ defmodule Telelem.WireUpstreamGateTest do
         id: :wire_upstream_gate_gw,
         limits: %{slots: 2, units: @limit},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

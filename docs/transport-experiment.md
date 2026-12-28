@@ -1,6 +1,8 @@
 # M1 transport experiment (TEL-005)
 
-This is a test gateway, not a product. It repeats the TEL-003 handoff over real sockets: the pinned OpenAI Python SDK talks to Bandit (TLS), then `Telelem.Handoff`, then Mint (TLS), then the independent TEL-004 fixture's two lanes. All endpoints are on loopback and no credentials are used.
+The upstream reader described here (`Telelem.Wire.Upstream`) is the one that the built gateway uses. The test gateway around it, its recorder and `integration/m1/run` are gone from the main branch and remain in the tag `m1-experiment`, so the commands, cases and numbers of M1 below are a record. `integration/sdk/run` repeats the cases on the built gateway.
+
+The test gateway was not a product. It repeats the TEL-003 handoff over real sockets: the pinned OpenAI Python SDK talks to Bandit (TLS), then `Telelem.Handoff`, then Mint (TLS), then the independent TEL-004 fixture's two lanes. All endpoints are on loopback and no credentials are used.
 
 ```
 openai 3.52.0 (host, max_retries=0, dummy key, trusts only the gateway CA)
@@ -85,7 +87,7 @@ The pinned SDK (`openai/_streaming.py`) ends iteration **cleanly** on the first 
 - **Dispatch boundary.** After `connect` succeeds, the attempt calls `Handoff.begin_dispatch/2` and writes the request only on `:ok`. It does not dispatch on a cancel that is already in its mailbox or already recorded by the coordinator. A `connect` that got `ECONNREFUSED` never reached that boundary, so it is provably pre-send (`charge: :none`).
 - **Failover** to `:backup` happens only on `{:connect_failed, :refused, :econnrefused}` from the primary, before any request byte was written. Any other connect/TLS failure is `:ambiguous`: the controller abstains and ends with 502. A kept connection (ordinary composition only) is never a refusal: dead before the permission, it is replaced by a new connect, and only that can be refused; dead after it, the request ends. After dispatch there is no failover. Once a byte is committed there is no reselection, because Handoff never reopens the election.
 
-## Commands (clean checkout)
+## Commands (clean checkout of `m1-experiment`)
 
 ```sh
 scripts/setup                                   # online, once: runner image + Hex deps
@@ -167,6 +169,9 @@ The offline `wire_upstream_test.exs` uses real loopback TLS with an in-BEAM Band
 - `lib/telelem/wire/limits.ex`: the declared budget.
 - `lib/telelem/wire/sse.ex`: bounded SSE splitter and classifier.
 - `lib/telelem/wire/upstream.ex`: attempt process (owner, reader, credit, termination rules).
+
+Only in the tag `m1-experiment`:
+
 - `lib/telelem/wire/gateway.ex`: supervisor, in-memory downstream CA, Bandit plug, downstream controller.
 - `lib/telelem/wire/recorder.ex`: evidence log, including the Handoff trace.
 - `integration/m1/run`, `integration/m1/sdk_agent.py`: host launcher and SDK agent.

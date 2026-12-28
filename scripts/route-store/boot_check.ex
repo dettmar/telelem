@@ -1,56 +1,52 @@
-# Boot-input preflight for `scripts/route-store/launch boot-validated` (M2a, TEL-014/015
-# local slice) and for the compiled runtime artifact's foreground entry
-# (RouteStore.Foreground, profile :artifact). Compiled by entry.sh, in the writer
-# container only, for boot-validated; scripts/runtime/build compiles the commit's blob
-# of this file into the artifact's telelem app; test/route_store/boot_check_test.exs
-# loads this file directly.
+# Boot-input preflight for the compiled runtime artifact's foreground entry
+# (RouteStore.Foreground; M2a, TEL-014/015 local slice). scripts/runtime/build compiles
+# the commit's blob of this file into the artifact's telelem app;
+# test/route_store/boot_check_test.exs loads this file directly.
 #
-# Every check returns :ok / {:ok, _} (inputs_with_material/1: {:ok, summary, material,
-# bindings}; inputs_with_auth/1: that plus the authentication choice)
+# Every check returns :ok / {:ok, _} (inputs_with_auth/1: {:ok, summary, material,
+# bindings, authentication})
 # or {:error, code}, where code is an atom from the closed set in @codes. No error ever
-# carries file contents, paths, key material or a raw exception: main.exs prints only
-# the code.
+# carries file contents, paths, key material or a raw exception: foreground.ex prints
+# only the code.
 #
-# What is checked (main.exs runs these after the lock check and before any FileStore
+# What is checked (foreground.ex runs these after the lock check and before any FileStore
 # call; see scripts/route-store/launch for the trust assumptions):
 #
-#   env/1,3     the BEAM's actual environment is exactly the fixed set entry.sh (or
-#               artifact_entry.sh) and the lock wrapper produce (nothing inherited from
-#               the image or the host); one exact set per profile.
-#   resolver/1  the resolver option the booted VM actually uses is hosts-file only,
-#               from the pinned ERL_INETRC path (entry.sh pinned its bytes pre-boot).
-#   mounts/1,2  /proc/self/mountinfo, per profile: no propagation tags, a read-only rootfs, the
+#   env/1,2     the BEAM's actual environment is exactly the fixed set artifact_entry.sh
+#               and the lock wrapper produce (nothing inherited from the image or the
+#               host).
+#   resolver/1  the resolver option the booted VM actually uses is hosts-file only, from
+#               the pinned ERL_INETRC path (artifact_entry.sh pinned its bytes pre-boot).
+#   mounts/1    /proc/self/mountinfo: no propagation tags, a read-only rootfs, the
 #               exact closed set of application mounts below /opt and /sbx (all
 #               read-only except the store at /sbx/store), and only docker's standard
-#               mounts elsewhere. entry.sh already ran the same policy before any BEAM
-#               (boot_mounts.sh); this is the writer's runtime recheck. The tables are
-#               shared by test: app_mounts/1, std_mounts/1 must equal boot_mounts.sh's
-#               (rs_profile), and both give the same verdict on the test's mountinfo
-#               cases. The :artifact profile has no /tmp mount at all.
-#   inputs/1    the staged boot directory against the versioned closed manifest:
+#               mounts elsewhere, without /tmp. artifact_entry.sh already ran the same
+#               policy before any BEAM (boot_mounts.sh); this is the writer's runtime
+#               recheck. The tables are shared by test: app_mounts/0, std_mounts/0 must
+#               equal boot_mounts.sh's, and both give the same verdict on the test's
+#               mountinfo cases.
+#   inputs_with_auth/1
+#               the staged boot directory against the versioned closed manifest:
 #               manifest digest supplied independently (argv), exact roles, exact byte
 #               lengths and SHA-256 per file, manifest/bootstrap/start tenant equal,
 #               store root equal to the locked store, the fixture CA through the
 #               existing Sandbox.Bootstrap/VerifiedTarget path and pinned to the
 #               manifested CA bytes, and an in-memory downstream cert/key match
-#               (sign + verify; no TLS, no socket). Returns the summary only.
-#   inputs_with_material/1  the same checks, in the same function. On success it also
-#               returns the validated downstream material: the exact certificate DER and
-#               the key file's single PEM entry as {tag, der}, with the DER exactly as
-#               decoded from the hashed bytes (for PKCS#8, tag :PrivateKeyInfo and the
-#               PKCS#8 DER; never re-encoded). Nothing is re-read by path for it. Only
-#               the caller's bind step may receive it.
-#               Separately, it returns the Sandbox Bindings this check accepted (the
-#               struct Bootstrap built, with the pinned CA certificates; no key
-#               material), for the caller's listener-disabled composition.
-#   inputs_with_auth/1  the same checks, and the only entry point that also accepts
-#               manifest v2: the four roles plus client_token_sha256, the SHA-256 of a
-#               client bearer token as 64 lowercase hex characters (never the token);
-#               and v3: v2 plus operator_token_sha256, the same for a second token, whose
-#               digest must differ from the client's.
-#               It returns the authentication choice as a separate fifth value. The
-#               artifact foreground calls it (RouteStore.Foreground, step 7); inputs/1
-#               (boot-validated) and inputs_with_material/1 refuse v2 and v3.
+#               (sign + verify; no TLS, no socket). Manifest v1 has four roles. v2 adds
+#               client_token_sha256, the SHA-256 of a client bearer token as 64
+#               lowercase hex characters (never the token); v3 also adds
+#               operator_token_sha256, the same for a second token, whose digest must
+#               differ from the client's.
+#               It returns, as separate values:
+#                 - the summary: IDs and digests, no key material;
+#                 - the validated downstream material: the exact certificate DER and the
+#                   key file's single PEM entry as {tag, der}, with the DER exactly as
+#                   decoded from the hashed bytes (for PKCS#8, tag :PrivateKeyInfo and
+#                   the PKCS#8 DER; never re-encoded). Nothing is re-read by path for it.
+#                   Only the caller's bind step may receive it;
+#                 - the Sandbox Bindings this check accepted (the struct Bootstrap built,
+#                   with the pinned CA certificates; no key material);
+#                 - the authentication choice.
 #
 # Not established here: provenance or immutability of anything on the host. The
 # staging directory is a trusted local input; the read-only bind only stops this
@@ -112,7 +108,7 @@ defmodule RouteStore.BootCheck do
   @token_role "client_token_sha256"
   @operator_role "operator_token_sha256"
   @roles_v2 Map.put(@roles, @token_role, "client-token.sha256")
-  # version => its exact roles. An entry point names the versions it accepts.
+  # version => its exact roles.
   @version_roles %{
     @manifest_version => @roles,
     @manifest_version_v2 => @roles_v2,
@@ -124,40 +120,21 @@ defmodule RouteStore.BootCheck do
   @inetrc "/opt/route-store/inetrc"
   @lock_dir "/sbx/store"
 
-  @src ~w(boundary plan_digest file_store revision path_policy id bindings verified_target bootstrap)
-  # Mount profiles. :validated is `entry.sh boot-validated` (script mode, sources compiled
-  # at run time into /tmp). :artifact is `artifact_entry.sh` (the compiled runtime
-  # artifact; no compiler, no /tmp). Application mounts: exact set; true = must be rw,
-  # false = must be ro. boot_mounts.sh holds the same tables (rs_profile).
+  # Application mounts: exact set; true = must be rw, false = must be ro. boot_mounts.sh
+  # holds the same tables.
   @app_mounts %{
-    validated:
-      Map.merge(
-        Map.new(@src, &{"/opt/telelem/src/#{&1}.ex", false}),
-        %{
-          "/opt/route-store" => false,
-          "/opt/lock/with-route-store-lock" => false,
-          "/sbx/boot" => false,
-          "/sbx/store" => true
-        }
-      ),
-    artifact: %{
-      "/opt/artifact/rt" => false,
-      "/opt/artifact/PROVENANCE" => false,
-      "/opt/artifact/MANIFEST.sha256" => false,
-      "/opt/route-store/artifact_entry.sh" => false,
-      "/opt/route-store/boot_mounts.sh" => false,
-      "/opt/route-store/inetrc" => false,
-      "/opt/lock/with-route-store-lock" => false,
-      "/sbx/boot" => false,
-      "/sbx/store" => true
-    }
+    "/opt/artifact/rt" => false,
+    "/opt/artifact/PROVENANCE" => false,
+    "/opt/artifact/MANIFEST.sha256" => false,
+    "/opt/route-store/artifact_entry.sh" => false,
+    "/opt/route-store/boot_mounts.sh" => false,
+    "/opt/route-store/inetrc" => false,
+    "/opt/lock/with-route-store-lock" => false,
+    "/sbx/boot" => false,
+    "/sbx/store" => true
   }
   @std_ro ~w(/etc/hostname /etc/hosts /etc/resolv.conf)
-  @std_any %{
-    validated: ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm /tmp),
-    artifact: ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm)
-  }
-  @profiles [:validated, :artifact]
+  @std_any ~w(/proc /dev /dev/pts /dev/mqueue /dev/shm)
 
   @codes ~w(env_unexpected resolver_unexpected mountinfo_unreadable mount_unexpected
             mount_propagation mount_rootfs_writable mount_app_set_mismatch mount_app_mode
@@ -184,35 +161,29 @@ defmodule RouteStore.BootCheck do
   def manifest_version, do: @manifest_version
 
   @doc false
-  def profiles, do: @profiles
+  def app_mounts, do: @app_mounts
 
   @doc false
-  def app_mounts(profile \\ :validated) when profile in @profiles,
-    do: Map.fetch!(@app_mounts, profile)
-
-  @doc false
-  def std_mounts(profile \\ :validated) when profile in @profiles,
-    do: %{any: Map.fetch!(@std_any, profile), ro: @std_ro}
+  def std_mounts, do: %{any: @std_any, ro: @std_ro}
 
   ## environment ----------------------------------------------------------------------
 
   @doc """
   `env` is the BEAM's actual environment (`System.get_env/0`). It must be exactly the
-  set produced by the launcher's `env -i` list, the `cd`s in entry.sh (profile
-  `:validated`; artifact_entry.sh for `:artifact` does no `cd`), the lock wrapper and
-  `erl`, with these values. Only the lock fd number varies. `env/1,2` is the
-  `:validated` profile.
+  set produced by the launcher's `env -i` list, artifact_entry.sh (which does no `cd`),
+  the lock wrapper and `erl`, with these values. Only the lock fd number varies.
   """
-  def env(env, root \\ :code.root_dir() |> List.to_string()), do: env(env, :validated, root)
+  def env(env, root \\ :code.root_dir() |> List.to_string())
 
-  def env(env, profile, root) when profile in @profiles and is_binary(root) do
+  def env(env, root) when is_binary(root) do
     bindir = "#{root}/erts-#{:erlang.system_info(:version)}/bin"
 
-    common = %{
+    want = %{
       "BINDIR" => bindir,
       "EMU" => "beam",
       "ERL_CRASH_DUMP_SECONDS" => "0",
       "ERL_INETRC" => @inetrc,
+      "HOME" => "/nonexistent",
       "LANG" => "C.UTF-8",
       "PATH" => "#{bindir}:#{root}/bin:/usr/local/bin:/usr/bin:/bin",
       "PROGNAME" => "erl",
@@ -221,12 +192,6 @@ defmodule RouteStore.BootCheck do
       "SHLVL" => "0",
       "TELELEM_ROUTE_STORE_LOCK_DIR" => @lock_dir
     }
-
-    want =
-      case profile do
-        :validated -> Map.merge(common, %{"HOME" => "/tmp", "OLDPWD" => "/tmp/ebin"})
-        :artifact -> Map.put(common, "HOME", "/nonexistent")
-      end
 
     with true <- is_map(env),
          {fd, rest} <- Map.pop(env, "TELELEM_ROUTE_STORE_LOCK_FD"),
@@ -238,7 +203,7 @@ defmodule RouteStore.BootCheck do
     end
   end
 
-  def env(_env, _profile, _root), do: {:error, :env_unexpected}
+  def env(_env, _root), do: {:error, :env_unexpected}
 
   ## resolver -------------------------------------------------------------------------
 
@@ -251,26 +216,18 @@ defmodule RouteStore.BootCheck do
 
   ## mounts ---------------------------------------------------------------------------
 
-  @doc """
-  Check `/proc/self/mountinfo` text (see module header) against a mount profile.
-  `mounts/1` is the `:validated` profile.
-  """
-  def mounts(text, profile \\ :validated)
-
-  def mounts(text, profile) when is_binary(text) and profile in @profiles do
-    app = Map.fetch!(@app_mounts, profile)
-    any = Map.fetch!(@std_any, profile)
-
+  @doc "Check `/proc/self/mountinfo` text (see module header)."
+  def mounts(text) when is_binary(text) do
     with {:ok, ms} <- parse_mountinfo(text),
          :ok <- unique_points(ms),
          :ok <- rootfs_ro(ms),
-         :ok <- every_mount_known(ms, app, any),
-         :ok <- app_set(ms, app) do
+         :ok <- expect(Enum.all?(ms, &known?/1), :mount_unexpected),
+         :ok <- app_set(ms) do
       :ok
     end
   end
 
-  def mounts(_, _), do: {:error, :mountinfo_unreadable}
+  def mounts(_), do: {:error, :mountinfo_unreadable}
 
   # Per line, in this order: single spaces only (no empty field) and at least six
   # fields, else unreadable; field 7 must be the "-" separator, so a mount with any
@@ -325,16 +282,12 @@ defmodule RouteStore.BootCheck do
     end
   end
 
-  defp every_mount_known(ms, app, any) do
-    if Enum.all?(ms, &known?(&1, app, any)), do: :ok, else: {:error, :mount_unexpected}
-  end
+  defp known?(%{point: "/"}), do: true
+  defp known?(%{point: p}) when is_map_key(@app_mounts, p), do: true
 
-  defp known?(%{point: "/"}, _app, _any), do: true
-  defp known?(%{point: p}, app, _any) when is_map_key(app, p), do: true
-
-  defp known?(%{point: p} = m, _app, any) do
+  defp known?(%{point: p} = m) do
     cond do
-      p in any -> true
+      p in @std_any -> true
       p in @std_ro -> not m.rw
       String.starts_with?(p, "/sys") -> under_sys?(p) and not m.rw
       # Below /proc: read-only masks, or docker's masked paths bound from /dev/null.
@@ -345,14 +298,14 @@ defmodule RouteStore.BootCheck do
 
   defp under_sys?(p), do: p == "/sys" or String.starts_with?(p, "/sys/")
 
-  defp app_set(ms, want) do
+  defp app_set(ms) do
     app = for m <- ms, app_point?(m.point), into: %{}, do: {m.point, m.rw}
 
     cond do
-      Map.keys(app) |> Enum.sort() != Map.keys(want) |> Enum.sort() ->
+      Map.keys(app) |> Enum.sort() != Map.keys(@app_mounts) |> Enum.sort() ->
         {:error, :mount_app_set_mismatch}
 
-      app != want ->
+      app != @app_mounts ->
         {:error, :mount_app_mode}
 
       true ->
@@ -366,42 +319,25 @@ defmodule RouteStore.BootCheck do
   ## boot inputs ------------------------------------------------------------------------
 
   @doc """
-  Verify the staged boot inputs. Options (all required; main.exs passes the fixed
+  Verify the staged boot inputs. Options (all required; foreground.ex passes the fixed
   container paths): `:sandbox_root`, `:boot_dir`, `:store_dir`, `:tenant`,
-  `:manifest_sha256`. Returns `{:ok, summary}`: the tenant and deployment IDs and three
-  SHA-256 hex digests (of the manifest bytes, of the fixture CA file bytes, and of the
-  downstream certificate's DER, not of its PEM file), never key material.
-  """
-  def inputs(opts) do
-    with {:ok, summary, _material, _bindings} <- inputs_with_material(opts), do: {:ok, summary}
-  end
+  `:manifest_sha256`. Returns `{:ok, summary, material, bindings, auth}` for a v1, v2 or
+  v3 manifest, or `{:error, code}`.
 
-  @doc """
-  `inputs/1`'s checks (the same path, nothing repeated), returning
-  `{:ok, summary, %{cert: der, key: {tag, der}}, bindings}`: the validated certificate
-  DER and the key file's single decoded PEM entry, tag `:ECPrivateKey`, `:RSAPrivateKey`
-  or `:PrivateKeyInfo` (PKCS#8 kept as PKCS#8), and, as a separate value, the
-  `Telelem.Sandbox.Bindings` that `Sandbox.Bootstrap.from_map/2` built and this check
-  accepted (the very struct, not rebuilt or re-read). Errors are the same
-  `{:error, code}`.
+    * `summary`: the tenant and deployment IDs and three SHA-256 hex digests (of the
+      manifest bytes, of the fixture CA file bytes, and of the downstream certificate's
+      DER, not of its PEM file), never key material.
+    * `material`, `%{cert: der, key: {tag, der}}`: the validated certificate DER and the
+      key file's single decoded PEM entry, tag `:ECPrivateKey`, `:RSAPrivateKey` or
+      `:PrivateKeyInfo` (PKCS#8 kept as PKCS#8).
+    * `bindings`: the `Telelem.Sandbox.Bindings` that `Sandbox.Bootstrap.from_map/2`
+      built and this check accepted (the very struct, not rebuilt or re-read).
+    * `auth`: `:deny_all` for v1, `{:bearer_sha256, client}` for v2 and
+      `{:bearer_sha256, client, operator}` for v3, where `client` and `operator` are the
+      32 raw bytes named by the `client_token_sha256` and `operator_token_sha256` roles,
+      never equal. No digest is in the summary or the material.
   """
-  def inputs_with_material(opts) do
-    with {:ok, summary, material, bindings, :deny_all} <- verify(opts, [@manifest_version]),
-         do: {:ok, summary, material, bindings}
-  end
-
-  @doc """
-  `inputs_with_material/1`'s checks for a v1, v2 or v3 manifest, returning
-  `{:ok, summary, material, bindings, auth}`. `auth` is `:deny_all` for v1,
-  `{:bearer_sha256, client}` for v2 and `{:bearer_sha256, client, operator}` for v3, where
-  `client` and `operator` are the 32 raw bytes named by the `client_token_sha256` and
-  `operator_token_sha256` roles, never equal. No digest is in the summary or the material.
-  Errors are the same `{:error, code}`.
-  """
-  def inputs_with_auth(opts),
-    do: verify(opts, [@manifest_version, @manifest_version_v2, @manifest_version_v3])
-
-  defp verify(opts, versions) do
+  def inputs_with_auth(opts) do
     sb = Keyword.fetch!(opts, :sandbox_root)
     boot = Keyword.fetch!(opts, :boot_dir)
     store = Keyword.fetch!(opts, :store_dir)
@@ -413,11 +349,11 @@ defmodule RouteStore.BootCheck do
          :ok <- expect(PathPolicy.safe_root(sb) == :ok, :boot_dir_unsafe),
          :ok <-
            expect(match?({:ok, _}, PathPolicy.walk_below(sb, boot, :directory)), :boot_dir_unsafe),
-         {:ok, names} <- closed_listing(boot, versions),
+         {:ok, names} <- closed_listing(boot),
          {:ok, mbin} <- read_pinned(boot, @manifest_name, @manifest_max, :manifest),
          :ok <- expect(sha256(mbin) == want, :manifest_digest_mismatch),
-         {:ok, man} <- manifest(mbin, tenant, store, versions),
-         # With several accepted versions, the listing must be this version's own.
+         {:ok, man} <- manifest(mbin, tenant, store),
+         # The listing must be this version's own.
          :ok <- expect(names == dir_listing(man["version"]), :boot_dir_not_closed),
          {:ok, files} <- read_roles(boot, man["files"], @version_roles[man["version"]]),
          {:ok, auth} <- auth(man["version"], files),
@@ -445,23 +381,24 @@ defmodule RouteStore.BootCheck do
     expect(ok, :boot_dir_policy)
   end
 
-  # Exactly the manifest and one file per role of an accepted version: no route.rec, no
+  # Exactly the manifest and one file per role of a known version: no route.rec, no
   # stray or hidden files. Returns the sorted names, listed once.
-  defp closed_listing(boot, versions) do
+  defp closed_listing(boot) do
     with {:ok, names} <- File.ls(boot) |> or_error(:boot_dir_not_closed),
          names = Enum.sort(names),
-         :ok <- expect(Enum.any?(versions, &(names == dir_listing(&1))), :boot_dir_not_closed),
+         known = Enum.map(Map.keys(@version_roles), &dir_listing/1),
+         :ok <- expect(names in known, :boot_dir_not_closed),
          do: {:ok, names}
   end
 
   defp dir_listing(version), do: Enum.sort([@manifest_name | Map.values(@version_roles[version])])
 
-  defp manifest(bin, tenant, store, versions) do
+  defp manifest(bin, tenant, store) do
     case JSON.decode(bin) do
       {:ok, %{} = m} ->
         with :ok <- unique_keys(bin),
              :ok <- expect(keys(m) == @manifest_keys, :manifest_keys),
-             :ok <- expect(m["version"] in versions, :manifest_version),
+             :ok <- expect(is_map_key(@version_roles, m["version"]), :manifest_version),
              :ok <-
                expect(Id.valid?(m["tenant_id"]) and m["tenant_id"] == tenant, :manifest_tenant),
              :ok <- expect(m["store_root"] == store, :manifest_store_root),

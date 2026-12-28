@@ -1,5 +1,5 @@
 # BEAM-side check that this OS process holds the route-store lock (M2a, TEL-015).
-# Shared by the script-mode writer (main.exs, compiled by entry.sh in every mode) and
+# Shared by the script-mode writer (main.exs, compiled by entry.sh) and
 # the compiled runtime artifact's foreground entry (RouteStore.Foreground;
 # scripts/runtime/build compiles the commit's blob of this file into the artifact).
 # test/route_store/store_lock_test.exs loads this file directly.

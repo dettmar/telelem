@@ -3,8 +3,7 @@ defmodule Telelem.Admission.CoordinatorGrantTest do
   TEL-011/TEL-012: the opt-in coordinator-owned admission grant of
   `Telelem.Handoff` (`coordinator_grant: {:one_primary, units}`).
 
-  Listener-free. One `Telelem.Instance` with no workers (no transport is
-  started), its real `Telelem.Admission.Authority` pinned by pid, one real
+  Listener-free. One `Telelem.Instance`, its real `Telelem.Admission.Authority` pinned by pid, one real
   handoff per request and one scripted fake attempt. The fake opens no
   socket: "connect" is simulated and its HTTP send is a `{:fake_http, fake,
   marker}` message to the test. The fake sends only after
@@ -51,7 +50,6 @@ defmodule Telelem.Admission.CoordinatorGrantTest do
         id: :coordinator_grant_gw,
         limits: %{slots: @slots, units: @limit},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

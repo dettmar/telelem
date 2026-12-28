@@ -296,8 +296,7 @@ defmodule Telelem.Admission.BoundedLedgerTest do
       id: :bounded,
       limits: limits,
       keep_closed: keep,
-      authority_spool: :none_sandbox_rehearsal,
-      transport: {:no_transport, nil}
+      authority_spool: :none_sandbox_rehearsal
     ]
   end
 

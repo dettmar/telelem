@@ -3,8 +3,7 @@ defmodule Telelem.Admission.AttemptGrantLifetimeTest do
   TEL-012: how long a grant reserved for one request's attempt holds its slot
   and units, and what an uncertain authorization leaves in the ledger.
 
-  Listener-free. One `Telelem.Instance` with no workers (its transport is
-  never started), one real `Telelem.Handoff` per request, and one fake
+  Listener-free. One `Telelem.Instance`, one real `Telelem.Handoff` per request, and one fake
   attempt per request. The fake opens no socket: "connect" is simulated and
   its HTTP send is a `{:fake_http, fake, grant, marker}` message to the test.
 
@@ -63,11 +62,9 @@ defmodule Telelem.Admission.AttemptGrantLifetimeTest do
     sup =
       start_supervised!({
         Instance,
-        # No worker is started, so no transport is ever opened.
         id: :grant_lifetime_gw,
         limits: %{slots: @slots, units: @limit},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

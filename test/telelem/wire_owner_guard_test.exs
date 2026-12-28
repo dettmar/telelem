@@ -68,7 +68,6 @@ defmodule Telelem.WireOwnerGuardTest do
         id: :wire_owner_guard_gw,
         limits: %{slots: 2, units: @limit},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

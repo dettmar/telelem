@@ -185,7 +185,7 @@ defmodule RouteStore.LaunchTest do
     block
   end
 
-  test "boot-artifact mounts exactly BootCheck's :artifact set, nonrecursive and private" do
+  test "boot-artifact mounts exactly BootCheck's set, nonrecursive and private" do
     block = artifact_block()
 
     binds =
@@ -195,7 +195,7 @@ defmodule RouteStore.LaunchTest do
         [_, target] -> {target, true}
       end)
 
-    assert binds == BootCheck.app_mounts(:artifact)
+    assert binds == BootCheck.app_mounts()
     assert length(Regex.scan(~r/^  add_bind /m, block)) == map_size(binds)
 
     launch = File.read!(@launch)

@@ -118,7 +118,6 @@ defmodule Telelem.Serve.RequesterTest do
         id: :serve_requester_gw,
         limits: %{slots: 2, units: @instance_units},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

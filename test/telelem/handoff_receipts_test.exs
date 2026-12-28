@@ -4,7 +4,7 @@ defmodule Telelem.HandoffReceiptsTest do
   (`receipts: [store:, producer:, store_mode:, meta:]`, opt-in on top of
   `coordinator_grant: {:one_primary, units}` and `terminal_ack: true`).
 
-  Listener-free. One `Telelem.Instance` with no workers and its real
+  Listener-free. One `Telelem.Instance` and its real
   `Telelem.Admission.Authority`, one real `Telelem.Receipts.Store` per case,
   one real handoff per request and one scripted fake attempt (no socket: its
   HTTP send is a `{:fake_http, fake, marker}` message to the test). Evidence
@@ -54,7 +54,6 @@ defmodule Telelem.HandoffReceiptsTest do
         id: :handoff_receipts_gw,
         limits: %{slots: 4, units: 40},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 
