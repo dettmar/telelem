@@ -146,8 +146,9 @@ defmodule Telelem.Wire.Upstream do
   `max` being `2^32 - 1` for the `*_ms` timeouts and `2^31 - 1` for the byte
   counts and socket buffer sizes, and whose relations `Limits.new/1`
   accepts), `:gate`, and optionally `:terminal_deadline` equal to the gate's
-  deadline, `:reuse` ("Kept connections") and `:long`, a boolean ("Long routes"); each
-  once. Legacy attempts and
+  deadline, `:reuse` ("Kept connections"), `:long`, a boolean ("Long routes"), and
+  `:share` ("Large bodies"), without which a body above `BodyBudget.free_bytes/0` is
+  refused; each once. Legacy attempts and
   the `Limits` defaults are not affected by these checks. `:lane`, `:recorder`, `:rid`, `:path` and
   any other key are refused: the destination, trust and transport options
   come only from the target and the limits (plus a fixed `nodelay: true`),
@@ -265,6 +266,34 @@ defmodule Telelem.Wire.Upstream do
       read. So an attempt that ends with a queue that is not empty first has the socket
       give it up. Such a connection is never kept.
 
+  ## An answer that is too early
+
+  An upstream can send a complete answer before it has the whole request. That answer
+  cannot be one to the whole request, and the close that follows would cut the rest off. So
+  with a body above 1 MiB the attempt then ends with `{:protocol_violation, :too_early}` and
+  the claim `:possible`, and not as a success: the `[DONE]` is not passed on.
+
+    * This is asked only for a request with a share (`share:`). Directly after the write the
+      attempt notes how much the connection was given to send so far (`BodyBudget.sent/1`),
+      and `BodyBudget.arrived?/2` says whether all of that is acknowledged. It asks every
+      20 ms and with each delivery until the answer is yes, and a last time before the
+      success.
+    * Only an acknowledgement is a yes. No answer, a reset, or a count that cannot be read is
+      none, and without one there is no success.
+    * After a yes it does not ask again. An acknowledgement cannot be taken back, and once
+      both sides close in an orderly way, the kernel's state is that of a dead connection.
+    * An upstream that has read the whole request before it ends its answer has
+      acknowledged it with that answer, at the latest. So it gets its success, but for
+      the next point.
+    * Once the connection is closed here, because the upstream closed or reset it, nobody can
+      tell any more. Without a yes by then it is no success. That takes an upstream that
+      sends its whole answer and closes in one burst, within about 20 ms after the end of the
+      request.
+    * Every other end stays what it was: a 413 or 429 that comes early is passed on.
+    * A body up to 1 MiB is not asked about, so an early whole answer to it is a success. What
+      is still queued in this VM then is given up at the close ("Sending the request"). What
+      the kernel has taken is still sent after that close.
+
   ## Long routes (`long: true`, D-062)
 
   `Telelem.Serve.Primary` sets it for a route with a deadline above 60 s. Then
@@ -284,6 +313,17 @@ defmodule Telelem.Wire.Upstream do
   an unfinished chunk header that fills it, the limit goes on. Once the read side has
   ended neither limit applies: the upstream has nothing more to say.
 
+  ## Large bodies (`share:`, D-065)
+
+  A body above `BodyBudget.free_bytes/0` (1 MiB) comes with its share of
+  `Telelem.Wire.BodyBudget`. `Telelem.Wire.OwnerGuard` names this process there before the
+  GO. The attempt itself names its connection's TLS processes and port directly before it
+  sends, which also makes every close of that socket throw away what is still queued, until
+  the upstream has the whole request ("An answer that is too early").
+  If that fails, nothing is sent and the attempt ends, with the claim `:possible`. After
+  such a body the connection is always closed, whatever the end: its TLS processes would
+  keep copies. It may have come from the holder.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -297,7 +337,7 @@ defmodule Telelem.Wire.Upstream do
 
   **Give back**, instead of the close, before `cleaned/3`. Only after
   `:finished` (so the end of the chunked body was read and `finish` accepted),
-  and only if Mint has the connection open (`Connection: close` closes it) with
+  not after a large body, and only if Mint has the connection open (`Connection: close` closes it) with
   no request and nothing buffered in either direction, no partial event is left, the socket is
   passive (made so first, if deliveries were still due) with nothing delivered since
   the end of the body, and no cancel, stop, coordinator loss or
@@ -369,9 +409,12 @@ defmodule Telelem.Wire.Upstream do
 
   alias Telelem.Handoff
   alias Telelem.Sandbox.{Id, VerifiedTarget}
-  alias Telelem.Wire.{Holder, Limits, Recorder, SSE}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits, Recorder, SSE}
 
   @tag :telelem_handoff
+  # How often an attempt asks whether the request has arrived ("An answer that is too early").
+  @look :telelem_wire_look
+  @look_ms 20
   # The most TLS deliveries asked for at once ("Several deliveries").
   @deliveries 4
 
@@ -436,7 +479,7 @@ defmodule Telelem.Wire.Upstream do
     end
   end
 
-  @gate_optional [:terminal_deadline, :reuse, :long]
+  @gate_optional [:terminal_deadline, :reuse, :long, :share]
   @gate_required [:handoff, :id, :controller, :body, :limits, :gate]
   @gate_keys @gate_required ++ @gate_optional
 
@@ -554,6 +597,10 @@ defmodule Telelem.Wire.Upstream do
     unless is_binary(body) and byte_size(body) <= limits.max_request_body,
       do: gate_error(":body must be a binary of at most max_request_body bytes")
 
+    unless BodyBudget.share?(opts[:share]) or
+             (opts[:share] == nil and byte_size(body) <= BodyBudget.free_bytes()),
+           do: gate_error(":share must be a BodyBudget share, and a large body needs one")
+
     %{target: target, deadline: deadline}
   end
 
@@ -666,6 +713,8 @@ defmodule Telelem.Wire.Upstream do
       stop_token: if(guard, do: guard.token),
       # nil, or the guarded owner's activation limit A.
       until: if(guard, do: guard.until),
+      # nil, or a share of the BodyBudget (see "Large bodies").
+      share: if(gate, do: opts[:share]),
       # nil, or %{holder:, key:} (see "Kept connections").
       reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
       # See "Long routes". `since_ms`: when sending began, then the last output.
@@ -673,6 +722,10 @@ defmodule Telelem.Wire.Upstream do
       long: gate != nil and Keyword.get(opts, :long, false),
       # When the queued rest of the request must have left, or nil if none is known.
       send_by: nil,
+      # See "An answer that is too early". `sent`: what the upstream must have acknowledged
+      # before a success, or nil if that is not asked. `arrived`: whether it once had.
+      sent: nil,
+      arrived: false,
       # When the wait for a byte began, if a look at that queue interrupted it, else nil.
       idle_from: nil,
       since_ms: nil,
@@ -865,7 +918,8 @@ defmodule Telelem.Wire.Upstream do
   defp given_back?(%{reuse: r} = s, :finished) when r != nil do
     # Passive last: `touched?/1` below then sees everything that was delivered.
     clean? =
-      not s.late and s.rest == "" and Mint.HTTP.open?(s.conn) and
+      byte_size(s.body) <= BodyBudget.free_bytes() and not s.late and s.rest == "" and
+        Mint.HTTP.open?(s.conn) and
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
         not unsent?(s) and (not s.armed or Holder.passive?(s.sock))
 
@@ -1064,6 +1118,8 @@ defmodule Telelem.Wire.Upstream do
       {"user-agent", "telelem-wire-gateway/0 (TEL-005 test gateway)"}
     ]
 
+    # Not sent, but the permission is used, as in last_look/1.
+    if BodyBudget.sending(s.share, s.sock) == :error, do: stop(s, {:dispatch_error, :closed})
     s = %{s | since_ms: now_ms()}
 
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do
@@ -1071,7 +1127,10 @@ defmodule Telelem.Wire.Upstream do
         note(s, {:dispatched, s.lane.name, byte_size(s.body)})
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
-        loop(%{s | send_by: if(sending?, do: s.since_ms + s.limits.send_timeout_ms)})
+        by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
+        ask? = s.share != nil
+        if ask?, do: Process.send_after(self(), @look, @look_ms)
+        loop(%{s | send_by: by, sent: if(ask?, do: BodyBudget.sent(s.sock))})
 
       {:error, conn, reason} ->
         # Bytes may or may not have left: possible arrival, never fail over.
@@ -1120,6 +1179,8 @@ defmodule Telelem.Wire.Upstream do
         }
 
         left = s.left - 1
+        # First: the upstream's close may be next, and then nobody can tell any more.
+        s = arrived(s)
         on_socket(%{s | stats: st, left: left, armed: left > 0} |> sniff_version(data), msg)
 
       # Follows the last of several deliveries; `left` knows that already.
@@ -1144,6 +1205,12 @@ defmodule Telelem.Wire.Upstream do
       {:telelem_wire_probe, from, ref} ->
         send(from, {ref, snapshot(s)})
         loop(s)
+
+      @look ->
+        s = arrived(s)
+        unless s.arrived, do: Process.send_after(self(), @look, @look_ms)
+        # The wait for a byte goes on.
+        loop(%{s | idle_from: idle_from})
     after
       idle_timeout(s, now, idle_from) ->
         cond do
@@ -1200,6 +1267,15 @@ defmodule Telelem.Wire.Upstream do
       _ -> false
     end
   end
+
+  # See "An answer that is too early" in the moduledoc.
+  defp arrived(%{sent: nil} = s), do: s
+  defp arrived(%{arrived: true} = s), do: s
+  defp arrived(s), do: %{s | arrived: BodyBudget.arrived?(s.sock, s.sent)}
+
+  # The last question, directly before a success.
+  defp arrived?(%{sent: nil}), do: true
+  defp arrived?(s), do: arrived(s).arrived
 
   # An ordinary close waits until the queue is empty.
   defp close(s) do
@@ -1529,7 +1605,7 @@ defmodule Telelem.Wire.Upstream do
         s
 
       success?(s) ->
-        authorize_done(s)
+        if arrived?(s), do: authorize_done(s), else: stop(s, {:protocol_violation, :too_early})
 
       # End without finish: the coordinator reports incomplete.
       true ->
@@ -1875,7 +1951,8 @@ defmodule Telelem.Wire.Upstream do
     :event_after_done,
     :unparsed_after_done,
     :bad_sentinel,
-    :unsupported
+    :unsupported,
+    :too_early
   ]
   @stages [:after_attach, :after_connect, :before_request]
 

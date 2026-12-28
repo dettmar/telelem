@@ -218,6 +218,7 @@ defmodule RouteStore.LaunchTest do
           "--network none",
           "--cap-drop ALL",
           "--security-opt no-new-privileges",
+          "--memory 6g --memory-swap 6g",
           "--workdir /",
           "--entrypoint /usr/bin/env"
         ],

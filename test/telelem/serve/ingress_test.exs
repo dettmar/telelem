@@ -632,6 +632,45 @@ defmodule Telelem.Serve.IngressTest do
       assert Log.take(t.log) == []
     end
 
+    test "an announced length above the route's bound is refused before it is asked, and unread",
+         t do
+      long = 4 * @max_body
+
+      for {ms, bound} <- [{60_000, @max_body}, {60_001, long}] do
+        {:ok, mem} = MemoryStore.start_link()
+        rev = rev1(deadline_ms: ms, max_attempts: 2, fallback_on_refusal: true)
+        :ok = MemoryStore.seed(mem, "local", rev)
+
+        own = [
+          context: ctx({MemoryStore, mem}),
+          deadline_ceiling_ms: Ingress.max_ceiling_ms(),
+          long_body_bytes: long
+        ]
+
+        c = cfg(t, Keyword.merge(t.opts, own))
+        :ok = Log.put(t.switch, 1, &(&1 |> Log.away() |> Log.trial_due()))
+        before = Log.health(t.switch)
+
+        for _ <- 1..11 do
+          assert Ingress.prepare(c, :c, {bound + 1, reader(t, "x")}) == {:error, :body_too_large}
+        end
+
+        assert Log.take(t.log) == []
+        assert Log.health(t.switch) == before
+        refute_side_effects([:body, :id])
+
+        assert {:ok, p} = Ingress.prepare(c, :c, {bound, reader(t, "x")})
+        assert p.plan.primary == "a"
+        assert_received {:read_body, ^bound, _}
+        assert_received :gateway_id
+        Switch.report(p.ticket, :none)
+        Log.take(t.log)
+      end
+
+      for bad <- [{-1, reader(t, "x")}, {1.0, reader(t, "x")}, {1, fn -> :ok end}, {1, 2, 3}, nil],
+          do: assert(Ingress.prepare(cfg(t), :c, bad) == {:error, :invalid_config})
+    end
+
     test "whatever fails after its answer is one verdict of none, which ends a trial", t do
       for {why, over, body} <- [
             {:body_too_large, [], fn _, _ -> {:ok, :binary.copy("x", @max_body + 1)} end},

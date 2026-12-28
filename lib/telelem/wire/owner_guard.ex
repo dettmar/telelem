@@ -38,7 +38,8 @@ defmodule Telelem.Wire.OwnerGuard do
       deadline:]`, see "Gated attempt" there), validated in full. Its
       `:handoff` (a local pid) is the pinned coordinator and its gate deadline
       is the system deadline `D`. This payload is sent only to the owner,
-      in its GO; it is never part of the child spec, the helper's or the
+      in its GO (and the owner is named to the payload's `Telelem.Wire.BodyBudget`
+      share, if it has one, just before that); it is never part of the child spec, the helper's or the
       witness's arguments.
     * `:requester`, `:observer`: local pids. The observer receives the
       reports below.
@@ -219,7 +220,7 @@ defmodule Telelem.Wire.OwnerGuard do
       the real guard is then never activated and expires at `A`.
   """
 
-  alias Telelem.Wire.Upstream
+  alias Telelem.Wire.{BodyBudget, Upstream}
 
   @tag :telelem_owner_guard
   @witness_tag :telelem_owner_witness
@@ -372,6 +373,8 @@ defmodule Telelem.Wire.OwnerGuard do
   end
 
   defp go(st, owner, payload) do
+    # First: from the GO on, the owner has the body.
+    BodyBudget.hand_over(payload[:share], owner)
     send(owner, {@go_tag, st.ref, payload})
     {:ok, %{guard: st.guard, owner: owner, witness: st.witness, ref: st.ref}, st}
   end
