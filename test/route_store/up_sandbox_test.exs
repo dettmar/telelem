@@ -35,7 +35,8 @@ defmodule RouteStore.UpSandboxTest do
   cat /proc/$$/environ >"$call/env"
 
   if [[ "${1-} ${2-}" == "image inspect" ]]; then
-    if [[ ${4-} == '{{.Id}}' ]]; then printf '%s\n' "$5"; else echo null; fi
+    [[ ! -e $top/no-image ]] || exit 1
+    if [[ ${4-} == '{{.Id}}' ]]; then printf '%s\n' "$5"; else cat "$top/volumes" 2>/dev/null || echo null; fi
     exit 0
   fi
   [[ ${1-} == run ]] || exit 99
@@ -144,11 +145,13 @@ defmodule RouteStore.UpSandboxTest do
   end
 
   # Returns {exit status, stdout and stderr}.
-  defp up(t, args, env \\ []) do
+  defp up(t, args, env \\ [], script \\ "scripts/telelem") do
     path = Path.join(t.top, "bin") <> ":" <> System.get_env("PATH")
     env = Map.new(@env ++ [{"PATH", path}, {"UP_TEST_TOP", t.top} | env])
-    script = Path.join(t.checkout, "scripts/telelem")
-    {out, status} = System.cmd(script, args, env: env, stderr_to_stdout: true)
+
+    {out, status} =
+      System.cmd(Path.join(t.checkout, script), args, env: env, stderr_to_stdout: true)
+
     {status, out}
   end
 
@@ -248,6 +251,72 @@ defmodule RouteStore.UpSandboxTest do
     [mount] = Enum.filter(argv, &(&1 =~ ",target=/sbx/boot,readonly,"))
     [_, source] = Regex.run(~r/\Atype=bind,source=([^,]+),/, mount)
     source
+  end
+
+  test "provision gets the store and, read-only, only the sources it compiles", t do
+    assert {0, _} = up(t, args(t, t.dir))
+    [%{argv: argv} | _] = containers(t)
+    refute Enum.any?(argv, &(&1 =~ ~r/\A(--mount|--volume|--entrypoint|-i|--privileged)/))
+
+    sources = ~w(ops/boundary ops/plan_digest ops/file_store route/revision sandbox/path_policy)
+
+    want =
+      for(s <- sources, do: "lib/telelem/#{s}.ex:/opt/telelem/src/#{Path.basename(s)}.ex:ro") ++
+        ~w(scripts/route-store:/opt/route-store:ro
+           scripts/with-route-store-lock:/opt/lock/with-route-store-lock:ro)
+
+    binds = for {"-v", bind} <- Enum.zip(argv, tl(argv)), do: bind
+    want = for bind <- want, do: "#{t.checkout}/#{bind}"
+    assert Enum.sort(binds) == Enum.sort(["#{t.dir}/store:/sbx/store" | want])
+
+    for flag <- ~w(--read-only --cap-drop=ALL --security-opt=no-new-privileges) do
+      assert Enum.join(argv, "\0") =~ String.replace(flag, "=", "\0")
+    end
+  end
+
+  # What `up` cannot reach: it refuses such paths itself, and always passes the right digest.
+  test "boot-artifact refuses a wrong image, boot directory or digest before any container", t do
+    assert {0, _} = up(t, args(t, t.dir))
+    [run] = runs(t.dir)
+    started = length(containers(t))
+    [commit | _] = Regex.run(~r/[0-9a-f]{40}/, File.read!("#{t.out}/PROVENANCE"))
+
+    start = fn over ->
+      boot = Map.get(over, :boot, "#{run}/boot")
+      digest = Map.get_lazy(over, :digest, fn -> hex(File.read!("#{boot}/manifest.json")) end)
+
+      args =
+        ["--store", "#{t.dir}/store", "--boot", boot, "--out", t.out, "--image-id", @image] ++
+          ["--commit", commit, "--artifact-sha256", t.artifact, "--boot-sha256", digest] ++
+          ~w(--tenant local --route chat)
+
+      up(t, args, [], "scripts/route-store/boot-artifact")
+    end
+
+    refused = fn over, text ->
+      assert {2, out} = start.(over)
+      assert out =~ text
+      assert length(containers(t)) == started
+    end
+
+    refused.(%{digest: String.duplicate("0", 64)}, "is not the supplied --boot-sha256")
+
+    inside = "#{t.dir}/store/boot"
+    comma = "#{t.top}/boot,x"
+    for copy <- [inside, comma], do: cmd!("cp", ["-a", "#{run}/boot", copy])
+    refused.(%{boot: inside}, "--boot must not overlap --store")
+    refused.(%{boot: comma}, "mount source contains a comma")
+
+    File.touch!("#{t.top}/no-image")
+    refused.(%{}, "is not present locally under that exact ID")
+    File.rm!("#{t.top}/no-image")
+    File.write!("#{t.top}/volumes", ~s({"/data":{}}\n))
+    refused.(%{}, "declares VOLUME paths")
+
+    # Control: the same command starts with an image that declares none.
+    File.write!("#{t.top}/volumes", "{}\n")
+    assert {0, _} = start.(%{})
+    assert length(containers(t)) == started + 1
   end
 
   test "--deadline-ms sets the first run's deadline, and is refused where a route exists", t do

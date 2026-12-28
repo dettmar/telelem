@@ -1,32 +1,24 @@
 # shellcheck shell=sh
-# Pre-BEAM checks, sourced by `entry.sh boot-validated` and `artifact_entry.sh`.
+# Pre-BEAM checks, sourced by `artifact_entry.sh`.
 #
-# rs_mounts: the mount boundary check, run BEFORE any BEAM (the compiler included) and
-# before any other check. Sourced by both; test/route_store/boot_check_test.exs
-# sources it too and runs it on the same mountinfo inputs as
-# RouteStore.BootCheck.mounts/2.
+# rs_mounts: the mount boundary check, run BEFORE any BEAM and before any other check.
+# test/route_store/boot_check_test.exs sources it too and runs it on the same mountinfo
+# inputs as RouteStore.BootCheck.mounts/1.
 #
-# The tables below are the `validated` profile (entry.sh, unchanged). `rs_profile
-# artifact` replaces them with the compiled-artifact profile (artifact_entry.sh), which
-# has a different, closed application mount set and no /tmp mount.
-#
-# It is the same policy, with the same codes, as BootCheck.mounts/2 (boot_check.ex),
-# which main.exs still runs inside the VM as the writer's runtime recheck. The test
+# It is the same policy, with the same codes, as BootCheck.mounts/1 (boot_check.ex),
+# which foreground.ex runs inside the VM as the writer's runtime recheck. The test
 # checks that the two agree: the tables below must equal BootCheck's (rs_mounts_table),
 # and both must give the same verdict on every mountinfo case in the test.
 #
 # rs_mounts runs only shell builtins (read, case, set, [, printf), so no program from
 # the container's filesystem runs before the mount boundary is known. rs_env_exact,
-# rs_artifact, rs_null_dev, rs_stdout_sink and rs_stderr_sink (end of file;
-# artifact_entry.sh only)
+# rs_artifact, rs_null_dev, rs_stdout_sink and rs_stderr_sink (end of file)
 # run fixed /usr/bin programs and may be called only after rs_mounts passed. Mounts
 # cannot change
 # after the check: the container has no capabilities, and every mount must show no
 # propagation tag (no shared:/master:/propagate_from:/unbindable optional field), so
 # no later host mount event reaches it.
 #
-#   rs_profile NAME  validated | artifact: set the tables to that profile (BootCheck's
-#                    :validated / :artifact); 1 for any other NAME (tables unchanged).
 #   rs_mounts FILE   0 if FILE (a /proc/PID/mountinfo) passes; otherwise 1 with
 #                    RS_MOUNTS_CODE set to one code from BootCheck's closed set.
 #
@@ -43,38 +35,15 @@
 #   5. every application mount is present                      (mount_app_set_mismatch)
 #   6. RS_APP_RO mounts are read-only, RS_APP_RW mounts writable         (mount_app_mode)
 
-RS_APP_RO='/opt/telelem/src/boundary.ex /opt/telelem/src/plan_digest.ex
-/opt/telelem/src/file_store.ex /opt/telelem/src/revision.ex
-/opt/telelem/src/path_policy.ex /opt/telelem/src/id.ex /opt/telelem/src/bindings.ex
-/opt/telelem/src/verified_target.ex /opt/telelem/src/bootstrap.ex
-/opt/route-store /opt/lock/with-route-store-lock /sbx/boot'
+RS_APP_RO='/opt/artifact/rt /opt/artifact/PROVENANCE /opt/artifact/MANIFEST.sha256
+/opt/route-store/artifact_entry.sh /opt/route-store/boot_mounts.sh /opt/route-store/inetrc
+/opt/lock/with-route-store-lock /sbx/boot'
 RS_APP_RW='/sbx/store'
-RS_STD_ANY='/proc /dev /dev/pts /dev/mqueue /dev/shm /tmp'
+RS_STD_ANY='/proc /dev /dev/pts /dev/mqueue /dev/shm'
 RS_STD_RO='/etc/hostname /etc/hosts /etc/resolv.conf'
 # The default field separators (space, tab, newline), restored after each split.
 RS_IFS=$(printf ' \t\nx')
 RS_IFS=${RS_IFS%x}
-
-rs_profile() {
-  case $1 in
-    validated)
-      RS_APP_RO='/opt/telelem/src/boundary.ex /opt/telelem/src/plan_digest.ex
-/opt/telelem/src/file_store.ex /opt/telelem/src/revision.ex
-/opt/telelem/src/path_policy.ex /opt/telelem/src/id.ex /opt/telelem/src/bindings.ex
-/opt/telelem/src/verified_target.ex /opt/telelem/src/bootstrap.ex
-/opt/route-store /opt/lock/with-route-store-lock /sbx/boot'
-      RS_APP_RW='/sbx/store'
-      RS_STD_ANY='/proc /dev /dev/pts /dev/mqueue /dev/shm /tmp' ;;
-    artifact)
-      RS_APP_RO='/opt/artifact/rt /opt/artifact/PROVENANCE /opt/artifact/MANIFEST.sha256
-/opt/route-store/artifact_entry.sh /opt/route-store/boot_mounts.sh /opt/route-store/inetrc
-/opt/lock/with-route-store-lock /sbx/boot'
-      RS_APP_RW='/sbx/store'
-      RS_STD_ANY='/proc /dev /dev/pts /dev/mqueue /dev/shm' ;;
-    *) return 1 ;;
-  esac
-  return 0
-}
 
 # rs_mounts_table: the tables, one "KIND POINT" line each (for the parity test).
 rs_mounts_table() {

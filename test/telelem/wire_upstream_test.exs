@@ -3,9 +3,9 @@ defmodule Telelem.WireUpstreamTest do
   # TLS sockets: Mint (attempt) -> Bandit (an in-BEAM upstream scripted by the test).
   # The test process is the Handoff requester and grants credit by hand.
   #
-  # These are NOT the M1 wire evidence (no independent fixture, no SDK): they pin
-  # the reader's credit/arming, bounds, partial-frame and ownership rules offline.
-  # The M1 evidence is test/telelem/wire_m1_test.exs via integration/m1/run.
+  # These have no independent fixture and no SDK: they pin the reader's credit/arming,
+  # bounds, partial-frame and ownership rules offline. integration/sdk/run has the real
+  # SDK and the fixture around the built gateway.
   use ExUnit.Case, async: true
 
   alias Telelem.Handoff
@@ -594,7 +594,7 @@ defmodule Telelem.WireUpstreamTest do
     assert report.attempts.primary.charge == :none
   end
 
-  # ── terminal grammar (offline; the M1 file repeats these through the real SDK) ──
+  # ── terminal grammar (offline; integration/sdk/run repeats these with the real SDK) ──
 
   # Collects everything the requester receives until {:closed, _}, with one
   # {:data, event} for each event of a transfer.
@@ -823,7 +823,6 @@ defmodule Telelem.WireUpstreamTest do
          id: :wire_upstream_authority,
          limits: %{slots: 4, units: 20},
          spool_dir: Path.join(tmp_dir, "spool"),
-         transport: {Telelem.Test.Admission.TcpTransport, %{port: 1, label: "unused"}},
          reserve_ttl: nil}
       )
 

@@ -304,16 +304,48 @@ defmodule RouteStore.RouteSwitchTest do
 
   # ── bodies, deadlines and revisions ─────────────────────────────────────
 
-  test "a body that is too large is refused before the switch; one that breaks off ends a trial without a result",
+  test "a body that is too large never reaches the switch: it takes no trial, and many do not end the use of a healthy backup",
        ctx do
+    g = gateway!(ctx)
+    %{max_body_bytes: own, long_body_bytes: long} = g.c.http.primary.ingress
+    assert own < long
+
+    # Only the head, so nothing can be read.
+    refused! = fn ->
+      for n <- [own + 1, long, long + 1] do
+        sock = RawClient.connect!(g.port, [g.ca])
+        RawClient.send!(sock, announced(n))
+        assert %{status: 413} = parsed(RawClient.until_closed!(sock))
+      end
+    end
+
+    away!(g)
+    before = health(g)
+    for _ <- 1..5, do: refused!.()
+    assert SwitchLog.take(g.log) == []
+    assert health(g) == before
+    assert ask!(g) == {200, "b"}
+
+    # A trial that is due is still there for the next request.
+    away!(g)
+    due!(g)
+    SwitchLog.take(g.log)
+    before = health(g)
+    refused!.()
+    assert SwitchLog.take(g.log) == []
+    assert health(g) == before
+    assert ask!(g) == {200, "a"}
+    assert [{:choose, {:trial, _} = trial} | reports] = SwitchLog.take(g.log)
+    assert {trial, :complete} in reports
+    each_once!(g)
+    stopped!(g)
+  end
+
+  test "a body that is broken off ends a trial without a result", ctx do
     g = gateway!(ctx)
     away!(g)
     due!(g)
     %{due: due} = health(g)
-
-    large = String.duplicate("x", g.c.http.max_body + 1)
-    assert %{status: 413} = parsed(chat!(g, large))
-    assert SwitchLog.take(g.log) == []
 
     sock = RawClient.connect!(g.port, [g.ca])
     RawClient.send!(sock, unfinished("y"))
@@ -406,6 +438,12 @@ defmodule RouteStore.RouteSwitchTest do
   defp post(body) do
     close = [{"connection", "close"}]
     RawClient.post("/v1/chat/completions", "Bearer " <> @token, body, close)
+  end
+
+  # The head of a request with a body of `bytes`.
+  defp announced(bytes) do
+    headers = [{"authorization", "Bearer " <> @token}, {"content-length", "#{bytes}"}]
+    RawClient.request("POST", "/v1/chat/completions", headers)
   end
 
   # A request without the last 100 bytes of its body.

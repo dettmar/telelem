@@ -16,9 +16,8 @@ defmodule Telelem.Handoff do
       (`Telelem.Wire.Upstream`, "Kept connections").
     * **authority**: the instance's foundational admission authority, pinned
       as a PID at start and never re-resolved (no replacement). It is
-      monitored. Its death fences the instance (`:rest_for_one` takes the
-      workers down with it), so the handoff treats it as fatal to the request
-      (see below). Two explicit, mutually exclusive options:
+      monitored. Its successor fences the grants that it gave, so the handoff
+      treats its death as fatal to the request (see below). Two explicit, mutually exclusive options:
         - `:admission_authority`: a live local `Telelem.Admission.Authority`
           (checked at start). Terminal authorization is a grant issued by
           it ("Terminal authorization"). This is the serving mode.

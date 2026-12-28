@@ -4,9 +4,9 @@ defmodule Telelem.HandoffFallbackTest do
   `connect_refused` evidence, and the one backup it can open
   (`coordinator_grant: {:refusal_backup, units}`).
 
-  Listener-free except for the one case named below. One `Telelem.Instance`
-  with no workers, its real `Telelem.Admission.Authority` (one slot, units for
-  exactly one attempt) and one real `Telelem.Receipts.Store`. The test process
+  Listener-free except for the one case named below. One `Telelem.Instance`,
+  its real `Telelem.Admission.Authority` (one slot, units for exactly one
+  attempt) and one real `Telelem.Receipts.Store`. The test process
   is the requester and receives the coordinator's trace. Attempts are
   scripted fakes with no socket: a fake "sends" (`{:fake_http, fake}`) only on
   `begin_dispatch/3 == :ok`.
@@ -55,7 +55,6 @@ defmodule Telelem.HandoffFallbackTest do
         id: :handoff_fallback_gw,
         limits: %{slots: 1, units: @units},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

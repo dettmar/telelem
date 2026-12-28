@@ -24,14 +24,6 @@ defmodule Telelem.InstanceFenceTest do
   @moduletag :tmp_dir
   @t 1_000
 
-  defmodule NoTransport do
-    @moduledoc false
-    @behaviour Telelem.Instance.Transport
-    def checkout(_, _), do: {:error, :not_used}
-    def dispatch(_, _), do: {:error, :not_used}
-    def close(_), do: :ok
-  end
-
   defp spec(id, dir, clock, limits, extra \\ []) do
     {Instance,
      [
@@ -39,7 +31,6 @@ defmodule Telelem.InstanceFenceTest do
        scope: %{route: "chat", tenant: "acme"},
        limits: limits,
        spool_dir: Path.join(dir, to_string(id)),
-       transport: {NoTransport, nil},
        clock: {ManualClock, clock},
        reserve_ttl: 50
      ] ++ extra}

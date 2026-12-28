@@ -187,7 +187,6 @@ defmodule Telelem.HandoffScheduleTest do
          id: inst_id,
          limits: %{slots: 1, units: 2 * @units},
          authority_spool: :none_sandbox_rehearsal,
-         transport: {:unused_no_workers, nil},
          reserve_ttl: nil}
       )
 

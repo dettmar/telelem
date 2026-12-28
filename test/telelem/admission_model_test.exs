@@ -223,14 +223,6 @@ defmodule Telelem.AdmissionModelTest do
 
   # -- driver ------------------------------------------------------------------
 
-  defmodule NoTransport do
-    @moduledoc false
-    @behaviour Telelem.Instance.Transport
-    def checkout(_, _), do: {:error, :not_used}
-    def dispatch(_, _), do: {:error, :not_used}
-    def close(_), do: :ok
-  end
-
   def run_sequence!(config, cmds, dir) do
     uniq = System.unique_integer([:positive])
     clock_id = {:clock, uniq}
@@ -286,7 +278,6 @@ defmodule Telelem.AdmissionModelTest do
          scope: %{route: "model"},
          limits: %{slots: ctx.config.slots, units: ctx.config.units},
          spool_dir: ctx.spool,
-         transport: {NoTransport, nil},
          clock: {ManualClock, ctx.clock},
          reserve_ttl: ctx.config.ttl,
          keep_closed: Map.get(ctx.config, :keep, :infinity),

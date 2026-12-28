@@ -12,7 +12,7 @@ defmodule Telelem.Serve.TreeTest do
   the `:coordinators` then `:guards` branch `DynamicSupervisor`s, and
   `resolve/2`, the setup-time pins.
 
-  Listener-free and offline: one `Telelem.Instance` with no workers and its
+  Listener-free and offline: one `Telelem.Instance` and its
   real `Telelem.Admission.Authority`, one real `Telelem.Receipts.Store`, real
   trees, real `Telelem.Serve.CoordinatorStart` coordinators and real
   `Telelem.Wire.OwnerGuard` guards, witnesses and owners. No socket is
@@ -68,7 +68,6 @@ defmodule Telelem.Serve.TreeTest do
         id: :serve_tree_gw,
         limits: %{slots: 4, units: 40},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

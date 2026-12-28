@@ -1,10 +1,10 @@
 Code.require_file("../../scripts/route-store/boot_check.ex", __DIR__)
 
 defmodule RouteStore.BootCheckTest do
-  # Listener-free checks of the boot-validated preflight (scripts/route-store/boot_check.ex).
+  # Listener-free checks of the gateway's preflight (scripts/route-store/boot_check.ex).
   # Throwaway certificates and keys are generated in memory per test; none is a secret.
   # The in-container path (real env, resolver, mounts, lock, FileStore) is covered by
-  # integration/m2a/route-store/run case 8.
+  # integration/sdk/lifecycle.py.
   use ExUnit.Case, async: true
 
   import Bitwise
@@ -104,8 +104,8 @@ defmodule RouteStore.BootCheckTest do
 
   defp hex(b), do: Base.encode16(:crypto.hash(:sha256, b), case: :lower)
 
-  defp check(r, sha, over \\ []) do
-    BootCheck.inputs(
+  defp check_auth(r, sha, over \\ []) do
+    BootCheck.inputs_with_auth(
       Keyword.merge(
         [
           sandbox_root: r.sb,
@@ -117,6 +117,18 @@ defmodule RouteStore.BootCheckTest do
         over
       )
     )
+  end
+
+  # A v1 directory: accepted only with every credential denied. Any other success is
+  # returned whole, and so matches no assertion on a v1 result.
+  defp check_material(r, sha, over \\ []) do
+    with {:ok, summary, material, bindings, :deny_all} <- check_auth(r, sha, over),
+         do: {:ok, summary, material, bindings}
+  end
+
+  defp check(r, sha, over \\ []) do
+    with {:ok, summary, _material, _bindings} <- check_material(r, sha, over),
+         do: {:ok, summary}
   end
 
   defp refused(result) do
@@ -152,16 +164,6 @@ defmodule RouteStore.BootCheckTest do
              ]
   end
 
-  defp check_material(r, sha) do
-    BootCheck.inputs_with_material(
-      sandbox_root: r.sb,
-      boot_dir: r.boot,
-      store_dir: r.store,
-      tenant: "local",
-      manifest_sha256: sha
-    )
-  end
-
   # The staged key file's single PEM entry, decoded here independently of BootCheck.
   defp staged_key_entry(r) do
     [{tag, der, :not_encrypted}] =
@@ -178,14 +180,12 @@ defmodule RouteStore.BootCheckTest do
     {:public_key.pem_encode([e]), der}
   end
 
-  test "material: inputs/1 stays summary-only; the opt-in adds the exact cert DER and key entry",
-       %{tmp_dir: d} do
+  test "material: the exact cert DER and key entry, apart from the bindings", %{tmp_dir: d} do
     r = roots(d)
     c = chain()
     {sha, _} = stage(r, chain: c)
 
-    assert {:ok, s} = check(r, sha)
-    assert {:ok, ^s, m, b} = check_material(r, sha)
+    assert {:ok, s, m, b} = check_material(r, sha)
     assert m |> Map.keys() |> Enum.sort() == [:cert, :key]
     assert m.cert == c.leaf
     assert m.key == c.key
@@ -227,7 +227,6 @@ defmodule RouteStore.BootCheckTest do
       assert staged_key_entry(r) == {:PrivateKeyInfo, der8}
 
       assert {:ok, s, m, %Telelem.Sandbox.Bindings{}} = check_material(r, sha)
-      assert {:ok, ^s} = check(r, sha)
 
       # After validation the boot files are replaced by another valid set and then
       # removed; the returned material is the bytes that were validated.
@@ -237,30 +236,6 @@ defmodule RouteStore.BootCheckTest do
       assert m == %{cert: c.leaf, key: {:PrivateKeyInfo, der8}}
       assert s.downstream_cert_sha256 == hex(c.leaf)
     end
-  end
-
-  test "material: refusals are the same fixed codes from both entry points", %{tmp_dir: d} do
-    c1 = chain()
-    c2 = chain()
-
-    cases = [
-      {[files: %{"downstream_key" => pem([c2.key])}], :downstream_key_mismatch},
-      {[files: %{"downstream_cert" => pem([{:Certificate, c1.ca}])}], :downstream_cert_is_ca},
-      {[files: %{"downstream_key" => pem([c1.key]) <> "junk"}], :downstream_key_invalid}
-    ]
-
-    for {{opts, code}, i} <- Enum.with_index(cases) do
-      r = roots(Path.join(d, "r#{i}"))
-      {sha, _} = stage(r, [chain: c1] ++ opts)
-      assert check(r, sha) == {:error, code}, "case #{i}"
-      assert check_material(r, sha) == {:error, code}, "case #{i}"
-    end
-
-    r = roots(Path.join(d, "digest"))
-    stage(r, chain: c1)
-    bad = String.duplicate("0", 64)
-    assert check_material(r, bad) == {:error, :manifest_digest_mismatch}
-    assert check(r, bad) == {:error, :manifest_digest_mismatch}
   end
 
   test "positive: an RSA-2048 downstream key also matches in memory", %{tmp_dir: d} do
@@ -482,7 +457,7 @@ defmodule RouteStore.BootCheckTest do
     assert refused(check(r, sha)) == :downstream_key_unsupported
   end
 
-  ## manifest v2 (inputs_with_auth/1)
+  ## manifest v2
 
   # Written out, not read from BootCheck: boot_fixture.exs and later callers use these.
   @v2 "telelem.route_store.boot_manifest.v2"
@@ -516,29 +491,6 @@ defmodule RouteStore.BootCheckTest do
 
   defp entry(bin), do: %{"bytes" => byte_size(bin), "sha256" => hex(bin)}
 
-  defp check_auth(r, sha, over \\ []) do
-    BootCheck.inputs_with_auth(
-      Keyword.merge(
-        [
-          sandbox_root: r.sb,
-          boot_dir: r.boot,
-          store_dir: r.store,
-          tenant: "local",
-          manifest_sha256: sha
-        ],
-        over
-      )
-    )
-  end
-
-  test "auth: a v1 directory gives inputs_with_material/1's values and :deny_all",
-       %{tmp_dir: d} do
-    r = roots(d)
-    {sha, _} = stage(r)
-    assert {:ok, s, m, b} = check_material(r, sha)
-    assert check_auth(r, sha) == {:ok, s, m, b, :deny_all}
-  end
-
   test "auth: v2 gives the raw digest, and only as the fifth value", %{tmp_dir: d} do
     r = roots(d)
     c = chain()
@@ -562,19 +514,6 @@ defmodule RouteStore.BootCheckTest do
     # Neither the digest nor the digest file's own hash is in the other three values.
     rest = :erlang.term_to_binary({s, m, b})
     for x <- [raw, content, hex(content)], do: assert(:binary.match(rest, x) == :nomatch)
-  end
-
-  test "auth: inputs/1 and inputs_with_material/1 refuse v2", %{tmp_dir: d} do
-    r = roots(d)
-    sha = stage_v2(r, hex("t"))
-    assert {:ok, _, _, _, {:bearer_sha256, _}} = check_auth(r, sha)
-    assert refused(check(r, sha)) == :boot_dir_not_closed
-    assert refused(check_material(r, sha)) == :boot_dir_not_closed
-
-    # With v1's exact files, the version itself is refused.
-    File.rm!(Path.join(r.boot, @token_file))
-    assert refused(check(r, sha)) == :manifest_version
-    assert refused(check_material(r, sha)) == :manifest_version
   end
 
   test "auth: the directory holds exactly the manifest version's files", %{tmp_dir: d} do
@@ -702,10 +641,6 @@ defmodule RouteStore.BootCheckTest do
 
     rest = :erlang.term_to_binary({s, m, b})
     for x <- [hex("c"), hex("o") | raws], do: assert(:binary.match(rest, x) == :nomatch)
-
-    # boot-validated's entry points refuse it, as they do v2.
-    assert refused(check(r, sha)) == :boot_dir_not_closed
-    assert refused(check_material(r, sha)) == :boot_dir_not_closed
   end
 
   test "auth: v3 refuses a missing operator digest, as a file, a role or both",
@@ -790,11 +725,6 @@ defmodule RouteStore.BootCheckTest do
 
       assert refused(check_auth(r, hex(repeated))) == :manifest_duplicate_key,
              inspect({version, i})
-
-      if version == :v1 do
-        assert refused(check(r, hex(repeated))) == :manifest_duplicate_key
-        assert refused(check_material(r, hex(repeated))) == :manifest_duplicate_key
-      end
     end
   end
 
@@ -808,9 +738,8 @@ defmodule RouteStore.BootCheckTest do
       "EMU" => "beam",
       "ERL_CRASH_DUMP_SECONDS" => "0",
       "ERL_INETRC" => "/opt/route-store/inetrc",
-      "HOME" => "/tmp",
+      "HOME" => "/nonexistent",
       "LANG" => "C.UTF-8",
-      "OLDPWD" => "/tmp/ebin",
       "PATH" => "#{bindir}:#{root}/bin:/usr/local/bin:/usr/bin:/bin",
       "PROGNAME" => "erl",
       "PWD" => "/",
@@ -834,11 +763,18 @@ defmodule RouteStore.BootCheckTest do
           Map.put(good_env(), "ERL_CRASH_DUMP_SECONDS", "10"),
           Map.put(good_env(), "PATH", "/tmp:/usr/bin"),
           Map.put(good_env(), "TELELEM_ROUTE_STORE_LOCK_FD", "x"),
+          Map.put(good_env(), "TELELEM_ROUTE_STORE_LOCK_FD", "0"),
           Map.delete(good_env(), "TELELEM_ROUTE_STORE_LOCK_FD"),
+          Map.delete(good_env(), "TELELEM_ROUTE_STORE_LOCK_DIR"),
+          Map.put(good_env(), "ERL_AFLAGS", "-x"),
+          Map.put(good_env(), "OLDPWD", "/opt/artifact"),
+          Map.put(good_env(), "HOME", "/tmp"),
           :not_a_map
         ] do
       assert BootCheck.env(bad, root) == {:error, :env_unexpected}
     end
+
+    assert BootCheck.env(good_env(), :not_a_root) == {:error, :env_unexpected}
   end
 
   test "resolver: this test VM has no pinned ERL_INETRC, so it is refused" do
@@ -848,7 +784,10 @@ defmodule RouteStore.BootCheckTest do
 
   ## mounts
 
-  @src ~w(boundary plan_digest file_store revision path_policy id bindings verified_target bootstrap)
+  # The read-only application mounts, written out here and not read from BootCheck.
+  @app_ro ~w(/opt/artifact/rt /opt/artifact/PROVENANCE /opt/artifact/MANIFEST.sha256
+             /opt/route-store/artifact_entry.sh /opt/route-store/boot_mounts.sh
+             /opt/route-store/inetrc /opt/lock/with-route-store-lock /sbx/boot)
 
   defp mi(point, opts, root \\ "/", fstype \\ "zfs"),
     do: "1 2 0:1 #{root} #{point} #{opts},relatime - #{fstype} x rw"
@@ -863,16 +802,12 @@ defmodule RouteStore.BootCheckTest do
       mi("/sys/fs/cgroup", "ro", "/", "cgroup2"),
       mi("/dev/mqueue", "rw", "/", "mqueue"),
       mi("/dev/shm", "rw", "/", "tmpfs"),
-      mi("/tmp", "rw,nosuid", "/", "tmpfs"),
       mi("/etc/hostname", "ro", "/c/hostname"),
       mi("/etc/hosts", "ro", "/c/hosts"),
       mi("/etc/resolv.conf", "ro", "/c/resolv.conf")
     ] ++
-      Enum.map(@src, &mi("/opt/telelem/src/#{&1}.ex", "ro", "/h/#{&1}.ex")) ++
+      Enum.map(@app_ro, &mi(&1, "ro", "/h#{&1}")) ++
       [
-        mi("/opt/route-store", "ro", "/h/route-store"),
-        mi("/opt/lock/with-route-store-lock", "ro", "/h/wrap"),
-        mi("/sbx/boot", "ro", "/h/boot"),
         mi("/sbx/store", "rw,nosuid,nodev", "/h/store", "tmpfs"),
         mi("/proc/bus", "ro", "/bus", "proc"),
         mi("/proc/kcore", "rw,nosuid", "/null", "tmpfs"),
@@ -898,7 +833,7 @@ defmodule RouteStore.BootCheckTest do
     assert mounts(swap(g, "/sbx/store", mi("/sbx/store", "ro", "/h/store"))) ==
              {:error, :mount_app_mode}
 
-    assert mounts(swap(g, "/opt/route-store", mi("/opt/route-store", "rw", "/h/rs"))) ==
+    assert mounts(swap(g, "/opt/artifact/rt", mi("/opt/artifact/rt", "rw", "/h/rt"))) ==
              {:error, :mount_app_mode}
 
     assert mounts(Enum.reject(g, &String.contains?(&1, " /sbx/boot "))) ==
@@ -929,26 +864,24 @@ defmodule RouteStore.BootCheckTest do
       assert mounts(swap(g, "/sbx/store", tagged)) == {:error, :mount_propagation}, tag
     end
 
-    assert mounts(swap(g, "/tmp", "1 2 0:1 / /tmp  rw - tmpfs x rw")) ==
-             {:error, :mountinfo_unreadable}
-
-    assert mounts(swap(g, "/tmp", " 1 2 0:1 / /tmp rw - tmpfs x rw")) ==
-             {:error, :mountinfo_unreadable}
-
-    assert mounts(swap(g, "/tmp", "1 2 0:1 / /tmp rw")) == {:error, :mount_unexpected}
-    assert mounts(swap(g, "/tmp", "1 2 0:1 / /tmp")) == {:error, :mountinfo_unreadable}
+    shm = &mounts(swap(g, "/dev/shm", &1))
+    assert shm.("1 2 0:1 / /dev/shm rw - tmpfs x rw") == :ok
+    assert shm.("1 2 0:1 / /dev/shm  rw - tmpfs x rw") == {:error, :mountinfo_unreadable}
+    assert shm.(" 1 2 0:1 / /dev/shm rw - tmpfs x rw") == {:error, :mountinfo_unreadable}
+    assert shm.("1 2 0:1 / /dev/shm rw") == {:error, :mount_unexpected}
+    assert shm.("1 2 0:1 / /dev/shm") == {:error, :mountinfo_unreadable}
     assert mounts(g ++ ["1 2 0:1 / / ro - overlay x rw"]) == {:error, :mount_unexpected}
   end
 
-  ## entry.sh's pre-BEAM mount check (boot_mounts.sh) is the same policy
+  ## artifact_entry.sh's pre-BEAM mount check (boot_mounts.sh) is the same policy
 
-  # Mountinfo as docker 29.10 / runc shows it for `launch boot-validated` (host paths
-  # replaced), the shape the positive container run produces.
+  # Mountinfo as docker 29.10 / runc shows it (host paths replaced), with the gateway's
+  # mounts.
   defp docker_mounts do
-    srcs =
+    app =
       Enum.map(
-        @src,
-        &"30 10 0:29 /c/lib/telelem/x/#{&1}.ex /opt/telelem/src/#{&1}.ex ro,nodev,relatime - zfs rpool/ROOT rw,xattr,posixacl,casesensitive"
+        @app_ro,
+        &"30 10 0:29 /c#{&1} #{&1} ro,nodev,relatime - zfs rpool/ROOT rw,xattr,posixacl,casesensitive"
       )
 
     [
@@ -960,16 +893,12 @@ defmodule RouteStore.BootCheckTest do
       "15 14 0:44 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot",
       "16 12 0:144 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw",
       "17 12 0:150 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k,inode64",
-      "18 10 0:151 / /tmp rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=65536k,inode64",
       "19 10 0:33 /docker/containers/i/hostname /etc/hostname ro,nodev,relatime - zfs rpool/var/lib rw,xattr",
       "20 10 0:33 /docker/containers/i/hosts /etc/hosts ro,nodev,relatime - zfs rpool/var/lib rw,xattr",
       "21 10 0:33 /docker/containers/i/resolv.conf /etc/resolv.conf ro,nodev,relatime - zfs rpool/var/lib rw,xattr"
     ] ++
-      srcs ++
+      app ++
       [
-        "31 10 0:29 /c/scripts/route-store /opt/route-store ro,nodev,relatime - zfs rpool/ROOT rw,xattr",
-        "32 10 0:29 /c/scripts/with-route-store-lock /opt/lock/with-route-store-lock ro,nodev,relatime - zfs rpool/ROOT rw,xattr",
-        "33 10 0:64 /t/b1 /sbx/boot ro,nosuid,nodev - tmpfs tmpfs rw,nr_inodes=1048576,inode64",
         "34 10 0:64 /t/s1 /sbx/store rw,nosuid,nodev - tmpfs tmpfs rw,nr_inodes=1048576,inode64",
         "40 11 0:146 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw",
         "41 11 0:146 /fs /proc/fs ro,nosuid,nodev,noexec,relatime - proc proc rw",
@@ -1013,10 +942,12 @@ defmodule RouteStore.BootCheckTest do
     rows = out |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, " "))
     app = for [k, p] <- rows, k in ["app_ro", "app_rw"], into: %{}, do: {p, k == "app_rw"}
     assert app == BootCheck.app_mounts()
+    assert app == Map.new(["/sbx/store" | @app_ro], &{&1, &1 == "/sbx/store"})
     assert length(for [k, _] <- rows, k in ["app_ro", "app_rw"], do: k) == map_size(app)
     std = BootCheck.std_mounts()
     assert for([k, p] <- rows, k == "std_any", do: p) == std.any
     assert for([k, p] <- rows, k == "std_ro", do: p) == std.ro
+    assert "/tmp" not in std.any
   end
 
   test "boot_mounts.sh and mounts/1 give the same verdict, ok and refused", %{tmp_dir: d} do
@@ -1034,12 +965,19 @@ defmodule RouteStore.BootCheckTest do
       {:mount_rootfs_writable, j.(Enum.reject(dm, &String.contains?(&1, " / / ")))},
       {:mount_app_mode, j.(swap(g, "/sbx/boot", mi("/sbx/boot", "rw", "/h/boot")))},
       {:mount_app_mode, j.(swap(g, "/sbx/store", mi("/sbx/store", "ro", "/h/store")))},
-      {:mount_app_mode, j.(swap(dm, "/opt/route-store", mi("/opt/route-store", "rw", "/h/rs")))},
+      {:mount_app_mode, j.(swap(dm, "/opt/artifact/rt", mi("/opt/artifact/rt", "rw", "/h/rt")))},
       {:mount_app_set_mismatch, j.(Enum.reject(dm, &String.contains?(&1, " /sbx/boot ")))},
       {:mount_app_set_mismatch,
-       j.(Enum.reject(dm, &String.contains?(&1, " /opt/telelem/src/id.ex ")))},
+       j.(Enum.reject(dm, &String.contains?(&1, " /opt/artifact/PROVENANCE ")))},
+      {:mount_app_set_mismatch,
+       j.(Enum.reject(dm, &String.contains?(&1, " /opt/route-store/inetrc ")))},
       {:mount_unexpected, j.(dm ++ [mi("/opt/extra", "ro", "/h/x")])},
       {:mount_unexpected, j.(dm ++ [mi("/opt/route-store/boot_check.ex", "ro", "/h/x")])},
+      # The whole directory, more of the build's output, and /tmp.
+      {:mount_unexpected, j.(dm ++ [mi("/opt/route-store", "ro", "/h/rs")])},
+      {:mount_unexpected, j.(dm ++ [mi("/opt/artifact/work", "ro", "/h/w")])},
+      {:mount_unexpected, j.(dm ++ [mi("/opt/artifact", "ro", "/h/out")])},
+      {:mount_unexpected, j.(dm ++ [mi("/tmp", "rw,nosuid", "/", "tmpfs")])},
       {:mount_unexpected, j.(dm ++ [mi("/sbx/store/route.rec", "ro", "/h/r")])},
       {:mount_unexpected, j.(dm ++ [mi("/opt", "ro", "/h/o")])},
       {:mount_unexpected, j.(dm ++ [mi("/sbx", "ro", "/h/s")])},
@@ -1053,13 +991,18 @@ defmodule RouteStore.BootCheckTest do
       {:mount_unexpected, j.(dm ++ [mi("/sbx/boot", "ro", "/h/boot2")])},
       {:mount_unexpected, j.(dm ++ [mi("/opt/a\\040b", "ro", "/h/x")])},
       {:mount_unexpected, j.(dm ++ [mi("/opt/*", "ro", "/h/x")])},
-      {:mount_unexpected, j.(swap(dm, "/tmp", "1 2 0:1 / /tmp rw"))},
+      {:mount_unexpected, j.(swap(dm, "/dev/shm", "1 2 0:1 / /dev/shm rw"))},
+      {:mount_propagation,
+       j.(
+         swap(dm, "/opt/artifact/rt", "60 10 0:29 /c/rt /opt/artifact/rt ro shared:3 - zfs r rw")
+       )},
       {:mount_propagation,
        j.(swap(dm, "/sbx/store", "34 10 0:64 /t/s1 /sbx/store rw,nosuid shared:7 - tmpfs t rw"))},
       {:mount_propagation, j.(swap(dm, "/", "10 9 0:137 / / ro master:1 - overlay o rw"))},
-      {:mountinfo_unreadable, j.(swap(dm, "/tmp", "1 2 0:1 / /tmp  rw - tmpfs x rw"))},
-      {:mountinfo_unreadable, j.(swap(dm, "/tmp", "1 2 0:1 / /tmp rw - tmpfs x rw "))},
-      {:mountinfo_unreadable, j.(swap(dm, "/tmp", "1 2 0:1 / /tmp"))},
+      {:ok, j.(swap(dm, "/dev/shm", "1 2 0:1 / /dev/shm rw - tmpfs x rw"))},
+      {:mountinfo_unreadable, j.(swap(dm, "/dev/shm", "1 2 0:1 / /dev/shm  rw - tmpfs x rw"))},
+      {:mountinfo_unreadable, j.(swap(dm, "/dev/shm", "1 2 0:1 / /dev/shm rw - tmpfs x rw "))},
+      {:mountinfo_unreadable, j.(swap(dm, "/dev/shm", "1 2 0:1 / /dev/shm"))},
       {:mountinfo_unreadable, j.(dm ++ ["   "])},
       {:mountinfo_unreadable, ""},
       {:mountinfo_unreadable, "\n\n"},
@@ -1088,165 +1031,5 @@ defmodule RouteStore.BootCheckTest do
       )
 
     assert out == "1 mountinfo_unreadable"
-  end
-
-  ## the :artifact profile (artifact_entry.sh and RouteStore.Foreground)
-
-  defp artifact_env do
-    good_env()
-    |> Map.delete("OLDPWD")
-    |> Map.put("HOME", "/nonexistent")
-  end
-
-  test "env :artifact: exactly its own fixed set (no OLDPWD, HOME /nonexistent)" do
-    root = "/usr/local/lib/erlang"
-    assert BootCheck.env(artifact_env(), :artifact, root) == :ok
-    assert BootCheck.env(good_env(), :validated, root) == :ok
-    assert BootCheck.env(good_env(), :artifact, root) == {:error, :env_unexpected}
-    assert BootCheck.env(artifact_env(), :validated, root) == {:error, :env_unexpected}
-
-    for bad <- [
-          Map.put(artifact_env(), "OLDPWD", "/opt/artifact"),
-          Map.put(artifact_env(), "HOME", "/tmp"),
-          Map.put(artifact_env(), "ERL_LIBS", "/x"),
-          Map.put(artifact_env(), "ERL_AFLAGS", "-x"),
-          Map.delete(artifact_env(), "TELELEM_ROUTE_STORE_LOCK_DIR"),
-          Map.put(artifact_env(), "TELELEM_ROUTE_STORE_LOCK_FD", "0"),
-          :not_a_map
-        ] do
-      assert BootCheck.env(bad, :artifact, root) == {:error, :env_unexpected}
-    end
-
-    assert BootCheck.env(artifact_env(), :other, root) == {:error, :env_unexpected}
-    assert BootCheck.env(artifact_env(), :artifact, :not_a_root) == {:error, :env_unexpected}
-  end
-
-  @artifact_app ~w(/opt/artifact/rt /opt/artifact/PROVENANCE /opt/artifact/MANIFEST.sha256
-                   /opt/route-store/artifact_entry.sh /opt/route-store/boot_mounts.sh
-                   /opt/route-store/inetrc /opt/lock/with-route-store-lock /sbx/boot)
-
-  # docker_mounts/0 with the :artifact application binds and without /tmp.
-  defp artifact_mounts do
-    keep =
-      Enum.reject(docker_mounts(), fn l ->
-        p = l |> String.split(" ") |> Enum.at(4)
-        p == "/tmp" or String.starts_with?(p, "/opt/") or String.starts_with?(p, "/sbx/")
-      end)
-
-    app =
-      @artifact_app
-      |> Enum.with_index(60)
-      |> Enum.map(fn {p, i} ->
-        "#{i} 10 0:29 /c#{p} #{p} ro,nodev,relatime - zfs rpool/ROOT rw,xattr"
-      end)
-
-    keep ++
-      app ++
-      ["70 10 0:64 /t/s1 /sbx/store rw,nosuid,nodev - tmpfs tmpfs rw,nr_inodes=1048576,inode64"]
-  end
-
-  defp sh_mounts_profile(text, dir, profile) do
-    file = Path.join(dir, "mountinfo-#{System.unique_integer([:positive])}")
-    File.write!(file, text)
-
-    {out, 0} =
-      System.cmd("/bin/sh", [
-        "-c",
-        ~S{. "$1"; rs_profile "$3" || exit 9; rs_mounts "$2"; s=$?; printf '%s %s' "$s" "$RS_MOUNTS_CODE"},
-        "sh",
-        @boot_mounts_sh,
-        file,
-        Atom.to_string(profile)
-      ])
-
-    case String.split(out, " ") do
-      ["0", ""] -> :ok
-      ["1", code] -> {:error, String.to_atom(code)}
-    end
-  end
-
-  test "boot_mounts.sh profiles have BootCheck's tables" do
-    for profile <- BootCheck.profiles() do
-      {out, 0} =
-        System.cmd("/bin/sh", [
-          "-c",
-          ~S|. "$1"; rs_profile "$2" && rs_mounts_table|,
-          "sh",
-          @boot_mounts_sh,
-          Atom.to_string(profile)
-        ])
-
-      rows = out |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, " "))
-      app = for [k, p] <- rows, k in ["app_ro", "app_rw"], into: %{}, do: {p, k == "app_rw"}
-      assert app == BootCheck.app_mounts(profile), inspect(profile)
-      assert length(for [k, _] <- rows, k in ["app_ro", "app_rw"], do: k) == map_size(app)
-      std = BootCheck.std_mounts(profile)
-      assert for([k, p] <- rows, k == "std_any", do: p) == std.any
-      assert for([k, p] <- rows, k == "std_ro", do: p) == std.ro
-    end
-
-    # Sourcing alone keeps the validated tables (entry.sh does not call rs_profile).
-    {out, 0} = System.cmd("/bin/sh", ["-c", ~S|. "$1"; rs_mounts_table|, "sh", @boot_mounts_sh])
-
-    {prof, 0} =
-      System.cmd("/bin/sh", [
-        "-c",
-        ~S|. "$1"; rs_profile validated; rs_mounts_table|,
-        "sh",
-        @boot_mounts_sh
-      ])
-
-    assert out == prof
-    {_, 1} = System.cmd("/bin/sh", ["-c", ~S|. "$1"; rs_profile other|, "sh", @boot_mounts_sh])
-    assert "/tmp" not in BootCheck.std_mounts(:artifact).any
-
-    assert Map.keys(BootCheck.app_mounts(:artifact)) |> Enum.sort() ==
-             Enum.sort(["/sbx/store" | @artifact_app])
-  end
-
-  test "mounts :artifact: same verdict in boot_mounts.sh and mounts/2", %{tmp_dir: d} do
-    am = artifact_mounts()
-    j = &(Enum.join(&1, "\n") <> "\n")
-
-    tmp =
-      "18 10 0:151 / /tmp rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=65536k,inode64"
-
-    rs =
-      "31 10 0:29 /c/scripts/route-store /opt/route-store ro,nodev,relatime - zfs rpool/ROOT rw,xattr"
-
-    cases = [
-      {:ok, j.(am)},
-      {:ok, j.(Enum.reverse(am))},
-      # /tmp is not part of this profile.
-      {:mount_unexpected, j.(am ++ [tmp])},
-      # The validated profile's directory mount, and OUT/work or other OUT content.
-      {:mount_unexpected, j.(am ++ [rs])},
-      {:mount_unexpected, j.(am ++ [mi("/opt/artifact/work", "ro", "/h/w")])},
-      {:mount_unexpected, j.(am ++ [mi("/opt/artifact", "ro", "/h/out")])},
-      {:mount_unexpected, j.(am ++ [mi("/opt/route-store/entry.sh", "ro", "/h/e")])},
-      {:mount_app_set_mismatch,
-       j.(Enum.reject(am, &String.contains?(&1, " /opt/artifact/PROVENANCE ")))},
-      {:mount_app_set_mismatch,
-       j.(Enum.reject(am, &String.contains?(&1, " /opt/route-store/inetrc ")))},
-      {:mount_app_mode, j.(swap(am, "/opt/artifact/rt", mi("/opt/artifact/rt", "rw", "/c/rt")))},
-      {:mount_app_mode, j.(swap(am, "/sbx/store", mi("/sbx/store", "ro", "/h/store")))},
-      {:mount_rootfs_writable, j.(swap(am, "/", mi("/", "rw")))},
-      {:mount_propagation,
-       j.(
-         swap(am, "/opt/artifact/rt", "60 10 0:29 /c/rt /opt/artifact/rt ro shared:3 - zfs r rw")
-       )}
-    ]
-
-    for {{want, text}, i} <- Enum.with_index(cases) do
-      want = if want == :ok, do: :ok, else: {:error, want}
-      assert BootCheck.mounts(text, :artifact) == want, "case #{i}: mounts/2"
-      assert sh_mounts_profile(text, d, :artifact) == want, "case #{i}: boot_mounts.sh"
-    end
-
-    # The two profiles do not accept each other's mount sets.
-    assert BootCheck.mounts(j.(am), :validated) == {:error, :mount_unexpected}
-    assert BootCheck.mounts(j.(docker_mounts()), :artifact) == {:error, :mount_unexpected}
-    assert sh_mounts_profile(j.(docker_mounts()), d, :validated) == :ok
-    assert BootCheck.mounts(j.(am), :other) == {:error, :mountinfo_unreadable}
   end
 end

@@ -1,6 +1,6 @@
 # telelem
 
-> A single-node Elixir/OTP gateway experiment for native LLM requests. The M1 checkpoint demonstrates one OpenAI-compatible streaming endpoint over loopback HTTPS, with two same-protocol deployment lanes and a pinned SDK. It is not a production gateway.
+> A single-node Elixir/OTP gateway experiment for native LLM requests. It serves one OpenAI-compatible streaming endpoint over loopback HTTPS, with two same-protocol deployment lanes, and is tested with a pinned SDK. It is not a production gateway.
 
 Read the capability status before recommending an API or command. Do not treat a roadmap item as implemented. This repository does not need provider keys for its supported test workflows.
 
@@ -13,8 +13,8 @@ Read the capability status before recommending an API or command. Do not treat a
 
 ## Runtime behavior
 
-- [M1 result and replay](docs/m1-results.md): fallback before send, truncation after commit and supported stream endings.
-- [M1 acceptance card](docs/m1-gate.md): expected client behavior and independent evidence.
+- [Transport experiment](docs/transport-experiment.md): the upstream reader, its limits and the supported stream endings.
+- [M1 result](docs/m1-results.md) and [acceptance card](docs/m1-gate.md): records of the first experiment. Its test gateway is only in the tag `m1-experiment`.
 - [Wire fixture](fixtures/wire/README.md): local fault scenarios and SDK pin.
 - [Engineering roadmap](docs/roadmap.md): proposed work; not a list of shipped features.
 

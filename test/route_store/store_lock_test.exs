@@ -3,7 +3,7 @@ Code.require_file("../../scripts/route-store/store_lock.ex", __DIR__)
 defmodule RouteStore.StoreLockTest do
   # Pure parts of the shared BEAM-side lock check (scripts/route-store/store_lock.ex).
   # The positive kernel path (a descriptor the lock wrapper locked and exec'd into the
-  # BEAM) is covered by integration/m2a/route-store/run, not here: this test takes no
+  # BEAM) is covered by integration/sdk/lifecycle.py, not here: this test takes no
   # lock.
   use ExUnit.Case, async: true
 

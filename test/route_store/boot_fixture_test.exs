@@ -1,7 +1,7 @@
 Code.require_file("../../scripts/route-store/boot_check.ex", __DIR__)
 
 defmodule RouteStore.BootFixtureTest do
-  # integration/m2a/route-store/boot_fixture.exs, run as the route-store suite runs it (a
+  # integration/m2a/route-store/boot_fixture.exs, run as scripts/telelem runs it (a
   # fresh `elixir` VM), with its output checked here from the written files only. No TLS,
   # no socket. The generated certificates and keys are throwaway.
   use ExUnit.Case, async: true

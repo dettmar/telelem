@@ -8,26 +8,24 @@ defmodule Telelem.Instance do
          scope: %{route: "chat", tenant: "acme"},  # human scope; may equal another instance's
          limits: %{slots: 2, units: 10},
          spool_dir: "/tmp/a",
-         transport: {MyTransport, arg},
          clock: {Telelem.Instance.ManualClock, clock_pid},   # default SystemClock
          reserve_ttl: 50,                          # ms, or nil for no TTL
          keep_closed: :infinity}                   # finished grants kept; default
       ]
 
-  Tree (`:rest_for_one`), all owned by the instance supervisor:
+  Tree, owned by the instance supervisor:
 
       Telelem.Instance (Supervisor; owns the Directory ETS table)
-      ├── :authority  Telelem.Admission.Authority
-      └── :workers    DynamicSupervisor of Telelem.Instance.Worker (:temporary)
+      └── :authority  Telelem.Admission.Authority
 
-  If the authority dies, the worker supervisor is shut down before the
-  authority restarts, so every worker that held an old-incarnation grant has
-  exited and closed its transport by the time the successor fences the old
-  incarnation. Stopping the instance closes held transports through
-  `Worker.terminate/2` and deletes the directory with the supervisor.
+  The instance starts no owner of a grant: an owner is any process that the
+  authority can monitor, and it lives outside this tree. If the authority dies,
+  its successor fences the old incarnation, whether or not an owner is still
+  alive (see `Telelem.Admission.Authority`). Stopping the instance deletes the
+  directory with the supervisor.
 
   Two instances in one BEAM share nothing: each has its own authority pid,
-  ledger, limits, clock, transport and spool directory. Nothing is read from
+  ledger, limits, clock and spool directory. Nothing is read from
   application env. Each supervisor start mints a boot-unique `instance_id`
   (128 random bits), which every grant token embeds. A token or handle from
   another instance, or from a previous life of this one, cannot act here.
@@ -105,7 +103,6 @@ defmodule Telelem.Instance do
         tag: make_ref(),
         scope: Keyword.get(opts, :scope, %{}),
         limits: %{slots: Map.fetch!(limits, :slots), units: Map.fetch!(limits, :units)},
-        transport: Keyword.fetch!(opts, :transport),
         clock: Keyword.get(opts, :clock, {Telelem.Instance.SystemClock, nil}),
         reserve_ttl: Keyword.get(opts, :reserve_ttl)
       }
@@ -114,17 +111,10 @@ defmodule Telelem.Instance do
 
     table = Directory.new(meta)
 
-    children = [
-      %{id: :authority, start: {Authority, :start_link, [[table: table]]}},
-      %{
-        id: :workers,
-        start: {DynamicSupervisor, :start_link, [[strategy: :one_for_one]]},
-        type: :supervisor
-      }
-    ]
+    children = [%{id: :authority, start: {Authority, :start_link, [[table: table]]}}]
 
     Supervisor.init(children,
-      strategy: :rest_for_one,
+      strategy: :one_for_one,
       max_restarts: Keyword.get(opts, :max_restarts, 3),
       max_seconds: Keyword.get(opts, :max_seconds, 5)
     )
@@ -217,25 +207,6 @@ defmodule Telelem.Instance do
   @spec snapshot(t()) :: map()
   def snapshot(inst), do: Authority.snapshot(authority(inst))
 
-  @doc "Start a worker that owns a grant for `op_id` and holds a transport."
-  @spec start_work(t(), term(), pos_integer(), map()) :: {:ok, pid()} | {:error, term()}
-  def start_work(%__MODULE__{} = inst, op_id, units, meta \\ %{}) do
-    DynamicSupervisor.start_child(
-      workers_sup(inst),
-      {Telelem.Instance.Worker, %{table: inst.table, op_id: op_id, units: units, meta: meta}}
-    )
-  end
-
-  @spec workers(t()) :: [pid()]
-  def workers(inst) do
-    for {_, pid, _, _} <- DynamicSupervisor.which_children(workers_sup(inst)),
-        is_pid(pid),
-        do: pid
-  end
-
-  @spec workers_sup(t()) :: pid()
-  def workers_sup(%__MODULE__{sup: sup}), do: child!(sup, :workers)
-
   @doc "Opaque boot-unique id of this instance life (embedded in every grant token)."
   @spec instance_id(t()) :: binary()
   def instance_id(%__MODULE__{instance_id: iid}), do: iid
@@ -258,8 +229,6 @@ defmodule Telelem.Instance do
       nil -> {:error, :instance_unavailable}
     end
   end
-
-  defp child!(sup, id), do: find_child!(Supervisor.which_children(sup), id)
 
   defp find_child!(children, id) do
     case List.keyfind(children, id, 0) do

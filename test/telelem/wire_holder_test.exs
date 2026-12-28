@@ -94,7 +94,6 @@ defmodule Telelem.WireHolderTest do
         id: :wire_holder_gw,
         limits: %{slots: 100, units: 10_000},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

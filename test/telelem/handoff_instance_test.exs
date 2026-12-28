@@ -1,21 +1,19 @@
 defmodule Telelem.HandoffInstanceTest do
   @moduledoc """
   TEL-003 across the admission boundary: the handoff monitors a real
-  `Telelem.Instance.authority/1`, and each attempt owns a real
-  `Telelem.Instance.Worker` whose grant is authorized by an actual
-  `Worker.dispatch/2` over a loopback TCP socket. The fault is the
-  foundational authority's death after the first semantic fragment.
+  `Telelem.Instance.authority/1`, and each attempt process owns a grant of it,
+  as an attempt does in serving. The fault is the foundational authority's
+  death after the first semantic fragment.
 
-  This shows policy and accounting across the boundary. It is not the TEL-005
-  wire gate: no Mint/Bandit, TLS, SDK or downstream socket.
+  This shows policy and accounting across the boundary. No socket is opened:
+  `test/route_store/request_limits_test.exs` and `upstream_reuse_test.exs` kill
+  the authority under real upstream connections.
 
       scripts/mix test test/telelem/handoff_instance_test.exs
   """
   use ExUnit.Case, async: true
 
   alias Telelem.{Handoff, Instance}
-  alias Telelem.Instance.Worker
-  alias Telelem.Test.Admission.TcpTransport
 
   @moduletag :tmp_dir
   @t 1_000
@@ -63,8 +61,6 @@ defmodule Telelem.HandoffInstanceTest do
     pid
   end
 
-  defp watch(pid), do: {pid, Process.monitor(pid)}
-
   defp req_events(acc \\ []) do
     receive do
       {:req, {:closed, _} = ev} -> Enum.reverse([ev | acc])
@@ -76,15 +72,12 @@ defmodule Telelem.HandoffInstanceTest do
 
   test "authority death after the first fragment ends the stream incomplete; successor holds both dispatches as unresolved exposure",
        %{tmp_dir: dir} do
-    {listen, port} = TcpTransport.listen!()
-
     sup =
       start_supervised!(
         {Instance,
          id: :gw_handoff,
          limits: %{slots: 4, units: 20},
          spool_dir: Path.join(dir, "A"),
-         transport: {TcpTransport, %{port: port, label: "A"}},
          reserve_ttl: nil}
       )
 
@@ -104,53 +97,46 @@ defmodule Telelem.HandoffInstanceTest do
     hmon = Process.monitor(h)
     att = %{a: attempt(:a), b: attempt(:b)}
 
-    # Each attempt: attach, start its worker (reserve + TCP checkout), cross the
-    # dispatch boundary, then let admission authorize and send the request.
-    work =
+    # Each attempt: attach, reserve its own grant, cross the dispatch boundary,
+    # then let admission authorize the send.
+    grants =
       for id <- [:a, :b], into: %{} do
         p = att[id]
         assert {:ok, _} = run!(p, id, fn -> Handoff.attach(h, id) end)
-        assert {:ok, w} = run!(p, id, fn -> Instance.start_work(inst, "op-#{id}", @units[id]) end)
-        {peer, hello} = TcpTransport.accept!(listen)
-        assert hello == "hello A op-#{id}"
+
+        assert {:ok, gid} =
+                 run!(p, id, fn -> Instance.reserve(inst, "op-#{id}", self(), @units[id]) end)
+
         assert :ok = run!(p, id, fn -> Handoff.begin_dispatch(h, id) end)
-        assert {:ok, gid} = run!(p, id, fn -> Worker.dispatch(w, "req-#{id}") end)
-        assert :gen_tcp.recv(peer, 0, @t) == {:ok, "dispatch req-#{id}\n"}
-        {id, %{w: w, gid: gid, peer: peer}}
+        assert {:ok, ^gid} = run!(p, id, fn -> Instance.authorize(inst, gid) end)
+        {id, gid}
       end
 
+    %{a: ga, b: gb} = grants
     snap = Instance.snapshot(inst)
     assert snap.active == 2 and snap.encumbered_units == 8
-    assert snap.grants[work.a.gid].state == :dispatched
-    assert snap.grants[work.b.gid].state == :dispatched
+    assert snap.grants[ga].state == :dispatched
+    assert snap.grants[gb].state == :dispatched
 
     # Both are at the barrier; :a reaches ready first and wins.
     assert :release = run!(att.a, :a, fn -> Handoff.ready(h, :a) end)
     assert_receive {:attempt, :b, :msg, {:cancel, {:lost_to, :a}}}, @t
     assert {:cancel, {:lost_to, :a}} = run!(att.b, :b, fn -> Handoff.ready(h, :b) end)
 
-    # The loser cancels its worker. Admission keeps the spend (dispatched → unresolved),
+    # The loser cancels its grant. Admission keeps the spend (dispatched → unresolved),
     # and the handoff does not take the :none claim as proof of no dispatch.
-    {wb, wbmon} = watch(work.b.w)
-    gb = work.b.gid
-    assert {:ok, ^gb} = run!(att.b, :b, fn -> Worker.cancel(wb) end)
-    assert_receive {:DOWN, ^wbmon, :process, ^wb, :normal}, @t
-    assert {:error, :closed} = :gen_tcp.recv(work.b.peer, 0, @t)
+    assert {:ok, ^gb} = run!(att.b, :b, fn -> Instance.cancel(inst, gb) end)
     assert :ok = run!(att.b, :b, fn -> Handoff.cleaned(h, :b, :none) end)
     assert Instance.snapshot(inst).grants[gb].state == :unresolved
 
     # First semantic fragment: committed.
     assert :ok = run!(att.a, :a, fn -> Handoff.transfer(h, "tool-fragment") end)
 
-    # ── Fault: kill the foundational authority. Monitor old PIDs first. ──
-    {_, amon} = watch(auth1)
-    {wa, wamon} = watch(work.a.w)
+    # ── Fault: kill the foundational authority. Monitor the old PID first. ──
+    amon = Process.monitor(auth1)
     Process.exit(auth1, :kill)
     assert_receive {:DOWN, ^amon, :process, ^auth1, :killed}, @t
     assert_receive {:telelem_handoff_trace, ^h, {:authority_down, :committed, :killed}}, @t
-    # rest_for_one fences the instance: the winner's worker and socket go too.
-    assert_receive {:DOWN, ^wamon, :process, ^wa, _}, @t
-    assert {:error, :closed} = :gen_tcp.recv(work.a.peer, 0, @t)
 
     # The open stream ends; nothing is extended, reselected or completed.
     reason = {:authority_down, :killed}
@@ -159,7 +145,7 @@ defmodule Telelem.HandoffInstanceTest do
     assert {:error, :cancelled} = run!(att.a, :a, fn -> Handoff.finish(h, :synthetic) end)
     # The closed loser can't come back either.
     assert {:cancel, :closed} = run!(att.b, :b, fn -> Handoff.ready(h, :b) end)
-    # Explicit cleanup acknowledgement from the winner (its transport is already closed).
+    # Explicit cleanup acknowledgement from the winner.
     assert :ok = run!(att.a, :a, fn -> Handoff.cleaned(h, :a, :none) end)
     assert_receive {:DOWN, ^hmon, :process, ^h, :normal}, @t
 
@@ -173,8 +159,11 @@ defmodule Telelem.HandoffInstanceTest do
     # ── Successor: fenced incarnation, both dispatches still encumbered. ──
     assert_receive {:telelem_admission, ^tag, {:authority_up, auth2, inc2}}, @t
     assert auth2 != auth1 and inc2 == inc1 + 1
-    ga = work.a.gid
-    assert_receive {:telelem_admission, ^tag, {:owner_down, ^wa, [{^ga, {:ok, ^ga}}]}}, @t
+    # The winner still lives, so the successor holds its grant until it ends.
+    assert Instance.snapshot(inst).grants[ga].state == :dispatched
+    winner = att.a
+    Process.exit(winner, :kill)
+    assert_receive {:telelem_admission, ^tag, {:owner_down, ^winner, [{^ga, {:ok, ^ga}}]}}, @t
 
     snap = Instance.snapshot(inst)
     assert snap.incarnation == inc2
@@ -184,7 +173,6 @@ defmodule Telelem.HandoffInstanceTest do
     assert snap.encumbered_units == @units.a + @units.b
     assert snap.spent_units == 0
     assert snap.available_units == 20 - 8
-    assert Instance.workers(inst) == []
 
     # A late old-incarnation callback cannot refund the exposure.
     assert {:error, :stale_incarnation} = Instance.cancel(inst, ga)

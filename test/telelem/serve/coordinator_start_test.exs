@@ -4,7 +4,7 @@ defmodule Telelem.Serve.CoordinatorStartTest do
   `Telelem.Handoff` under a public `DynamicSupervisor`, activated by the
   exact requester before one absolute `s`.
 
-  Listener-free and offline: one `Telelem.Instance` with no workers and its
+  Listener-free and offline: one `Telelem.Instance` and its
   real `Telelem.Admission.Authority`, one real `Telelem.Receipts.Store` per
   case, a real `DynamicSupervisor` and real coordinators. No attempt, no
   socket, no hook in the product code. The requester is a test process that
@@ -47,7 +47,6 @@ defmodule Telelem.Serve.CoordinatorStartTest do
         id: :coordinator_start_gw,
         limits: %{slots: 4, units: 40},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

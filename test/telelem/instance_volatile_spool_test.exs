@@ -30,20 +30,11 @@ defmodule Telelem.InstanceVolatileSpoolTest do
   @moduletag :tmp_dir
   @t 1_000
 
-  defmodule NoTransport do
-    @moduledoc false
-    @behaviour Telelem.Instance.Transport
-    def checkout(_, _), do: {:error, :not_used}
-    def dispatch(_, _), do: {:error, :not_used}
-    def close(_), do: :ok
-  end
-
   defp opts(id, clock, spool, extra \\ []) do
     [
       id: id,
       scope: %{route: "chat", tenant: "acme"},
       limits: %{slots: 2, units: 10},
-      transport: {NoTransport, nil},
       clock: {ManualClock, clock},
       reserve_ttl: 50
     ] ++ spool ++ extra
@@ -281,7 +272,6 @@ defmodule Telelem.InstanceVolatileSpoolTest do
                :scope,
                :limits,
                :spool_dir,
-               :transport,
                :clock,
                :reserve_ttl
              ])

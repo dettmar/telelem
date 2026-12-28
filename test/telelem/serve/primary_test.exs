@@ -72,7 +72,6 @@ defmodule Telelem.Serve.PrimaryTest do
         id: :serve_primary_gw,
         limits: %{slots: 2, units: @instance_units},
         spool_dir: Path.join(dir, "spool"),
-        transport: {:unused_no_workers, nil},
         reserve_ttl: nil
       })
 

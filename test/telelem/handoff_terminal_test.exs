@@ -52,7 +52,6 @@ defmodule Telelem.HandoffTerminalTest do
          id: :terminal_test,
          limits: %{slots: 4, units: 20},
          spool_dir: Path.join(dir, "spool"),
-         transport: {Telelem.Test.Admission.TcpTransport, %{port: 1, label: "unused"}},
          reserve_ttl: nil}
       )
 

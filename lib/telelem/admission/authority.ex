@@ -27,8 +27,7 @@ defmodule Telelem.Admission.Authority do
   `:dispatched` grants. Those keep their slot and encumbrance until the
   owner's `:DOWN` (→ `:unresolved`), then until `reconcile/3`. A live direct
   owner of fenced dispatched work therefore holds its slot for as long as it
-  lives. Instance workers are already gone (`:rest_for_one`), so their
-  `:DOWN` arrives immediately.
+  lives. The `:DOWN` of an owner that is already gone arrives immediately.
 
   Tokens are `{instance_id, incarnation, seq}`. A token from an earlier
   incarnation gets `{:error, :stale_incarnation}`, and one from another

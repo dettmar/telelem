@@ -3,10 +3,9 @@
 # Every Mix command runs in the pinned runner image (scripts/Dockerfile) through
 # scripts/mix. TELELEM_RUNNER=docker turns off the local-mix fallback. Only
 # scripts/setup (image build + `deps.get --check-locked`) and `uv sync --locked`
-# use the network. After that, Mix runs with `--network none`, or with
-# `--network host` for the loopback M1 fixture. The sdk job builds the artifact
-# offline and starts it in a container without a network. No secrets or provider
-# credentials are referenced anywhere in this workflow.
+# use the network. After that, Mix runs with `--network none`. The sdk job builds
+# the artifact offline and starts it in a container without a network. No secrets or
+# provider credentials are referenced anywhere in this workflow.
 #
 # Action pins (verified upstream on 2026-11-24: tag -> commit, GitHub-verified signature):
 #   actions/checkout        v7.0.1  3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -60,14 +59,24 @@ jobs:
       - name: bash -n, each script separately
         run: |
           fail=0
-          for f in scripts/setup scripts/mix integration/m1/run; do
+          for f in scripts/setup scripts/mix scripts/telelem scripts/route-store/launch; do
             git ls-files --error-unmatch -- "$f" > /dev/null
             if bash -n "$f"; then echo "ok   $f"; else echo "::error file=$f::bash -n failed"; fail=1; fi
           done
           exit "$fail"
 
+  # Two runners share the tests, which take most of the time. The other steps run once,
+  # in the part named for them.
   elixir:
-    name: elixir (format, compile, xref, tests, prod build)
+    name: elixir ${{ matrix.part }}/2 (${{ matrix.steps }})
+    strategy:
+      fail-fast: false # a failure in one part does not hide the result of the other
+      matrix:
+        include:
+          - part: 1
+            steps: format, compile, xref, tests
+          - part: 2
+            steps: tests, prod build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,27 +89,26 @@ jobs:
       - name: "[online] scripts/setup: pinned image, deps.get --check-locked"
         run: scripts/setup
       - name: Format
+        if: matrix.part == 1
         run: scripts/mix format --check-formatted
       - name: Compile (test env, warnings as errors)
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix compile --force --warnings-as-errors
       - name: Xref, no compile-connected dependency cycles
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix xref graph --format cycles --label compile-connected --fail-above 0
-      - name: Unit and property tests (fixed seed; every test file except the M1 real-SDK file)
+      - name: Unit and property tests (fixed seed; every second test file)
+        env:
+          PART: ${{ matrix.part }}
         run: |
-          # Selection by file, not by tag: the only file left out is the M1 file,
-          # which the m1 job runs through integration/m1/run.
-          m1=test/telelem/wire_m1_test.exs
           mapfile -t all < <(git ls-files -- ':(glob)test/**/*_test.exs' | sort)
-          mapfile -t unit < <(printf '%s\n' "${all[@]}" | grep -vxF -- "$m1")
-          mapfile -t m1refs < <(git grep -lE 'TELELEM_TEST_M1_|@moduletag[[:space:]]+:m1\b' -- "${all[@]}")
-          printf 'selected %s\n' "${unit[@]}"; echo "left out $m1 (m1 job)"
-          [[ "$(printf '%s\n' "${all[@]}" | grep -cxF -- "$m1")" == 1 ]] \
-            || { echo "::error::$m1 is not exactly one tracked test file"; exit 1; }
-          [[ ${#unit[@]} -gt 0 && $(( ${#unit[@]} + 1 )) -eq ${#all[@]} ]] \
-            || { echo "::error::selection must be all test files minus exactly $m1"; exit 1; }
-          [[ "${m1refs[*]}" == "$m1" ]] \
-            || { echo "::error::M1 markers outside $m1: ${m1refs[*]}"; exit 1; }
-          scripts/mix test --seed 0 --warnings-as-errors "${unit[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          # Part 1 takes the files at odd places of the same sorted list, part 2 those at even places.
+          mapfile -t mine < <(printf '%s\n' "${all[@]}" | awk -v part="$PART" 'NR % 2 == part % 2')
+          printf 'selected %s\n' "${mine[@]}"
+          echo "part $PART: ${#mine[@]} of ${#all[@]} files"
+          [[ ${#mine[@]} -gt 0 && ${#mine[@]} -eq $(( (${#all[@]} + PART % 2) / 2 )) ]] \
+            || { echo "::error::part $PART is not half of the test files"; exit 1; }
+          scripts/mix test --seed 0 --warnings-as-errors "${mine[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
           result="$(grep -E '^Result: ' "$RUNNER_TEMP/unit.log" | tail -n 1)"
           echo "$result"
           # Only "N passed" or "N passed (P properties, T tests)": any skipped,
@@ -108,6 +116,7 @@ jobs:
           [[ "$result" =~ ^Result:\ [1-9][0-9]*\ passed(\ \([^\)]*\))?$ ]] \
             || { echo "::error::tests skipped, excluded, invalid or failed: $result"; exit 1; }
       - name: "Prod build (locked deps, offline, warnings as errors)"
+        if: matrix.part == 2
         run: |
           scripts/mix deps.unlock --check-unused
           MIX_ENV=prod scripts/mix deps.compile
@@ -146,36 +155,6 @@ jobs:
       - name: Reference scenarios (exit 1 on mismatch)
         working-directory: fixtures/wire
         run: uv run --locked --offline telelem-wire scenarios > "$RUNNER_TEMP/scenarios.json"
-
-  m1:
-    name: integration/m1/run (real SDK, loopback)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: ${{ env.UV_VERSION }}
-          checksum: ${{ env.UV_SHA256 }}
-          enable-cache: false
-      - name: Require a Docker daemon (no local-mix fallback)
-        run: docker info --format 'docker {{.ServerVersion}}'
-      - name: "[online] scripts/setup and uv sync --locked"
-        run: |
-          scripts/setup
-          (cd fixtures/wire && uv sync --locked)
-      - name: integration/m1/run (every case must run; skips fail)
-        run: |
-          integration/m1/run
-          runs=(integration/m1/_run/*/)
-          [[ ${#runs[@]} -eq 1 && -d "${runs[0]}" ]] || { echo "::error::expected exactly one M1 run directory"; exit 1; }
-          log="${runs[0]}mix-test.log"
-          result="$(grep -E '^Result: ' "$log" | tail -n 1)"
-          echo "$result"
-          [[ "$result" =~ ^Result:\ [1-9][0-9]*\ passed(\ \([^\)]*\))?$ ]] || { echo "::error::M1 cases skipped, excluded, invalid or failed"; exit 1; }
 
   sdk:
     name: integration/sdk/run (real SDK, built gateway)

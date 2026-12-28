@@ -53,6 +53,7 @@ defmodule RouteStore.ForegroundTest do
       receipts: self(),
       holder: self(),
       switch: self(),
+      bodies: self(),
       tree: :fake_pins,
       http: :fake_http,
       monitors: mons
@@ -395,8 +396,6 @@ defmodule RouteStore.ForegroundTest do
     assert src =~ ~s|@null_dev "/dev/null"|
     # The inputs are read nowhere else in this file.
     assert length(String.split(src, "BootCheck.inputs_with_auth(")) == 2
-    refute src =~ "BootCheck.inputs_with_material("
-    refute src =~ "BootCheck.inputs("
   end
 
   test "unknown or malformed refusals are internal, never passed through" do

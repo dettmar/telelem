@@ -6,7 +6,7 @@
 # (the real TLS listener). It differs from the entry in four ways:
 #   * this command loop replaces the foreground loop;
 #   * one receipt reader of a second tenant is accepted besides the manifest's own tokens;
-#   * the final check is Diagnostics.check/0 (this VM is not the artifact);
+#   * the final check is Diagnostics.check/0 (this VM is not started as the artifact is);
 #   * this VM opens the admission itself, before "ready", and takes no store lock.
 #
 # Arguments: the sandbox root (holding boot/ and store/), the manifest's SHA-256 and the
@@ -16,8 +16,15 @@
 # command in order. A failed step prints only its line number here and halts with status 2;
 # EOF halts with status 5. The caller must bound its life (`timeout -s KILL`).
 
-for f <- ~w(store_lock boot_check foreground),
-    do: Code.require_file("../../../scripts/route-store/#{f}.ex", __DIR__)
+# With the built artifact's modules on the code path (integration/sdk/run), these three are
+# already there and are used as built.
+for {file, module} <- [
+      store_lock: RouteStore.StoreLock,
+      boot_check: RouteStore.BootCheck,
+      foreground: RouteStore.Foreground
+    ],
+    not Code.ensure_loaded?(module),
+    do: Code.require_file("../../../scripts/route-store/#{file}.ex", __DIR__)
 
 defmodule Telelem.Integration.FaultNode do
   @moduledoc false
@@ -310,12 +317,10 @@ defmodule Telelem.Integration.FaultNode do
 
   # ── Processes ───────────────────────────────────────────────────────────
 
-  # How many live processes were started by each function (a behaviour's own init/1), and
-  # whether the M1 recorder's code is loaded.
+  # How many live processes were started by each function (a behaviour's own init/1).
   defp command("processes", node) do
     counts = Process.list() |> Enum.flat_map(&started_by/1) |> Enum.frequencies()
-    loaded = :code.is_loaded(Telelem.Wire.Recorder) != false
-    {%{processes: counts, recorder_loaded: loaded}, node}
+    {%{processes: counts}, node}
   end
 
   # Unknown, or not possible now (an observer command without one, a second observer).
