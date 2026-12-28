@@ -66,8 +66,18 @@ jobs:
           done
           exit "$fail"
 
+  # Two runners share the tests, which take most of the time. The other steps run once,
+  # in the part named for them.
   elixir:
-    name: elixir (format, compile, xref, tests, prod build)
+    name: elixir ${{ matrix.part }}/2 (${{ matrix.steps }})
+    strategy:
+      fail-fast: false # a failure in one part does not hide the result of the other
+      matrix:
+        include:
+          - part: 1
+            steps: format, compile, xref, tests
+          - part: 2
+            steps: tests, prod build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -80,12 +90,17 @@ jobs:
       - name: "[online] scripts/setup: pinned image, deps.get --check-locked"
         run: scripts/setup
       - name: Format
+        if: matrix.part == 1
         run: scripts/mix format --check-formatted
       - name: Compile (test env, warnings as errors)
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix compile --force --warnings-as-errors
       - name: Xref, no compile-connected dependency cycles
+        if: matrix.part == 1
         run: MIX_ENV="test" scripts/mix xref graph --format cycles --label compile-connected --fail-above 0
-      - name: Unit and property tests (fixed seed; every test file except the M1 real-SDK file)
+      - name: Unit and property tests (fixed seed; every second test file except the M1 real-SDK file)
+        env:
+          PART: ${{ matrix.part }}
         run: |
           # Selection by file, not by tag: the only file left out is the M1 file,
           # which the m1 job runs through integration/m1/run.
@@ -93,14 +108,19 @@ jobs:
           mapfile -t all < <(git ls-files -- ':(glob)test/**/*_test.exs' | sort)
           mapfile -t unit < <(printf '%s\n' "${all[@]}" | grep -vxF -- "$m1")
           mapfile -t m1refs < <(git grep -lE 'TELELEM_TEST_M1_|@moduletag[[:space:]]+:m1\b' -- "${all[@]}")
-          printf 'selected %s\n' "${unit[@]}"; echo "left out $m1 (m1 job)"
+          # Part 1 takes the files at odd places of the same sorted list, part 2 those at even places.
+          mapfile -t mine < <(printf '%s\n' "${unit[@]}" | awk -v part="$PART" 'NR % 2 == part % 2')
+          printf 'selected %s\n' "${mine[@]}"; echo "left out $m1 (m1 job)"
+          echo "part $PART: ${#mine[@]} of ${#unit[@]} files"
           [[ "$(printf '%s\n' "${all[@]}" | grep -cxF -- "$m1")" == 1 ]] \
             || { echo "::error::$m1 is not exactly one tracked test file"; exit 1; }
           [[ ${#unit[@]} -gt 0 && $(( ${#unit[@]} + 1 )) -eq ${#all[@]} ]] \
             || { echo "::error::selection must be all test files minus exactly $m1"; exit 1; }
           [[ "${m1refs[*]}" == "$m1" ]] \
             || { echo "::error::M1 markers outside $m1: ${m1refs[*]}"; exit 1; }
-          scripts/mix test --seed 0 --warnings-as-errors "${unit[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          [[ ${#mine[@]} -eq $(( (${#unit[@]} + PART % 2) / 2 )) ]] \
+            || { echo "::error::part $PART is not half of the selection"; exit 1; }
+          scripts/mix test --seed 0 --warnings-as-errors "${mine[@]}" 2>&1 | tee "$RUNNER_TEMP/unit.log"
           result="$(grep -E '^Result: ' "$RUNNER_TEMP/unit.log" | tail -n 1)"
           echo "$result"
           # Only "N passed" or "N passed (P properties, T tests)": any skipped,
@@ -108,6 +128,7 @@ jobs:
           [[ "$result" =~ ^Result:\ [1-9][0-9]*\ passed(\ \([^\)]*\))?$ ]] \
             || { echo "::error::tests skipped, excluded, invalid or failed: $result"; exit 1; }
       - name: "Prod build (locked deps, offline, warnings as errors)"
+        if: matrix.part == 2
         run: |
           scripts/mix deps.unlock --check-unused
           MIX_ENV=prod scripts/mix deps.compile
