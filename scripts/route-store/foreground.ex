@@ -343,7 +343,7 @@ defmodule RouteStore.Foreground.Composition do
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
   #      step-0 callback, the switch and max_attempts: 2 (a route revision with two
   #      attempts and fallback_on_refusal gets one backup, only after a proved connect
-  #      refusal; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
+  #      refusal or a complete 429 or 503; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
   #      on a long route; Primary.config/1 over that instance handle and
   #      the exact receipts store, tree root, holder supervisor and body budget (it resolves
   #      the tree pins once and the canonical producer); the result must name exactly those;

@@ -826,7 +826,7 @@ defmodule Telelem.Serve.HTTPTest do
     end
   end
 
-  test "x-should-retry: false on every failed request but an upstream's 429 and one that was provably not sent",
+  test "x-should-retry: false on every failed request but an upstream's 429 after one send and one that was provably not sent",
        ctx do
     lost = {:outcome, {:failed, :no_winner}}
 
@@ -834,8 +834,9 @@ defmodule Telelem.Serve.HTTPTest do
           {lost, %{exposure: :possible, upstream: :other}, @no_retry},
           {lost, %{exposure: :none, upstream: :other}, []},
           {lost, %{upstream: :other}, @no_retry},
-          {lost, %{exposure: :possible, upstream: {:status, 429}}, []},
-          {lost, %{exposure: :possible, upstream: {:status, 503}}, @no_retry},
+          {lost, %{exposure: :possible, upstream: {:status, 429}, sends: 1}, []},
+          {lost, %{exposure: :possible, upstream: {:status, 429}, sends: 2}, @no_retry},
+          {lost, %{exposure: :possible, upstream: {:status, 503}, sends: 1}, @no_retry},
           {{:start, {:launch, :expired}}, %{activation: :confirmed, go: :not_sent}, []},
           {{:start, {:launch, :unconfirmed}}, %{activation: :confirmed, go: :unconfirmed},
            @no_retry},
@@ -872,7 +873,12 @@ defmodule Telelem.Serve.HTTPTest do
           {{:outcome, {:failed, :dispatch_deadline}}, :not_observed, :gateway_timeout},
           {{:outcome, {:failed, :authority_down}}, :not_observed, :bad_gateway},
           {:receive_timeout, :not_observed, :gateway_timeout},
-          {{:fallback, :expired}, :not_observed, :gateway_timeout}
+          {{:fallback, :expired}, :not_observed, :gateway_timeout},
+          # The primary's refusal, after a backup that was never sent the request.
+          {refused, {:status, 429}, :upstream_rate_limited},
+          {{:outcome, {:failed, :dispatch_deadline}}, {:status, 503}, :upstream_error},
+          {{:outcome, {:failed, :authority_down}}, {:status, 429}, :upstream_rate_limited},
+          {{:fallback, :expired}, {:status, 503}, :upstream_error}
         ] do
       out = no_write!(ctx, why, %{request_id: @rid, upstream: upstream, exposure: :none})
       assert assert_failed!(out, code, upstream) == @rid, inspect({why, upstream})

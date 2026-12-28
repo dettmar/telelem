@@ -81,8 +81,9 @@ defmodule RouteStore.UpstreamErrorTest do
   this VM. The body of a request tells the upstream what to answer.
 
   For each: the exact status and headers and the body (so nothing of the upstream's body
-  or headers but a bounded `Retry-After`), at most one arrival, and the receipt under the answer's own request id.
-  A dispatched unit is not given back.
+  or headers but a bounded `Retry-After`), the arrivals, and the receipt under the answer's
+  own request id. A dispatched unit is not given back. `refusal_retry_test.exs` is about the
+  second send after a 429 or 503.
 
   An upstream that never completes its response ends at the deadline. Which process sees
   that first is not ordered, so those answers may be a 504 or a 502.
@@ -127,32 +128,29 @@ defmodule RouteStore.UpstreamErrorTest do
   @limited "The upstream is limiting requests. Its HTTP status was "
   @dispatched ~w(ingress dispatch terminal)
 
-  test "an upstream error is named by its status only, with a request id; one arrival, no backup, no refund",
+  test "an upstream error is named by its status only, with a request id; one arrival, or one at each deployment after a 429; no refund",
        %{tmp_dir: dir} do
     pki = pki()
     ports = %{"a" => upstream_port!(pki, "a"), "b" => upstream_port!(pki, "b")}
     c = composition!(dir, ports, pki.ca_pem, 10_000)
+    retried = ~w(ingress dispatch upstream_refused dispatch terminal)
 
     ids =
-      for {{n, status, code, message}, spent} <-
-            Enum.with_index(
-              [
-                {401, 502, "upstream_error", @unusable},
-                {429, 429, "upstream_rate_limited", @limited},
-                {500, 502, "upstream_error", @unusable},
-                # A complete answer with status 200 that is not a stream.
-                {200, 502, "upstream_error", @unusable}
-              ],
-              1
-            ) do
+      for {n, status, code, message, lanes, kinds, spent} <- [
+            {401, 502, "upstream_error", @unusable, ["a"], @dispatched, 1},
+            {429, 429, "upstream_rate_limited", @limited, ["a", "b"], retried, 3},
+            {500, 502, "upstream_error", @unusable, ["a"], @dispatched, 4},
+            # A complete answer with status 200 that is not a stream.
+            {200, 502, "upstream_error", @unusable, ["a"], @dispatched, 5}
+          ] do
         {id, body} = refused!(c, "#{n}", status)
 
         assert body ==
                  ~s({"error":{"message":"#{message}#{n}.","type":"upstream_error",) <>
                    ~s("param":null,"code":"#{code}","upstream_status":#{n}}})
 
-        assert arrivals() == [{:arrival, "a", "#{n}"}]
-        assert kinds!(c, id, "possible") == @dispatched
+        assert arrivals() == for(lane <- lanes, do: {:arrival, lane, "#{n}"})
+        assert kinds!(c, id, "possible") == kinds
         assert %{encumbered_units: ^spent, spent_units: 0} = snapshot(c)
         id
       end
@@ -188,7 +186,8 @@ defmodule RouteStore.UpstreamErrorTest do
     ]
 
     answers = for {name, bytes, _, _} <- rows, into: %{}, do: {name, bytes}
-    ports = %{"a" => stalling_port!(pki, answers), "b" => upstream_port!(pki, "b")}
+    # No backup to be had, so each answer is the preferred deployment's.
+    ports = %{"a" => stalling_port!(pki, answers), "b" => refusing_port()}
     c = composition!(dir, ports, pki.ca_pem, 10_000)
 
     for {name, _, status, seconds} <- rows do
@@ -536,20 +535,16 @@ defmodule RouteStore.UpstreamErrorTest do
     assert conn.status in List.wrap(status), "#{body}: #{conn.status}"
     assert [id] = Plug.Conn.get_resp_header(conn, "x-telelem-rid")
     retry_after = for v <- retry_after, do: {"retry-after", v}
-    own = [{"x-telelem-rid", id}] ++ no_retry(c, id, conn.status)
+    own = [{"x-telelem-rid", id}] ++ no_retry(receipt!(c, id), conn.status)
     assert Enum.sort(conn.resp_headers) == Enum.sort(@headers ++ retry_after ++ own)
     refute conn.resp_body =~ "MARKER"
     {id, conn.resp_body}
   end
 
-  # Unless it is a 429, or its receipt says that nothing was sent.
-  defp no_retry(_c, _id, 429), do: []
-
-  defp no_retry(c, id, _status) do
-    case receipt!(c, id)["exposure"] do
-      "none" -> []
-      "possible" -> [{"x-should-retry", "false"}]
-    end
+  # Unless its receipt says that nothing was sent, or it is a 429 after one send.
+  defp no_retry(receipt, status) do
+    sends = Enum.count(receipt["events"], &(&1["kind"] == "dispatch"))
+    if sends == 0 or (status == 429 and sends == 1), do: [], else: [{"x-should-retry", "false"}]
   end
 
   # Bounded re-read of the ledger; no sleep.

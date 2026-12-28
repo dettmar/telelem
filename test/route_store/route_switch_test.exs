@@ -11,8 +11,9 @@ defmodule RouteStore.RouteSwitchTest do
 
   The upstreams are `Telelem.Test.Wire.Peer`. They report every request body they get, on
   their own, and each body here is unique. So the tests count arrivals where they happen:
-  no body may arrive twice, over both upstreams together, and each must have arrived at the
-  deployment that its receipt's `dispatch` names.
+  no body may arrive twice at one upstream, nor at both unless its receipt has
+  `upstream_refused` (a 429 or 503, `refusal_retry_test.exs`), and each must have arrived
+  exactly where its receipt's `dispatch` events say.
 
   A second listener serves the same composition without its switch: "today" below. What a
   client gets must not differ, but for the deployment.
@@ -142,6 +143,33 @@ defmodule RouteStore.RouteSwitchTest do
     stopped!(g)
   end
 
+  test "requests that the preferred deployment answers with 429 or 503 are served by the backup, each with one verdict, until the route moves",
+       ctx do
+    g = gateway!(ctx)
+
+    for {fault, n} <- Enum.with_index([:e429, :e503, :e429, :e503, :e429], 1) do
+      set(g, a: fault)
+      raw = chat!(g, unique())
+      assert %{status: 200} = parsed(raw)
+      assert for({"dispatch", _, l} <- short(receipt!(g, id!(raw))), do: l) == ["a", "b"]
+      # Nothing about the backup, although it completed.
+      assert SwitchLog.reports(g.log) == [:choose, :failed]
+      assert on(g) == if(n < 5, do: :preferred, else: :backup)
+    end
+
+    # From here on it is one call again, but for a trial.
+    assert ask!(g) == {200, "b"}
+    assert SwitchLog.reports(g.log) == [:choose, :output, :complete]
+    due!(g)
+    assert %{status: 200} = parsed(chat!(g, unique()))
+    assert [{:choose, {:trial, _} = trial}, {trial, :failed}] = SwitchLog.take(g.log)
+    assert on(g) == :backup
+
+    arrived = each_once!(g)
+    assert arrived |> Map.values() |> Enum.frequencies() == %{["a", "b"] => 6, ["b"] => 1}
+    stopped!(g)
+  end
+
   test "away, a request that the backup refuses has no second deployment: 502, sent nowhere, still retryable",
        ctx do
     g = gateway!(ctx, b: :refusing)
@@ -170,7 +198,7 @@ defmodule RouteStore.RouteSwitchTest do
 
   # ── what the client gets ────────────────────────────────────────────────
 
-  test "for every fault the answer, its headers and the receipt are the same as without the switch",
+  test "for every fault the answer, its headers and the receipt are the same as without the switch, but for one send instead of two while away",
        ctx do
     g = gateway!(ctx)
 
@@ -196,18 +224,32 @@ defmodule RouteStore.RouteSwitchTest do
       assert {fault, SwitchLog.reports(g.log)} == {fault, [:choose | reports]}
 
       away!(g)
-      assert {fault, seen(g, chat!(g, unique()), %{"b" => "a"})} == {fault, today}
+      raw = chat!(g, unique())
+
+      if fault in [:e429, :e503] do
+        # There is no second deployment then, so the answer is that of a single send.
+        assert %{status: status} = r = parsed(raw)
+        assert status == if(fault == :e429, do: 429, else: 502)
+        want = if fault == :e429, do: [], else: ["false"]
+        assert {fault, RawClient.values(r, "x-should-retry")} == {fault, want}
+
+        assert short(receipt!(g, id!(raw))) ==
+                 [{"ingress", 0, nil}, {"dispatch", 1, "b"}, {"terminal", 0, nil}]
+      else
+        assert {fault, seen(g, raw, %{"b" => "a"})} == {fault, today}
+      end
+
       assert {fault, SwitchLog.reports(g.log)} == {fault, [:choose | reports]}
     end
 
     lanes = g |> each_once!() |> Map.values() |> Enum.frequencies()
-    assert lanes == %{"a" => 20, "b" => 10}
+    assert lanes == %{["a"] => 16, ["a", "b"] => 4, ["b"] => 10}
     stopped!(g)
   end
 
   # ── many at once ────────────────────────────────────────────────────────
 
-  test "many clients, both upstreams failing at random, trials and a killed switch: every body arrives at most once",
+  test "many clients, both upstreams failing at random, trials and a killed switch: every body arrives at most once at each upstream, and at both only after a 429 or 503",
        ctx do
     g = gateway!(ctx)
     set(g, a: {:random, 45}, b: {:random, 25})
@@ -228,7 +270,8 @@ defmodule RouteStore.RouteSwitchTest do
     # No request was lost on the way, none was refused, and both deployments were used.
     assert map_size(arrived) == 240
     lanes = arrived |> Map.values() |> Enum.frequencies()
-    assert lanes["a"] > 10 and lanes["b"] > 10
+    # Each kind was there: once at either upstream, and at both.
+    for kind <- [["a"], ["b"], ["a", "b"]], do: assert(lanes[kind] > 5, inspect(lanes))
     stopped!(g)
   end
 
@@ -513,23 +556,26 @@ defmodule RouteStore.RouteSwitchTest do
 
   # ── what the upstreams saw ──────────────────────────────────────────────
 
-  # Body => lane, over both upstreams. No body arrived twice, and each arrived where its
-  # receipt says. A receipt names at most one dispatch, and a dispatch that no upstream saw
-  # would be missing here, so the two are the same set.
+  # Body => its lanes, over both upstreams. No body arrived twice at one of them, and each
+  # arrived exactly where its receipt's dispatches say: at both only if the receipt has the
+  # one event that allows it. A dispatch that no upstream saw would be missing here.
   defp each_once!(g) do
     arrivals = arrivals("a", :a) ++ arrivals("b", :b)
-    counts = Enum.frequencies_by(arrivals, &elem(&1, 0))
-    assert for({body, n} <- counts, n > 1, do: body) == []
-    arrived = Map.new(arrivals)
+    assert arrivals == Enum.uniq(arrivals)
+    arrived = Enum.group_by(arrivals, &elem(&1, 0), &elem(&1, 1))
 
     named =
       for {body, id} <- :ets.tab2list(g.sent),
-          {_, events} = receipt!(g, id),
-          {"dispatch", _, lane, _, _} <- events,
-          do: {body, lane}
+          events = short(receipt!(g, id)),
+          lanes = for({"dispatch", _, lane} <- events, do: lane),
+          lanes != [],
+          into: %{} do
+        refused = for {"upstream_refused", n, lane} <- events, do: {n, lane}
+        assert refused == if(length(lanes) == 2, do: [{1, "a"}], else: [])
+        {body, lanes}
+      end
 
-    assert length(named) == length(Enum.uniq_by(named, &elem(&1, 0)))
-    assert Map.new(named) == arrived
+    assert named == arrived
     arrived
   end
 
@@ -585,12 +631,14 @@ defmodule RouteStore.RouteSwitchTest do
     end
   end
 
-  # The same mix for every run: errors, closes and cuts.
+  # The same mix for every run: refusals, errors, closes and cuts.
   defp random(n, percent) when n < percent do
-    case rem(n, 3) do
+    case rem(n, 5) do
       0 -> [@head, chunk(event("x")), :close]
       1 -> [:close]
       2 -> @faults.e500
+      3 -> @faults.e429
+      4 -> @faults.e503
     end
   end
 

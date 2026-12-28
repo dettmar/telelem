@@ -40,9 +40,9 @@ defmodule Telelem.Serve.Switch do
   Whoever ends the request reports for its ticket: `:output` at the first
   output, then exactly one verdict. `Telelem.Serve.Ingress` and
   `Telelem.Serve.Primary` report `:none` if the request does not get as far as a
-  running attempt, else `Telelem.Serve.Requester` reports. After a proved refusal
-  of the preferred deployment the verdict is `:failed` at once, and nothing about
-  the backup follows. If the requesting process dies there is no report; then the
+  running attempt, else `Telelem.Serve.Requester` reports. After a refusal by
+  the preferred deployment that opened the backup, the verdict is `:failed` at once, and
+  nothing about the backup follows. If the requesting process dies there is no report; then the
   request's deadline ends the trial or the group of ten that it was in.
 
   A ticket names this table, the revision and the rule's own ticket. The rule numbers

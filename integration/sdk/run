@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
 READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
-CHECKS = {"cases": 150, "processes": 8, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
+CHECKS = {"cases": 164, "processes": 8, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
 STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
 
 

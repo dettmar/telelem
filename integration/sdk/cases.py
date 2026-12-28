@@ -402,31 +402,57 @@ class Check:
         self.receipts([s], "done")
 
     def upstream_errors(self):
-        kinds = ("ingress", "dispatch", "terminal")
-        for status, want in ((429, ["RateLimitError", 429, "upstream_rate_limited", 429, "1", None]),
-                             (500, ["InternalServerError", 502, "upstream_error", 500, None, "false"])):
-            self.up.set_fault("a", "status", code=status, message="upstream text")
+        """Both lanes give the same error. After a 429 or 503 the gateway tries b, once."""
+        once, twice = ("ingress", "dispatch", "terminal"), ("ingress", "dispatch", "upstream_refused", "dispatch", "terminal")
+        for status, sent, kinds, want in (
+                (500, [1, 0], once, ["InternalServerError", 502, "upstream_error", 500, None, "false"]),
+                (429, [1, 1], twice, ["RateLimitError", 429, "upstream_rate_limited", 429, "1", "false"]),
+                (503, [1, 1], twice, ["InternalServerError", 502, "upstream_error", 503, None, "false"])):
+            for lane in PORTS:
+                self.up.set_fault(lane, "status", code=status, message="upstream text")
             mark = self.mark()
             s = call(self.sync, f"status-{status}")
             e = s.error or {}
             check(f"{status}: type, status, code, upstream_status, Retry-After, x-should-retry", want,
                   [e.get("type"), e.get("status"), e.get("code"), (e.get("body") or {}).get("upstream_status"), e.get("retry_after"),
                    e.get("should_retry")])
-            check(f"{status}: sent once, not to b, no upstream text", [1, 0, False],
+            check(f"{status}: sent to a and to b, no upstream text", [*sent, False],
                   [len(self.since(mark)), len(self.since(mark, "b")), "upstream text" in json.dumps(e)])
             say(note=f"{status}: message the user sees", got=e.get("message"))
             self.receipts([s], "failed", kinds=kinds)
+        self.up.set_fault("b", "valid")
+        self.apply_route()  # so that these failures of a do not add up to a move to b
+        for status in (429, 503):
+            self.up.set_fault("a", "status", code=status)
+            mark = self.mark()
+            s = call(self.sync, f"served-{status}")
+            check(f"{status} from a only: the right answer from b", True, s.right("b"))
+            check(f"{status} from a only: sent once to each", [1, 1], [len(self.since(mark)), len(self.since(mark, "b"))])
+            self.receipts([s], "done", kinds=(*twice[:-1], "commit", "terminal"))
         self.up.set_fault("a", "valid")
         check("the next call works", True, call(self.sync, "after errors").right())
 
     def default_retries(self):
-        """The SDK's default is 2 retries. It repeats a 429, but not an answer to a request that may have been sent."""
+        """The SDK's default is 2 retries. It repeats a 429 that only one lane can have got the request for, and nothing else that may
+        have been sent. So one call makes at most two sends if both lanes always refuse, and not six."""
         with self.client(retries=openai.DEFAULT_MAX_RETRIES) as c:
+            for status, error in ((429, "RateLimitError"), (503, "InternalServerError")):
+                for lane in PORTS:
+                    self.up.set_fault(lane, "status", code=status)
+                mark = self.mark()
+                s = call(c, f"both-{status}")
+                check(f"{status} from both, always: the error at once, 1 send to each", [error, 1, 1],
+                      [(s.error or {}).get("type"), len(self.since(mark)), len(self.since(mark, "b"))])
+            self.up.set_fault("a", "valid")
+            self.up.set_fault("b", "refuse")
+            time.sleep(4.5)  # past the idle limit of kept upstream connections, which still work
             self.up.queue_faults("a", [{"kind": "status", "code": 429}])
             mark, start = self.mark(), time.monotonic()
             s = call(c, "retry-429")
             waited = time.monotonic() - start
-            check("429 then valid: right answer after Retry-After, 2 sends", [True, True, 2], [s.right(), waited >= 1, len(self.since(mark))])
+            check("429 then valid, and b refuses the connection: right answer after Retry-After, 2 sends to a, none to b", [True, True, 2, 0],
+                  [s.right(), waited >= 1, len(self.since(mark)), len(self.since(mark, "b"))])
+            self.up.set_fault("b", "valid")
             self.up.set_fault("a", "status", code=500)
             mark = self.mark()
             s = call(c, "retry-500")

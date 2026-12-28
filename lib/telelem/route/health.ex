@@ -10,9 +10,10 @@ defmodule Telelem.Route.Health do
       verdict(ending, upstream, now_ms, deadline_ms) -> :complete | :failed | :none
 
   The choice is made once per request, before anything is sent. The rule never
-  refuses a request and never has one sent again: a request that fails still
-  fails. Time is an argument, in the caller's monotonic milliseconds (which may
-  be negative). The state has a fixed size and holds no list of requests.
+  refuses a request and never has one sent again. (The one try at the backup after a
+  refusal is the coordinator's. Here it is one verdict: the preferred deployment failed.)
+  Time is an argument, in the caller's monotonic milliseconds (which may be negative).
+  The state has a fixed size and holds no list of requests.
 
   ## The rule
 
@@ -139,7 +140,8 @@ defmodule Telelem.Route.Health do
   The verdict on one request to one deployment, from what the requester knows.
 
   `ending` is `{:fallback, :backup}` as soon as the requester sees it, since that
-  proves that the preferred deployment refused, whatever the backup does next.
+  proves that the preferred deployment refused the connection or the request, whatever
+  the backup does next.
   Else it is the `outcome` of `Telelem.Serve.Requester`'s evidence, with that
   evidence's `upstream`. `now` is when the ending was seen: a stream cut at or
   after the deadline says nothing about the upstream.

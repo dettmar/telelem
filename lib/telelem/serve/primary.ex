@@ -123,7 +123,10 @@ defmodule Telelem.Serve.Primary do
   accepts two-attempt revisions (`max_attempts: 2`). `start/4` then:
 
     * starts the coordinator with `coordinator_grant: {:refusal_backup,
-      units}` and the receipt metadata naming both deployments;
+      units}`, `retry_on: [:upstream_refused]` and the receipt metadata naming
+      both deployments. So the backup opens after a refused connect, and after a
+      complete 429 or 503 (`Telelem.Wire.Upstream`, "A refusal"). **In the second
+      case both deployments can get the request**, once each;
     * preflights a second payload, `id: :backup`, equal to the primary's
       except for its target: Ingress's pinned `backup_target`. Each payload is
       built only if its target's `deployment_id` is exactly the one the
@@ -225,7 +228,7 @@ defmodule Telelem.Serve.Primary do
   itself. None of this is an error of `start/4`.
 
   It changes no rule about a second attempt. A backup still needs the primary's
-  refused connect, and only a new connection can be refused.
+  refused connect, which only a new connection can have, or its complete refusal.
 
   ## Order of `start/4` (each step only if every earlier one succeeded)
 
@@ -248,8 +251,8 @@ defmodule Telelem.Serve.Primary do
        :before_coordinator}`, and `S = min(t1 + coordinator_ms, D)`.
     5. **One** `CoordinatorStart.start(pins.coordinators, S, opts)` with
        `admission_authority`, `terminal_deadline: D`, `coordinator_grant:
-       {:one_primary, units}` (`{:refusal_backup, units}` for a plan with a
-       backup), `receipts: [store:, producer:, store_mode:
+       {:one_primary, units}` (for a plan with a backup `{:refusal_backup,
+       units}`, and `retry_on`), `receipts: [store:, producer:, store_mode:
        :sandbox, meta:]` and `register_timeout: D - t1`. Its own fixed
        options add `requester: self()`, `attempts: [:primary]`
        (`[:primary, :backup]` with a backup),
@@ -661,12 +664,16 @@ defmodule Telelem.Serve.Primary do
   # `register_timeout` is `D - t1`, armed at activation (at or after t1), so
   # it fires no earlier than D.
   defp coordinator(cfg, meta, d, s, register_ms) do
-    mode = if is_map_key(meta, :backup_deployment_id), do: :refusal_backup, else: :one_primary
+    {mode, retry_on} =
+      if is_map_key(meta, :backup_deployment_id),
+        do: {:refusal_backup, [:upstream_refused]},
+        else: {:one_primary, []}
 
     opts = [
       admission_authority: cfg.authority,
       terminal_deadline: d,
       coordinator_grant: {mode, cfg.units},
+      retry_on: retry_on,
       receipts: [store: cfg.store, producer: cfg.producer, store_mode: :sandbox, meta: meta],
       register_timeout: register_ms
     ]
