@@ -35,6 +35,7 @@ ROUTE = ["--tenant", "local", "--route", "chat"]
 CARD = ["--deployments", "a,b", "--preferred", "a", "--fallback-on-refusal", "true", "--deadline-ms", "5000", "--max-attempts", "2"]
 ROLES = {"bootstrap": "bootstrap.json", "fixture_ca": "fixture-ca.pem", "downstream_cert": "downstream-cert.pem",
          "downstream_key": "downstream-key.pem"}
+BUSY = "with-route-store-lock: busy: another writer holds the lock on /sbx/store; command not run\n"
 BIND = "bind-recursive=disabled,bind-propagation=private"
 
 failed, total = [], 0
@@ -53,7 +54,20 @@ def check(name, want, got):
 
 
 def events(text):
-    return [json.loads(x) for x in text.splitlines() if x.startswith("{")]
+    """The JSON objects of a whole output, one per line. Anything else in it stays in the list as text, so that no check misses it."""
+    lines = text.split("\n")
+    return [event(x) for x in (lines if lines[-1] else lines[:-1])]
+
+
+def event(line):
+    try:
+        return json.loads(line) if line.startswith("{") else line
+    except ValueError:
+        return line
+
+
+def kinds(out):
+    return [x.get("event") if isinstance(x, dict) else x for x in out]
 
 
 def sha(data):
@@ -109,6 +123,9 @@ class Life:
         self.commit, self.image = lines["commit"], lines["image"]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "ANTHROPIC_", "AZURE_OPENAI", "TELELEM_"))}
         self.nonce, self.n = os.urandom(4).hex(), 0
+        # What scripts/runtime/identity says on stderr before every start of this artifact.
+        self.identity = (f"rt-identity: ok manifest {self.asha} (supplied) matches rt/ + PROVENANCE; PROVENANCE = reviewed snapshot of "
+                         f"{self.commit}; image {self.image} present\n")
         self.secrets, self.seen = set(), []  # what must not be in any output, and the outputs
         self.clients = []
 
@@ -123,7 +140,7 @@ class Life:
     # ── commands that end by themselves ──
 
     def command(self, tag, cmd, env=None):
-        """Exit status, JSON events and stderr of one foreground command."""
+        """Exit status, stdout (`events`) and stderr of one foreground command. The checks compare all three, whole."""
         p = subprocess.Popen(cmd, env=self.env | (env or {}), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             out, err = p.communicate(timeout=T)
@@ -142,10 +159,12 @@ class Life:
                             {"TELELEM_IMAGE": self.image} | (env or {}))
 
     def boot(self, tag, store, boot, tenant="local", env=None):
-        return self.command(tag, [ROOT / "scripts/route-store/boot-artifact", "--store", store, "--boot", boot, "--out", self.out,
-                                  "--image-id", self.image, "--commit", self.commit, "--artifact-sha256", self.asha, "--boot-sha256",
-                                  sha((boot / "manifest.json").read_bytes()), "--tenant", tenant, "--route", "chat", "--container-name", self.name(tag)],
-                            env)
+        """As `command`, but stderr without the identity line, which must be there first."""
+        rc, out, err = self.command(tag, [ROOT / "scripts/route-store/boot-artifact", "--store", store, "--boot", boot, "--out", self.out,
+                                          "--image-id", self.image, "--commit", self.commit, "--artifact-sha256", self.asha,
+                                          "--boot-sha256", sha((boot / "manifest.json").read_bytes()), "--tenant", tenant, "--route", "chat",
+                                          "--container-name", self.name(tag)], env)
+        return [rc, out, err.removeprefix(self.identity) if err.startswith(self.identity) else f"no identity line first: {err}"]
 
     def altered(self, tag, replace=(), before=None, extra=()):
         """An environment whose `docker` changes the launcher's own `docker run`, and nothing else."""
@@ -176,12 +195,13 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
                                          self.asha], env=self.env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
         self.clients.append(g)
         until = time.monotonic() + T
-        while not (ready := [x for x in events(g.o.read_text()) if x.get("event") == "ready"]):
+        while "ready" not in kinds(first := events(g.o.read_text())):
             if g.client.poll() is not None or time.monotonic() > until:
                 raise RuntimeError(f"{g.tag} did not get ready (exit {g.client.returncode}): {g.e.read_text()[-1000:]}")
             time.sleep(0.1)
-        g.ready = ready[0]
-        run = Path(re.search(r"this run: +(/\S+)$", g.e.read_text(), re.M)[1])
+        assert kinds(first) == ["provisioned"] * (self.n == 1) + ["ready"], f"{g.tag}: not only its events on stdout: {first}"
+        g.first, g.ready = first, first[-1]
+        g.run = run = Path(re.search(r"this run: +(/\S+)$", g.e.read_text(), re.M)[1])
         g.launch = dict(x.split(" ", 1) for x in (run / "launch").read_text().splitlines())
         g.name, g.boot = g.launch["container"], run / "boot"
         self.secrets |= {(self.sandbox / f"keys/{k}-token").read_text() for k in ("client", "operator")}
@@ -214,8 +234,22 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         return cid, pid, since
 
     def ended(self, g):
-        code = g.client.wait(T)
-        return code, [[x["event"], x.get("reason"), x.get("store")] for x in events(g.o.read_text())[1:] if x["event"] != "ready"]
+        """Exit status, and everything on stdout after "ready"."""
+        return g.client.wait(T), self.later(g)
+
+    def later(self, g):
+        out = events(g.o.read_text())
+        return out[len(g.first):] if out[:len(g.first)] == g.first else out
+
+    def errors(self, g):
+        """Everything that `up` wrote to stderr, and what it should have written."""
+        first = f"telelem: first run: provisioning the route in {self.sandbox}\n" if g.tag == "up1" else ""
+        return g.e.read_text(), (f"""{self.identity}{first}telelem: client key file:   {self.sandbox}/keys/client-token
+telelem: operator key file: {self.sandbox}/keys/operator-token
+telelem: this run:          {g.run}
+telelem: container name:    {g.name}
+telelem: stop it with SIGTERM to this process ({g.client.pid}); exit 75 means that the store is busy
+{self.identity}""")
 
     def gone(self, g):
         ids = self.docker("ps", "-a", "--filter", f"name=^{g.name}$", "--format", "{{.ID}}")
@@ -232,7 +266,7 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
             cmd += ["--mount", f"type=bind,source={source},target={target},readonly"]
         got = self.docker(*cmd, "--entrypoint", "/py/bin/python3.13", self.image, "-I", "-B", "/lifecycle.py", "--apply", str(g.ready["listener_port"]), preferred)
         self.seen.append(got.stdout + got.stderr)
-        assert got.returncode == 0, got.stderr[-1000:]
+        assert [got.returncode, got.stderr] == [0, ""], got.stderr[-1000:]
         return json.loads(got.stdout)
 
     # ── what is checked ──
@@ -240,8 +274,9 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
     def life(self):
         """`up` four times on one directory, with two acknowledged changes, an orderly stop, a killed VM and a killed client."""
         store = self.sandbox / "store"
+        stopped = {"event": "stopped", "reason": "sigterm", "store": "closed"}
         g = self.up()
-        first = events(g.o.read_text())[0]
+        first = g.first[0]
         check("the first `up` provisions revision 1, with no plan applied", ["provisioned", 1, None],
               [first["event"], first["record"]["rev"], first["record"]["last_plan_digest"]])
         check("ready has the provisioned record", first["record"], g.ready["record"])
@@ -250,9 +285,8 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         self.settings(g)
 
         before = snapshot(store)
-        rc, out, err = self.provision("busy-provision", store)
-        check("provision against the running gateway: 75 from the wrapper, no event", [75, [], 1], [rc, out, err.count("with-route-store-lock: busy")])
-        check("a second start against it: 75, no event", [75, []], self.boot("busy-boot", store, g.boot)[:2])
+        check("provision against the running gateway: 75 and one line from the wrapper", [75, [], BUSY], self.provision("busy-provision", store))
+        check("a second start against it: 75 and no output", [75, [], ""], self.boot("busy-boot", store, g.boot))
         check("neither changed the store", before, snapshot(store))
 
         ack = self.apply(g, "b")
@@ -262,9 +296,9 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         check("the disk has exactly that record, and no temporary file", [True, ["route.rec"]],
               [f'"chat",2,["a","b"],"b",true,5000,2,"{ack["record"]["digest"]}"],"{ack["plan_digest"]}"]' in text, os.listdir(store)])
         before = snapshot(store)
-        check("provision after the change: still 75", [75, []], self.provision("busy-provision2", store)[:2])
+        check("provision after the change: still 75", [75, [], BUSY], self.provision("busy-provision2", store))
         g.client.send_signal(signal.SIGTERM)
-        check("SIGTERM to `up`: an orderly stop, exit 0", (0, [["stopped", "sigterm", "closed"]]), self.ended(g))
+        check("SIGTERM to `up`: an orderly stop, exit 0", (0, [stopped]), self.ended(g))
         check("the container is gone, nobody holds the store, and the record is as acknowledged", [[0, ""], [], before],
               [self.gone(g), holders(store), snapshot(store)])
 
@@ -289,16 +323,17 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         g.client.kill()  # the docker client, not the VM
         g.client.wait(T)
         check("the client is killed: the container still runs, and its VM holds the store", held, self.writer(g))
-        check("a new start meanwhile: 75", [75, []], self.boot("orphan-boot", store, g.boot)[:2])
-        check("so is provision, and the store is unchanged", [75, [], before], [*self.provision("orphan-provision", store)[:2], snapshot(store)])
+        check("a new start meanwhile: 75", [75, [], ""], self.boot("orphan-boot", store, g.boot))
+        check("so is provision, and the store is unchanged", [75, [], BUSY, before], [*self.provision("orphan-provision", store), snapshot(store)])
         cid = self.same(g)
         check("docker stop of that container, by the full ID", [0, cid], [(k := self.docker("stop", "--timeout", "30", cid)).returncode, k.stdout.strip()])
         check("the lock is free and the record unchanged", [[], before], [holders(store), snapshot(store)])
+        check("the killed client wrote nothing after \"ready\"", [], self.later(g))
 
         g = self.up()
         check("`up` again: the same revision and plan", want, [g.ready["record"][k] for k in ("rev", "digest", "last_plan_digest")])
         g.client.send_signal(signal.SIGTERM)
-        check("SIGTERM: an orderly stop, exit 0", (0, [["stopped", "sigterm", "closed"]]), self.ended(g))
+        check("SIGTERM: an orderly stop, exit 0", (0, [stopped]), self.ended(g))
         check("the record is unchanged", before, snapshot(store))
         return g
 
@@ -361,18 +396,20 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
 
         def refused(tag, d, call, want):
             before = snapshot(d)
-            rc, out, err = call(tag, d)
-            return tag, want, [rc, [[x["event"], x.get("op"), x.get("reason")] for x in out]], before == snapshot(d), err
+            return tag, want, call(tag, d), before == snapshot(d)
 
         jobs = []
 
-        def expect(tag, d, call, rc, *event):
-            jobs.append((tag, d, call, [rc, [["error", *event]] if event else []]))
+        def expect(tag, d, call, rc, *event, err=""):
+            """The exit status, the one event if there is one, and all of stderr."""
+            jobs.append((tag, d, call, [rc, [{"event": "error", "op": event[0], "reason": event[1]}] if event else [], err]))
 
         expect("start of a store without a route", store("empty"), lambda t, d: self.boot("empty", d, good), 3, "start", "not_provisioned")
-        expect("a second provision", store("twice", "route.rec"), lambda t, d: self.provision("twice", d), 3, "provision", "already_provisioned")
+        expect("a second provision", store("twice", "route.rec"), lambda t, d: self.provision("twice", d), 3, "provision", "already_provisioned",
+               err="route-store: provision refused: :already_provisioned\n")
         for what, call in (("start", lambda t, d: self.boot("cut-start", d, good)), ("provision", lambda t, d: self.provision("cut-provision", d))):
-            expect(f"{what} after an interrupted provision", store(f"cut-{what}", "route.rec.tmp"), call, 3, what, "interrupted_provision")
+            expect(f"{what} after an interrupted provision", store(f"cut-{what}", "route.rec.tmp"), call, 3, what, "interrupted_provision",
+                   err="" if what == "start" else "route-store: provision refused: :interrupted_provision\n")
 
         # A wrapper that passes an open descriptor on without a lock: the writer must look for itself.
         fake = self.work / "unlocked"
@@ -382,7 +419,8 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         expect("start without the lock", store("free-start", "route.rec.tmp"),
                lambda t, d: self.boot("free-start", d, good, env=self.altered("free-start", swap)), 4)
         expect("provision without the lock", store("free-provision", "route.rec.tmp"),
-               lambda t, d: self.provision("free-provision", d, self.altered("free-provision", swap)), 4)
+               lambda t, d: self.provision("free-provision", d, self.altered("free-provision", swap)), 4,
+               err='route-store: this process does not hold the store lock on "/sbx/store"; run it through scripts/route-store\n')
 
         def stray(d):
             shutil.copy2(source, d / "route.rec")
@@ -410,13 +448,12 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
         expect("control: docker replaced, nothing changed", store("control"), lambda t, d: self.boot("control", d, good, env=self.altered("control")),
                3, "start", "not_provisioned")
         for code, env in entry.items():
-            expect(code, store(code, "route.rec"), lambda t, d, env=env, c=code: self.boot(c, d, good, env=env), 5)
+            expect(code, store(code, "route.rec"), lambda t, d, env=env, c=code: self.boot(c, d, good, env=env), 5,
+                   err=f"route-store: boot refused: {code}\n")
 
         with ThreadPoolExecutor(4) as pool:
-            for tag, want, got, same, err in pool.map(lambda j: refused(*j), jobs):
-                check(f"{tag}: exit, event, store unchanged", [want, True], [got, same])
-                if tag.startswith("entry_"):
-                    check(f"{tag}: the last line of stderr", f"route-store: boot refused: {tag}", (err.splitlines() or [""])[-1])
+            for tag, want, got, same in pool.map(lambda j: refused(*j), jobs):
+                check(f"{tag}: exit, all of stdout and stderr, store unchanged", [want, True], [got, same])
 
     def held_outside(self, g):
         """A writer on the host holds an empty store. The wrapper in the container sees the same lock."""
@@ -425,14 +462,13 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             check("a writer on the host has the lock", "ready\n", holder.stdout.readline())
-            rc, out, err = self.provision("held-provision", d)
-            check("provision meanwhile: 75 from the wrapper, no event", [75, [], 1], [rc, out, err.count("with-route-store-lock: busy")])
-            check("start meanwhile: 75, no event", [75, []], self.boot("held-start", d, g.boot)[:2])
+            check("provision meanwhile: 75 and one line from the wrapper", [75, [], BUSY], self.provision("held-provision", d))
+            check("start meanwhile: 75 and no output", [75, [], ""], self.boot("held-start", d, g.boot))
             check("nothing was written", [], os.listdir(d))
         finally:
-            holder.communicate("go\n", timeout=T)
-        rc, out, _ = self.provision("after-held", d)
-        check("provision once it is released", [0, ["provisioned"], 0], [rc, [x["event"] for x in out], holder.returncode])
+            rest, _ = holder.communicate("go\n", timeout=T)
+        rc, out, err = self.provision("after-held", d)
+        check("provision once it is released", [0, ["provisioned"], "", 0, ""], [rc, kinds(out), err, holder.returncode, rest])
 
     def main(self):
         self.work.chmod(0o700)
@@ -442,6 +478,8 @@ os.execv({shutil.which("docker")!r}, ["docker"] + a)
             self.held_outside(g)
             self.refusals(g)
             self.seen += [f.read_text() for g in self.clients for f in (g.o, g.e)]
+            got, want = zip(*map(self.errors, self.clients))
+            check("each `up` wrote its own lines to stderr, and nothing else", want, got)
             check("no key and no private key in any output", 0, sum(s in x for x in self.seen for s in self.secrets))
         except Exception as e:
             say(broke=type(e).__name__, text=str(e)[-2000:])

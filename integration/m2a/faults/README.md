@@ -4,7 +4,7 @@
 
 **Scope.** Throwaway credentials and synthetic data only, on the loopback of a container without another network. Each run needs its own authorization.
 
-**Status.** `test/telelem/serve/fault_node_test.exs` covers the commands. The container commands below, and running the node under a tracer, have not been tried.
+**Status.** `test/telelem/serve/fault_node_test.exs` covers the commands. `integration/sdk/run` starts the node in a container, on the modules of the built artifact, and asks for `processes` around a client that stopped reading. The container commands below, and running the node under a tracer, have not been tried.
 
 ## Commands
 
@@ -109,7 +109,7 @@ That script runs a copy of the host's `strace` through its own loader, with this
 
 ## Limits
 
-- It runs this checkout's code, not the artifact's bytes. Pin the commit in the report.
+- Started as above, it runs this checkout's code, not the artifact's bytes. Pin the commit in the report. In `integration/sdk/run` only `node.exs` itself is from the checkout.
 - `receipt-ids` reads the store's own state, which the gateway does not offer. A receipt whose events were all evicted is no longer listed.
 - Its command loop replaces the foreground loop, so the gateway's own handling of a lost part is not shown here. Component tests cover that.
 - It accepts one more key than the gateway: the second tenant's, which may only read receipts. The second tenant's receipt is written by this process, not by a served request.

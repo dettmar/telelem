@@ -179,8 +179,39 @@ async def acall(client, prompt, **more):
     return seen
 
 
+REQUEST = {"Telelem.Wire.Upstream.guarded/1": "attempt", "Telelem.Handoff.init/1": "handoff", "Bandit.DelegatingHandler.init/1": "handler"}
+
+
+class Node:
+    """The fault process (integration/m2a/faults) when it serves instead of the gateway: one command, then one JSON line."""
+
+    def __init__(self, commands, answers):
+        self.commands, self.answers = open(commands, "w"), open(answers)
+        self.answers.seek(0, os.SEEK_END)
+
+    def processes(self):
+        """Live processes of the VM, counted by the function that each was started with."""
+        print("processes", file=self.commands, flush=True)
+        line, until = "", time.monotonic() + 10
+        while not line.endswith("\n"):
+            line += self.answers.readline()
+            if time.monotonic() > until:
+                raise TimeoutError("the node gave no answer")
+        return json.loads(line)["processes"]
+
+    def more(self, idle, until=0.0):
+        """The processes that are there now and were not in `idle`. With `until`, it waits so long for there to be none."""
+        while (more := {k: n - idle.get(k, 0) for k, n in self.processes().items() if n > idle.get(k, 0)}) and time.monotonic() < until:
+            time.sleep(0.01)
+        return more
+
+
 class Check:
+    node = None
+
     def __init__(self, a, up):
+        if a.node_in:
+            self.node = Node(a.node_in, a.node_out)
         with open(a.token_file) as f:
             self.key = f.read()
         with open(a.operator_token_file) as f:
@@ -447,19 +478,24 @@ class Check:
             else:
                 self.receipts([s], outcome)
 
-    def left(self, name, mark, seen, start, bound=3000):
-        """The upstream sees the close soon after `start`, when the client left. The receipt says incomplete."""
+    def left(self, name, mark, seen, start, bound=3000, idle=None):
+        """The upstream sees the close soon after `start`, when the client left. The receipt says incomplete. With `idle`, the node's
+        processes before the request, no process of the request is left by then either."""
         ok = self.up.wait_for(lambda f: f.requests("a")[mark[0]:] and f.requests("a")[-1]["outcome"] is not None, 10)
         took = round((time.monotonic() - start) * 1000)
         check(f"{name}: the upstream sees the close within {bound} ms", [True, ["client_closed"], True],
               [ok, [r["outcome"] for r in self.up.requests("a")[mark[0]:]], took < bound])
         say(note=f"{name}: ms from cancel to the upstream's close", got=took)
+        if idle:
+            check(f"{name}: attempt, handoff, handler and every other process of the request are gone within {bound} ms", {},
+                  self.node.more(idle, start + bound / 1000))
         self.receipts([seen], "incomplete")
 
     def slow_reader(self):
         """The SDK stops reading. The gateway holds only so much, so it stops reading too, and the upstream stands still in the middle of
         its answer. Then the SDK closes the stream, and both sides end, well before the route's deadline could end them."""
         pieces, size = 400, 30_000
+        idle = self.node and self.node.processes()
         self.up.scripts["slow"] = ([ROLE] + [event({"content": "x" * size})] * pieces + [STOP, DONE], True)
         mark, start, s = self.mark(), time.monotonic(), Seen("slow")
         stream = self.sync.chat.completions.create(**ask("slow", {}))
@@ -473,9 +509,13 @@ class Check:
             time.sleep(0.05)
         check("the upstream stands still for 1 s in the middle of its answer", [True, True], [now - since >= 1, 0 < sent < pieces * size],
               sent=sent, planned=pieces * size)
+        if idle:
+            more = self.node.more(idle)
+            check("meanwhile the request has one attempt, one handoff and one handler", dict.fromkeys(REQUEST.values(), 1),
+                  {what: more.get(function) for function, what in REQUEST.items()}, all=more)
         closing = time.monotonic()
         stream.close()
-        self.left("stream.close() of a reader that had stopped", mark, s, closing, bound=1000)
+        self.left("stream.close() of a reader that had stopped", mark, s, closing, bound=1000, idle=idle)
         check("before the deadline, and nothing to b", [True, 0], [closing + 1 - start < DEADLINE_S, len(self.since(mark, "b"))])
         check("the next call works", True, call(self.sync, "after slow").right())
 
@@ -681,6 +721,8 @@ def main():
     ap.add_argument("--trust-dir", required=True)
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--operator-token-file", required=True)
+    ap.add_argument("--node-in", help="the fault process serves; its commands go here")
+    ap.add_argument("--node-out", help="and its answers come here")
     ap.add_argument("--only", choices=CASES, action="append")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: os._exit(143))  # as PID 1 the default action is ignored

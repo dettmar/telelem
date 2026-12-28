@@ -6,8 +6,9 @@
   integration/sdk/run [cases.py options]     # offline from here on, a few minutes
 
 It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox`, and runs cases.py in a second
-container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, lifecycle.py then
-starts, stops and kills more gateways of the same artifact, on a store of its own. Synthetic data and throwaway keys only.
+container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, two more parts follow:
+the slow reader again, against a test process that can also list its own processes, and lifecycle.py, which starts, stops and
+kills more gateways of the same artifact, on a store of its own. Synthetic data and throwaway keys only.
 Commit first: the build takes the source from HEAD.
 
 Everything goes into a new private directory, which it prints and never removes. evidence/ in it is what to read.
@@ -16,6 +17,7 @@ Exit 0: every check ran and passed, by the results themselves and not only by th
 failed or did not run. 2: the build failed. 3: the gateway did not start or did not stop in order, a script did not end in
 time, or a key is in the evidence. Anything else is the exit status of cases.py.
 """
+import hashlib
 import json
 import os
 import re
@@ -28,7 +30,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
 READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
-CHECKS = {"cases": 150, "lifecycle": 58}  # in a full run; change it together with cases.py and lifecycle.py
+CHECKS = {"cases": 150, "processes": 8, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
+STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
 
 
 def text(*cmd, **kw):
@@ -95,6 +98,9 @@ def main():
         print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
 
     full = not sys.argv[1:]
+    # Not after a gateway that did not stop: it would hold the same store. The missing results are then a failure.
+    if full and stopped == STOPPED and not processes(work / "processes", artifact, sandbox, out, image, env):
+        code = code or 3
     if full and not lifecycle(work / "lifecycle", artifact, identity, out, env):
         code = code or 3
 
@@ -110,8 +116,8 @@ def main():
         if why := incomplete(results, full and CHECKS[name]):
             print(f"{name}: not a pass: {why}")
             code = code or 1
-    if code or stopped != [0, "stopped", "closed"]:
-        for name in ("up.jsonl", "up.err", "cases.err", "lifecycle.err"):
+    if code or stopped != STOPPED:
+        for name in ("up.jsonl", "up.err", "cases.err", "node.jsonl", "node.err", "processes.err", "lifecycle.err"):
             if (out / name).exists():
                 print(f"--- {name}\n{(out / name).read_text(errors='replace')[-4000:]}")
         code = code or 3
@@ -119,18 +125,30 @@ def main():
     return code
 
 
+def ready_line(process, log, what):
+    """The "ready" event of a gateway or of the fault process, or None."""
+    until = time.monotonic() + READY_S
+    while not (ready := next((x for x in events(log) if x.get("event") == "ready"), None)):
+        if process.poll() is not None or time.monotonic() > until:
+            print(f"{what} did not get ready (exit {process.returncode})")
+            return None
+        time.sleep(0.2)
+    return ready
+
+
 def drive(up, sandbox, out, image, env):
     """cases.py in the gateway's network, once the gateway is ready."""
-    until = time.monotonic() + READY_S
-    while not (ready := next((x for x in events(out / "up.jsonl") if x.get("event") == "ready"), None)):
-        if up.poll() is not None or time.monotonic() > until:
-            print(f"the gateway did not get ready (exit {up.returncode})")
-            return 3
-        time.sleep(0.2)
+    if not (ready := ready_line(up, out / "up.jsonl", "the gateway")):
+        return 3
     run = Path(re.search(r"this run: +(/\S+)$", (out / "up.err").read_text(), re.M)[1])
     name = re.search(r"^container (\S+)$", (run / "launch").read_text(), re.M)[1]
+    return cases(name, ready["listener_port"], run, sandbox, out / "cases", image, env, {}, sys.argv[1:])
+
+
+def cases(name, port, run, sandbox, results, image, env, mounts, options):
+    """cases.py in the network of container `name`, which serves with the boot inputs of `run`."""
     fixture = ROOT / "fixtures/wire"
-    mounts = {ROOT / "integration/sdk/cases.py": "/cases.py", fixture / "src": "/src",
+    mounts = {**mounts, ROOT / "integration/sdk/cases.py": "/cases.py", fixture / "src": "/src",
               (fixture / ".venv/bin/python").resolve().parents[1]: "/py",
               fixture / ".venv/lib/python3.13/site-packages": "/site",
               run / "boot/fixture-ca.pem": "/ca.pem", run / "peer": "/peer", sandbox / "keys/client-token": "/client-token",
@@ -140,15 +158,54 @@ def drive(up, sandbox, out, image, env):
            "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/", "--no-healthcheck", "--ulimit", "nofile=4096:4096"]
     for source, target in mounts.items():
         cmd += ["--mount", f"type=bind,source={source},target={target},readonly"]
-    cmd += ["--entrypoint", "/py/bin/python3.13", image, "-I", "-B", "/cases.py", "--port", str(ready["listener_port"]),
+    cmd += ["--entrypoint", "/py/bin/python3.13", image, "-I", "-B", "/cases.py", "--port", str(port),
             "--ca", "/ca.pem", "--trust-dir", "/peer", "--token-file", "/client-token",
-            "--operator-token-file", "/operator-token", *sys.argv[1:]]
-    with open(out / "cases.jsonl", "wb") as o, open(out / "cases.err", "wb") as e:
+            "--operator-token-file", "/operator-token", *options]
+    with open(f"{results}.jsonl", "wb") as o, open(f"{results}.err", "wb") as e:
         try:
             return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, timeout=CASES_S).returncode
         except subprocess.TimeoutExpired:
             print("cases.py did not end in time")
             return 3
+
+
+def processes(work, artifact, sandbox, out, image, env):
+    """The slow reader once more, with the VM's processes in view. The gateway shows them to nobody. So the test-only fault
+    process (integration/m2a/faults) serves here, in a VM that runs this same artifact's modules, on the store and the boot inputs
+    of the gateway that just stopped. False unless it served and stopped in order; the results of cases.py say the rest."""
+    work.mkdir()
+    run = max((sandbox / "runs").iterdir())
+    commands, name = work / "commands", f"telelem-sdk-node-{os.urandom(6).hex()}"
+    os.mkfifo(commands)
+    keep = os.open(commands, os.O_RDWR)  # so that neither side sees an end of file before "stop"
+    script = f"""exec timeout -s KILL {READY_S + CASES_S} erl -noshell -boot no_dot_erlang -config /work/scripts/runtime/sys.config \\
+  -pa /rt/lib/*/ebin -eval "{{ok,_}}=application:ensure_all_started(elixir),
+    [F,S,M,T]=[list_to_binary(A)||A<-init:get_plain_arguments()],
+    'Elixir.Code':require_file(F), 'Elixir.Telelem.Integration.FaultNode':main(S,M,T)." \\
+  -extra /work/integration/m2a/faults/node.exs /sbx "$@" """
+    sums = [hashlib.sha256(x).hexdigest() for x in ((run / "boot/manifest.json").read_bytes(), os.urandom(32))]  # no second tenant here
+    cmd = ["docker", "run", "--rm", "-i", "--pull", "never", "--log-driver", "none", "--name", name, "--network", "none", "--read-only",
+           "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/",
+           "--no-healthcheck", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--env", "HOME=/tmp",
+           "--env", "ERL_CRASH_DUMP_SECONDS=0", "--env", "ERL_INETRC=/work/scripts/route-store/inetrc",
+           "--mount", f"type=bind,source={ROOT},target=/work,readonly", "--mount", f"type=bind,source={artifact}/rt,target=/rt,readonly",
+           "--mount", f"type=bind,source={run}/boot,target=/sbx/boot,readonly", "--mount", f"type=bind,source={sandbox}/store,target=/sbx/store",
+           "--entrypoint", "/bin/bash", image, "-c", script, "node", *sums]
+    log = out / "node.jsonl"
+    with open(log, "wb") as o, open(out / "node.err", "wb") as e:
+        node = subprocess.Popen(cmd, env=env, stdin=keep, stdout=o, stderr=e, start_new_session=True)
+    try:
+        if ready := ready_line(node, log, "the fault process"):
+            cases(name, ready["port"], run, sandbox, out / "processes", image, env, {commands: "/node.in", log: "/node.out"},
+                  ["--only", "slow_reader", "--node-in", "/node.in", "--node-out", "/node.out"])
+            os.write(keep, b"stop\n")
+            node.wait(STOP_S)
+    except subprocess.TimeoutExpired:
+        print("the fault process did not stop")
+    finally:
+        os.close(keep)  # the end of its input ends it, in any state
+        node.wait()
+    return [node.returncode, (events(log) or [{}])[-1].get("event")] == [0, "stopped"]
 
 
 def lifecycle(work, artifact, identity, out, env):
