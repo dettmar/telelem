@@ -270,14 +270,14 @@ defmodule Telelem.Wire.Upstream do
 
   An upstream can send a complete answer before it has the whole request. That answer
   cannot be one to the whole request, and the close that follows would cut the rest off. So
-  the attempt then ends with `{:protocol_violation, :too_early}` and the claim `:possible`,
-  and not as a success: the `[DONE]` is not passed on.
+  with a body above 1 MiB the attempt then ends with `{:protocol_violation, :too_early}` and
+  the claim `:possible`, and not as a success: the `[DONE]` is not passed on.
 
-    * This is asked for a request with a share, and for any other one that was not all taken
-      by the kernel at once. Directly after the write the attempt notes how much the
-      connection was given to send so far (`BodyBudget.sent/1`), and `BodyBudget.arrived?/2`
-      says whether all of that is acknowledged. It asks every 20 ms and with each delivery
-      until the answer is yes, and a last time before the success.
+    * This is asked only for a request with a share (`share:`). Directly after the write the
+      attempt notes how much the connection was given to send so far (`BodyBudget.sent/1`),
+      and `BodyBudget.arrived?/2` says whether all of that is acknowledged. It asks every
+      20 ms and with each delivery until the answer is yes, and a last time before the
+      success.
     * Only an acknowledgement is a yes. No answer, a reset, or a count that cannot be read is
       none, and without one there is no success.
     * After a yes it does not ask again. An acknowledgement cannot be taken back, and once
@@ -290,8 +290,9 @@ defmodule Telelem.Wire.Upstream do
       sends its whole answer and closes in one burst, within about 20 ms after the end of the
       request.
     * Every other end stays what it was: a 413 or 429 that comes early is passed on.
-    * A small request that the kernel took at once is not asked about. The kernel sends the
-      rest of it after an ordinary close too.
+    * A body up to 1 MiB is not asked about, so an early whole answer to it is a success. What
+      is still queued in this VM then is given up at the close ("Sending the request"). What
+      the kernel has taken is still sent after that close.
 
   ## Long routes (`long: true`, D-062)
 
@@ -1127,7 +1128,7 @@ defmodule Telelem.Wire.Upstream do
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
         by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
-        ask? = s.share != nil or sending?
+        ask? = s.share != nil
         if ask?, do: Process.send_after(self(), @look, @look_ms)
         loop(%{s | send_by: by, sent: if(ask?, do: BodyBudget.sent(s.sock))})
 

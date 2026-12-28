@@ -396,6 +396,29 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
+  for {name, bytes} <- [{"256 KiB", div(@mib, 4)}, {"1 MiB", @mib}] do
+    test "#{name}, and an upstream that has it all, answers and closes at once: always a success",
+         ctx do
+      g = gateway!(ctx, a: {:reads_all, IO.iodata_to_binary(whole())})
+      looks = looks!()
+
+      ends =
+        for _ <- 1..200 do
+          body = body(unquote(bytes))
+          raw = chat!(g, body)
+          assert_receive {:had, ^body}, @t
+          {status(raw), raw =~ "[DONE]", outcome!(g, raw)}
+        end
+
+      assert Enum.frequencies(ends) == %{{200, true, "done"} => 200}
+      refute_received {:had, _}
+      # Else this tests nothing: the kernel must not have taken all of them at once.
+      assert queued(looks) > 0
+      empty!(g)
+      stopped!(g)
+    end
+  end
+
   test "after a refused connect: the backup gets the body, once", ctx do
     g = gateway!(ctx, a: :refusing)
     script(g, [@head, chunk(event("one")), :hold])
@@ -718,6 +741,27 @@ defmodule RouteStore.LargeBodiesTest do
     _, _ -> 0
   end
 
+  # Traces what every new process, so each attempt too, is told when it looks at its send queue.
+  defp looks! do
+    session = :trace.session_create(:looks, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    returns = [{:_, [], [{:return_trace}]}]
+    1 = :trace.function(session, {:ssl, :getstat, 2}, returns, [:global])
+    _ = :trace.process(session, :new_processes, true, [:call])
+    session
+  end
+
+  # How many processes found a part of their request still queued.
+  defp queued(session) do
+    ref = :trace.delivered(session, :all)
+    assert_receive {:trace_delivered, :all, ^ref}, @t
+    {:messages, ms} = Process.info(self(), :messages)
+
+    for({:trace, pid, :return_from, _, {:ok, [send_pend: n]}} when n > 0 <- ms, do: pid)
+    |> Enum.uniq()
+    |> length()
+  end
+
   # ── what the upstreams saw ──────────────────────────────────────────────
 
   defp once! do
@@ -744,7 +788,7 @@ defmodule RouteStore.LargeBodiesTest do
   defp whole, do: [@head, chunk(all("answer")), @last]
 
   # Options: `deadline_ms`, `body_ms`, `limit` of the budget, and for a lane `:refusing`,
-  # `:deaf` or `{:answers_unread, bytes}`.
+  # `:deaf`, `{:reads_all, bytes}` or `{:answers_unread, bytes}`.
   defp gateway!(%{tmp_dir: dir}, opts \\ []) do
     dir = Path.join(dir, "#{System.unique_integer([:positive])}")
     pki = pki()
@@ -864,8 +908,16 @@ defmodule RouteStore.LargeBodiesTest do
   # Completes each handshake and reads nothing after it; sends `bytes` all the same.
   defp unread_port(pki, does) do
     test = self()
-    opts = [ip: {127, 0, 0, 1}, mode: :binary, active: false, log_level: :none, recbuf: 4096]
-    {:ok, l} = :ssl.listen(0, opts ++ Keyword.take(pki.server, [:cert, :key]))
+    opts = [ip: {127, 0, 0, 1}, mode: :binary, active: false, log_level: :none]
+
+    # TCP_MAXSEG: segments as on an ordinary network. With those of loopback, the gateway's
+    # kernel takes a body of 1 MiB at once.
+    size =
+      if match?({:reads_all, _}, does),
+        do: {:raw, 6, 2, <<1460::native-32>>},
+        else: {:recbuf, 4096}
+
+    {:ok, l} = :ssl.listen(0, [size | opts] ++ Keyword.take(pki.server, [:cert, :key]))
     {:ok, {_, port}} = :ssl.sockname(l)
     pid = spawn(fn -> unread(l, test, does) end)
 
@@ -875,6 +927,17 @@ defmodule RouteStore.LargeBodiesTest do
     end)
 
     port
+  end
+
+  # Reads all of each request, then answers and closes in one burst.
+  defp unread(l, test, {:reads_all, bytes} = does) do
+    with {:ok, t} <- :ssl.transport_accept(l), {:ok, s} <- :ssl.handshake(t, 5_000) do
+      body = request_body(s, "")
+      :ok = :ssl.send(s, bytes)
+      :ssl.close(s)
+      send(test, {:had, body})
+      unread(l, test, does)
+    end
   end
 
   # Its kernel takes the whole body, and it reads that only `ms` after its answer.
@@ -920,6 +983,18 @@ defmodule RouteStore.LargeBodiesTest do
       send(test, :unread_connection)
       with {:answers_unread, bytes} <- does, do: :ok = :ssl.send(s, bytes)
       unread(l, test, does)
+    end
+  end
+
+  defp request_body(s, got) do
+    with [head, body] <- String.split(got, "\r\n\r\n", parts: 2),
+         [_, length] = Regex.run(~r/content-length: (\d+)/i, head),
+         true <- byte_size(body) >= String.to_integer(length) do
+      body
+    else
+      _ ->
+        {:ok, data} = :ssl.recv(s, 0, 5_000)
+        request_body(s, got <> data)
     end
   end
 
