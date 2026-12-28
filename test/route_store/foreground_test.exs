@@ -53,6 +53,7 @@ defmodule RouteStore.ForegroundTest do
       receipts: self(),
       holder: self(),
       switch: self(),
+      bodies: self(),
       tree: :fake_pins,
       http: :fake_http,
       monitors: mons

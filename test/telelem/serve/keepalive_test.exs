@@ -393,7 +393,7 @@ defmodule Telelem.Serve.KeepaliveTest do
   defp start(ctx, limits \\ []) do
     test = self()
 
-    runner = fn _cfg, script, read, writer, _opts ->
+    runner = fn _cfg, script, {_, read}, writer, _opts ->
       id = "rid-#{System.unique_integer([:positive])}"
       send(test, {:run, self(), script, id})
       script(script, id, read, writer, test)
