@@ -377,6 +377,33 @@ defmodule Telelem.Serve.FallbackTest do
     :ok = :sys.resume(ctx.pins.guards)
   end
 
+  test "a backup that dies with its GO, before it attached, ends the request at once: one launch, nothing sent",
+       ctx do
+    c = opened!(ctx, [])
+    guards = ctx.pins.guards
+    # The requester is stopped while the guard starts the owner, so that the owner can be too.
+    :ok = :sys.suspend(guards)
+    send(c.r, :serve)
+    await_mail!(guards, &match?({:"$gen_call", _, {:start_child, _}}, &1))
+    true = :erlang.suspend_process(c.r)
+    :ok = :sys.resume(guards)
+    await_mail!(c.r, &match?({:telelem_owner_guard, _, :watching, _, _}, &1))
+    {:messages, ms} = Process.info(c.r, :messages)
+    [owner] = for {:telelem_owner_guard, _, :watching, _, o} <- ms, do: o
+    true = :erlang.suspend_process(owner)
+    true = :erlang.resume_process(c.r)
+    await_mail!(owner, &match?({:telelem_owner_go, _, _}, &1))
+    Process.exit(owner, :kill)
+
+    assert_receive {:result, r, {:no_write, why, ev, _}}, @t
+    assert r == c.r and why == {:outcome, {:failed, :no_winner}}
+    assert %{sends: 0, exposure: :none, cancel: :not_submitted} = ev
+    assert [:ingress, :connect_refused, :terminal] = kinds!(ctx, c.handle.request_id)
+    refusal_reported!(c)
+    # The primary's launch and the backup's.
+    assert calls(c.tr, c.r) == [{OwnerGuard, :start}, {OwnerGuard, :start}]
+  end
+
   test "a fallback for a handle with no prepared backup launches nothing", ctx do
     c = opened!(ctx, [], &%{&1 | backup: nil})
     send(c.r, :serve)

@@ -622,8 +622,21 @@ defmodule Telelem.Handoff do
   reaches the requester as the usual `{:telelem_handoff, h, msg}` messages.
   Never retries, kills or waits.
   """
-  def submit_cancel(h, reason) when is_pid(h) do
-    req = :gen_server.send_request(h, {:cancel, reason})
+  def submit_cancel(h, reason) when is_pid(h), do: submit(h, {:cancel, reason})
+
+  @doc """
+  The process launched as `id` is gone. Submits `cleaned(h, id, :none)` **without
+  waiting**, exactly as `submit_cancel/2` submits its request.
+
+  It closes `id` only if nothing ever attached as `id`: nobody else would report that end,
+  and the request would wait for its deadline. For an attempt that did attach, the
+  coordinator's own monitor decides, and this changes nothing (`{:error, :not_owner}` or
+  `{:error, :duplicate}`, discarded).
+  """
+  def submit_unattached(h, id) when is_pid(h), do: submit(h, {:cleaned, id, :none})
+
+  defp submit(h, msg) do
+    req = :gen_server.send_request(h, msg)
     _ = :gen_server.receive_response(req, 0)
     :submitted
   end

@@ -172,9 +172,9 @@ defmodule Telelem.Serve.Requester do
 
   ## Mailbox discipline
 
-  `serve/3` monitors `h` itself (its own monitor ref) and receives only
-  `{:telelem_handoff, ^h, msg}` for the shapes below and that exact
-  monitor's `:DOWN`. Everything else stays queued and untouched: Plug's
+  `serve/3` monitors `h` itself and the owner launched last (its own monitor
+  refs) and receives only `{:telelem_handoff, ^h, msg}` for the shapes below and
+  those exact monitors' `:DOWN`. Everything else stays queued and untouched: Plug's
   sent sentinel, OwnerGuard witness and guard reports, owner
   `{:telelem_wire, ...}` messages (but one, next), other coordinators'
   messages, and `h`'s own `{:closed, _}` (never awaited). On return its
@@ -194,6 +194,14 @@ defmodule Telelem.Serve.Requester do
   refused, there is no such error, and the backup's end counts as above. In both cases the requester waits at most `observe_ms`, not beyond the stream
   bound below, and no longer than the owner lives. Nothing is sent, launched or
   retried for it, and the outcome stands whatever it says.
+
+  **An owner that never attached.** The coordinator watches an attempt only from its
+  attach on. An owner that is gone before that, killed or because it ran only after its
+  activation limit, has told nobody, and the request would wait for `D`. So on the
+  owner's `:DOWN` the requester submits one `Handoff.submit_unattached/2`, without
+  waiting. If nothing had attached, that ends the request (`{:failed, :no_winner}`), with
+  proof that this attempt sent nothing; no backup is opened for it. Else it changes
+  nothing, and the outcome comes from the coordinator as always.
 
   ## The switch's ticket
 
@@ -473,6 +481,9 @@ defmodule Telelem.Serve.Requester do
       # The prepared backup until its one launch, then its owner.
       backup: handle.backup,
       backup_owner: nil,
+      # The attempt launched last, and the monitor on its owner.
+      attempt: :primary,
+      omon: nil,
       # Whether the coordinator opened the backup.
       opened: false,
       # The attempts that had a send permission, once that is known.
@@ -509,13 +520,24 @@ defmodule Telelem.Serve.Requester do
     }
 
     try do
-      stream(s)
+      watch(s, owner)
     after
       Process.demonitor(mon, [:flush])
     end
   end
 
-  defp stream(%{h: h, mon: mon} = s) do
+  # See "An owner that never attached" in the moduledoc.
+  defp watch(s, owner) do
+    omon = Process.monitor(owner)
+
+    try do
+      stream(%{s | omon: omon})
+    after
+      Process.demonitor(omon, [:flush])
+    end
+  end
+
+  defp stream(%{h: h, mon: mon, omon: omon} = s) do
     receive do
       {@tag, ^h, {:fallback, :backup}} ->
         fallback(s)
@@ -536,6 +558,10 @@ defmodule Telelem.Serve.Requester do
 
       {:DOWN, ^mon, :process, _, _} ->
         ended(s, :handoff_down)
+
+      {:DOWN, ^omon, :process, _, _} ->
+        :submitted = Handoff.submit_unattached(h, s.attempt)
+        stream(s)
     after
       wait(s.bound) ->
         # A clamped or early wake-up before the absolute bound waits again.
@@ -617,7 +643,7 @@ defmodule Telelem.Serve.Requester do
 
     with nil <- settled(s),
          {:ok, owner} <- launch_backup(backup) do
-      stream(%{s | backup_owner: owner})
+      watch(%{s | backup_owner: owner, attempt: :backup}, owner)
     else
       {:error, why} -> settled(s) || launch_failed(s, why)
       disposition -> disposition
