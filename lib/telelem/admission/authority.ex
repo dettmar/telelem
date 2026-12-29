@@ -27,7 +27,8 @@ defmodule Telelem.Admission.Authority do
   `:dispatched` grants. Those keep their slot and encumbrance until the
   owner's `:DOWN` (→ `:unresolved`), then until `reconcile/3`. A live direct
   owner of fenced dispatched work therefore holds its slot for as long as it
-  lives. The `:DOWN` of an owner that is already gone arrives immediately.
+  lives. The `:DOWN` of an owner that is already gone arrives right after the
+  start, but not always before the first requests.
 
   Tokens are `{instance_id, incarnation, seq}`. A token from an earlier
   incarnation gets `{:error, :stale_incarnation}`, and one from another
@@ -249,8 +250,10 @@ defmodule Telelem.Admission.Authority do
       coverage: nil
     }
 
-    # Re-monitor fenced live owners. A dead owner's :DOWN is queued now, so it
-    # is handled before any request that can reach this new pid.
+    # Re-monitor the owners of held grants. Even the :DOWN of an owner that is
+    # already dead may come after the first requests to this new pid: the VM may
+    # send the monitor only once this process waits. Until then its grant keeps
+    # its slot, and its old token is refused like any other.
     state =
       Enum.reduce(Ledger.live_owners(ledger), state, fn {owner, gid}, s ->
         track(s, owner, gid)

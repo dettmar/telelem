@@ -122,6 +122,28 @@ defmodule Telelem.HandoffScheduleTest do
     end
   end
 
+  # The successor's first snapshot is from before it handled the attempt's death.
+  # The properties reach this only by a rare race; here it is certain, because the
+  # attempt still lives at that snapshot.
+  test "the successor may handle an owner's death after its first snapshot" do
+    c = start!(false)
+
+    try do
+      c = bring_to(c, :primary, :committed)
+      :ok = :sys.suspend(c.h)
+      c = kill(c, :authority)
+      successor = successor(c)
+      first = Authority.snapshot(successor)
+      assert [%{state: :dispatched}] = Map.values(first.grants)
+
+      c = kill(c, :primary)
+      assert {snap, true} = after_deaths(c, successor, first)
+      assert [%{state: :unresolved}] = Map.values(snap.grants)
+    after
+      stop!(c)
+    end
+  end
+
   for offset <- 0..2 do
     @tag timeout: 600_000
     property "no generated event order breaks a rule (seed + #{offset})" do
@@ -919,21 +941,51 @@ defmodule Telelem.HandoffScheduleTest do
   # the first incarnation, none is reserved, and none can act any more.
   defp ledger(c) do
     if :authority in c.dead do
-      tag = c.inst_tag
-      assert_receive {:telelem_admission, ^tag, {:authority_up, successor, 2}}, @wait
-      snap = Authority.snapshot(successor)
+      successor = successor(c)
+      first = Authority.snapshot(successor)
 
-      ok? =
-        Enum.all?(snap.grants, fn {{_, incarnation, _} = gid, grant} ->
+      refused? =
+        Enum.all?(first.grants, fn {{_, incarnation, _} = gid, grant} ->
           incarnation == 1 and grant.state != :reserved and
             Authority.authorize(successor, gid) == {:error, :stale_incarnation} and
             Authority.cancel(successor, gid) == {:error, :stale_incarnation}
         end)
 
-      {snap, ok? and Authority.snapshot(successor).grants == snap.grants}
+      {snap, held?} = after_deaths(c, successor, first)
+      {snap, refused? and held?}
     else
       {Authority.snapshot(c.pids.authority), true}
     end
+  end
+
+  defp successor(c) do
+    tag = c.inst_tag
+    assert_receive {:telelem_admission, ^tag, {:authority_up, successor, 2}}, @wait
+    successor
+  end
+
+  # The ledger once the successor has handled the death of every killed owner,
+  # and whether nothing else changed since `first`. A dispatched grant of a dead
+  # owner must become unresolved, but `first` may be from before that: the
+  # successor can answer requests before it has the :DOWN, whether the owner died
+  # before it started (the VM may send its monitor late) or after (an exiting
+  # process sends its :DOWNs one by one, and the test's may come first).
+  defp after_deaths(c, successor, first) do
+    dead = for who <- c.dead, do: c.pids[who]
+    to_free? = &(&1.state == :dispatched and &1.owner in dead)
+
+    until!(
+      fn -> not Enum.any?(Map.values(Authority.snapshot(successor).grants), to_free?) end,
+      "the successor to free the slot of a dead owner"
+    )
+
+    expected =
+      Map.new(first.grants, fn {gid, g} ->
+        {gid, if(to_free?.(g), do: %{g | state: :unresolved}, else: g)}
+      end)
+
+    snap = Authority.snapshot(successor)
+    {snap, snap.grants == expected}
   end
 
   # What was sent after mark `i` was handled; nothing if it never was.
