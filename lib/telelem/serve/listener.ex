@@ -28,7 +28,7 @@ defmodule Telelem.Serve.Listener do
        second start in the same VM is refused here;
     2. spawns the fence, then starts the SNI holder with the certificate and key;
     3. starts Bandit with `options/2`: `ListenerSpec.options/0` unchanged plus the plug,
-       `127.0.0.1`, the port, `OneShotSSL` and the SNI callback. No credential is in the
+       `127.0.0.1`, the port, `OneShotSSL` and `tls_options/0`. No credential is in the
        options. `OneShotSSL.listen/2`, in the listener process, claims the permit and runs
        the final check right before the delegated listen;
     4. monitors the process that owns the listen socket (Thousand Island's `:listener`
@@ -61,6 +61,7 @@ defmodule Telelem.Serve.Listener do
 
   alias Telelem.Serve.{ListenerSpec, OneShotSSL}
   alias Telelem.Serve.OneShotSSL.Permit
+  alias Telelem.Wire.Limits
   alias __MODULE__.SNI
 
   @enforce_keys [:server, :socket_owner, :holder, :fence, :port, :monitors]
@@ -198,10 +199,13 @@ defmodule Telelem.Serve.Listener do
   end
 
   @doc """
-  The listener's TLS `transport_options`: only the SNI callback, as an external function
-  with no captured environment. No certificate, key or other credential material.
+  The listener's TLS `transport_options`: the SNI callback, as an external function
+  with no captured environment, and the kernel's send buffer for each client,
+  `downstream_sndbuf` of `Telelem.Wire.Limits`. Accepted connections inherit it; without
+  it Linux lets it grow to megabytes for a client that does not read. No certificate, key
+  or other credential material.
   """
-  def tls_options, do: [sni_fun: &SNI.sni/1]
+  def tls_options, do: [sni_fun: &SNI.sni/1, sndbuf: %Limits{}.downstream_sndbuf]
 
   @doc "The bounded stop: the listener, then the holder, not the fence; see the module doc."
   @spec stop(t()) :: :ok | :error

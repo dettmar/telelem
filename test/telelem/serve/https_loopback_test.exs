@@ -36,8 +36,8 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
   Credentials come only from the child's SNI callback (see the child's
   moduledoc). Checked here: the configured TLS options are exactly one
-  external `sni_fun` with no captured environment and no credential option,
-  also after `Plug.SSL.configure/1`; a successful handshake sends SNI
+  external `sni_fun` with no captured environment and the send buffer, with no credential
+  option, also after `Plug.SSL.configure/1`; a successful handshake sends SNI
   `localhost`; a ClientHello without SNI is refused (`illegal_parameter` on
   the pinned `ssl`, see that test) and any other name gets
   `unrecognized_name`. Handshake failures are compared as fixed
@@ -234,9 +234,9 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
     end)
   end
 
-  test "credential options: only an external sni_fun with no environment, no inline or default credentials" do
+  test "TLS options: an external sni_fun with no environment and a send buffer, no inline or default credentials" do
     tls = Child.tls_options()
-    assert [sni_fun: fun] = tls
+    assert [sni_fun: fun, sndbuf: 65_536] = tls
     assert fun == (&Listener.SNI.sni/1)
     assert Function.info(fun, :type) == {:type, :external}
     assert Function.info(fun, :env) == {:env, []}
@@ -255,6 +255,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
              Plug.SSL.configure(tls ++ top ++ [alpn_preferred_protocols: ["http/1.1"]])
 
     assert Keyword.get_values(configured, :sni_fun) == [fun]
+    assert Keyword.get_values(configured, :sndbuf) == [65_536]
     assert Enum.filter(Keyword.keys(configured), &(&1 in @credential_keys)) == []
 
     # This VM never starts the holder: every name is unrecognized, at once.

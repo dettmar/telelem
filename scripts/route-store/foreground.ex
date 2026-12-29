@@ -10,9 +10,10 @@
 # init calls main/1 after the boot script; main/1 spawns the runner and returns, so init
 # can finish booting. The runner waits (bounded) for init's {started, started}, swaps
 # OTP's SIGTERM handler, and then runs sequence/1 (below) on the real VM. It changes no
-# Logger, telemetry or application state. It starts one serving composition (step 13.0)
-# and owns its pids. With a v1 boot manifest it opens no listener. Only a valid v2 or v3
-# boot directory makes it open one, on 127.0.0.1, for a synthetic rehearsal (below).
+# Logger or telemetry state, and one application setting: how far OTP `ssl` reads ahead
+# (Composition, step 1). It starts one serving composition (step 13.0) and owns its pids.
+# With a v1 boot manifest it opens no listener. Only a valid v2 or v3 boot directory makes
+# it open one, on 127.0.0.1, for a synthetic rehearsal (below).
 # Everything said of v2 below holds for v3 too, except where v3 is named: v3 is v2 plus an
 # operator token and the route operations ("Manifest version").
 #
@@ -329,9 +330,11 @@ defmodule RouteStore.Foreground.Composition do
   #                                   @operator_permissions only (:route_read and
   #                                   :route_write). Equal digests are a failure.
   #      Any other choice is a failure. Nothing here logs a credential;
-  #   1. a spool-free Telelem.Instance (authority_spool: :none_sandbox_rehearsal, no
-  #      spool_dir, no worker is ever started) that may restart its authority up to
-  #      @authority_restarts times within @authority_restart_s seconds;
+  #   1. Telelem.Wire.Upstream.limit_read_ahead/0, a setting of the whole VM that only
+  #      later TLS connections take up: so here, before the listener and any upstream
+  #      connection. Then a spool-free Telelem.Instance (authority_spool:
+  #      :none_sandbox_rehearsal, no spool_dir, no worker is ever started) that may restart
+  #      its authority up to @authority_restarts times within @authority_restart_s seconds;
   #   2. that instance's handle (two calls, 5000 ms each);
   #   3. a bounded Telelem.Receipts.Store (mode :sandbox, @receipt_limits);
   #   4. a Telelem.Wire.Holder under its own supervisor (Holder.start_supervisor/1), which
@@ -411,7 +414,7 @@ defmodule RouteStore.Foreground.Composition do
   alias Telelem.Sandbox.Bindings
   alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
-  alias Telelem.Wire.{BodyBudget, Holder, Limits}
+  alias Telelem.Wire.{BodyBudget, Holder, Limits, Upstream}
 
   # No Inspect override: the only non-pid field, http, is a Telelem.Serve.HTTP.Opts,
   # whose own Inspect shows only the path. It holds no TLS material.
@@ -553,6 +556,7 @@ defmodule RouteStore.Foreground.Composition do
   # b_auth: {bindings, authentication callback, HTTP options for the route operations};
   # the first two only for Ingress.config/1.
   defp started(store, tenant, route, b_auth, starters) do
+    :ok = Upstream.limit_read_ahead()
     old = Process.flag(:trap_exit, true)
     result = steps(store, tenant, route, b_auth, starters, %{pids: [], monitors: %{}})
     acc = elem(result, tuple_size(result) - 1)

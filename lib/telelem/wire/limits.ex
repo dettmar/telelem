@@ -46,6 +46,28 @@ defmodule Telelem.Wire.Limits do
   With the defaults: 131,072 + `D`, and 69,632. `D` is not under the gateway's
   control (above). The copy made for one write comes on top, as before.
 
+  These two are not all that a stream holds. OTP `ssl` reads ahead of the attempt (next
+  section), and that is on top. So are kernel socket buffers, and memory that the
+  stream's processes have finished with and not yet collected: a process that waits
+  does not collect. Neither of the last two has a bound here.
+
+  ## Read ahead by TLS
+
+  The attempt's `active: n` limits what `ssl` hands over, not what it reads. `ssl` takes
+  data from the network in rounds of a fixed number of reads, and looks only between two
+  rounds whether anyone wants more. So once the attempt has stopped asking, as it does for
+  a client that has stopped reading, the upstream's TLS process still takes up to one
+  round and keeps it decrypted:
+
+    * at most `tls_reads/0` reads, 16. `Telelem.Wire.Upstream.limit_read_ahead/0` sets
+      that, for every TLS connection of the VM; OTP's own number is 100;
+    * a read is what the kernel has at that moment, so no more than `R`. That makes at
+      most 512 KiB for each stream. Most reads we saw were of 16 KiB or less, the
+      largest of 24 KiB, so expect 256 KiB or less. With 100 reads the same sums are
+      3.1 and 1.6 MiB, and 1.16 MiB were measured.
+
+  How much of it a stopped stream really holds depends on where in its round it stopped.
+
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).
   Nothing is dropped silently and the stream never resumes.
@@ -62,10 +84,20 @@ defmodule Telelem.Wire.Limits do
 
   Only output counts for the last two (the same module, "Long routes").
 
+  ## Socket buffers
+
   Kernel socket buffers are separate and not counted here; `upstream_recbuf`
   and `downstream_sndbuf` only pin the gateway's side of them (Linux doubles
-  the value it is given). The client's receive buffer and the fixture's send
+  the value it is given). The first is set on each upstream connection, the second on
+  the listen socket (`Telelem.Serve.Listener.tls_options/0`), from which accepted
+  connections inherit it. The client's receive buffer and the upstream's send
   buffer are outside the gateway's control.
+
+  `upstream_read_buffer` bounds nothing while a stream runs. It is the inet driver's own
+  `buffer`, the most that one read can return, and it holds only until the connection is
+  up: Mint then raises `buffer` to the largest of itself, the socket's receive buffer and
+  its send buffer, which the kernel often makes megabytes. What limits a read in practice
+  is `upstream_recbuf`.
   """
 
   @enforce_keys []
@@ -94,6 +126,13 @@ defmodule Telelem.Wire.Limits do
   attempt starts with this much credit more than `window`.
   """
   def credit_portion, do: 4_096
+
+  @doc """
+  After how many network reads OTP `ssl` looks whether anyone wants more ("Read ahead by
+  TLS"). Not a field: it holds for the whole VM and not for one request. Fewer saved no
+  more memory when measured, and every round has a cost of its own for the TLS process.
+  """
+  def tls_reads, do: 16
 
   @doc "Validates the relations between limits. Raises on an inconsistent budget."
   @spec new(keyword()) :: t()

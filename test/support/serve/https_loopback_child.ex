@@ -990,7 +990,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
     end
   end
 
-  @doc "The production listener owner's TLS options: only its external `sni_fun`."
+  @doc "The production listener owner's TLS options: its external `sni_fun` and a send buffer."
   def tls_options, do: Listener.tls_options()
 
   defp start_holder(server) do
