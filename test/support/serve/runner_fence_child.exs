@@ -6,7 +6,7 @@
 # so this OS process holds the real store lock. A spawned runner process takes the entry's
 # own RouteStore.Foreground.sequence/1 and publish/2 over a real FileStore, as for a
 # v2 boot manifest, with the entry's own bind step, rehearsal_bind/5: the real
-# Telelem.Serve.Listener.start/4 on 127.0.0.1 port 0. Constant here: every check that needs
+# Telelem.Serve.Listener.start/5 on 127.0.0.1 port 0. Constant here: every check that needs
 # the artifact or its container (the network check included), the boot inputs, the in-VM
 # lock check (the test probes the lock from outside), the composition (an empty one) and
 # the plug's primary configuration (inert). The final check is Diagnostics.check/0. The

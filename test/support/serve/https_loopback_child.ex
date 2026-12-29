@@ -221,7 +221,7 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   ## Production owner modes (owned tests only)
 
   `main(:owned)` and `main(:owned_refused)` run the prelude without its
-  holder and `arm/1`, then `Telelem.Serve.Listener.start/4` itself (which does
+  holder and `arm/1`, then `Telelem.Serve.Listener.start/5` itself (which does
   both) with the generated leaf as material, the inert `HTTP` plug and port 0.
   The calling process does not trap exits, so a remaining link would end it.
   The injected final check reports its process and the permit, then runs

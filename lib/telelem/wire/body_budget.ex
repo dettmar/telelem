@@ -226,7 +226,7 @@ defmodule Telelem.Wire.BodyBudget do
   Whether the other side's TCP has acknowledged the first `sent` bytes of this connection
   (`sent/1`, asked directly after a request was written). It says nothing about whether the
   other side's program has read them. If so, the socket also closes in the ordinary way
-  again (`sending/2` changed that).
+  again (`sending/3` changed that).
 
   `false` also if the connection is reset or closed by now, or if the kernel does not say:
   then nobody can tell. That takes nothing back from an earlier `true`.
