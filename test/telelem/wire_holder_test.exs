@@ -483,8 +483,8 @@ defmodule Telelem.WireHolderTest do
     assert Holder.take(c.holder, c.key, 1_000) == :none
   end
 
-  test "options: only smaller limits, and a closed :reuse interface", ctx do
-    for bad <- [[max_idle: 129], [idle_ms: 0], [max_uses: 1.0], [other: 1]] do
+  test "options: only limits up to the largest, and a closed :reuse interface", ctx do
+    for bad <- [[max_idle: 16_385], [max_idle: 0], [idle_ms: 0], [max_uses: 1.0], [other: 1]] do
       assert_raise ArgumentError, ~r/^Holder: /, fn -> Holder.start_link(bad) end
     end
 

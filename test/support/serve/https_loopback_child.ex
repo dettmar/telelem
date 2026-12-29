@@ -478,7 +478,8 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
       Diagnostics.check()
     end
 
-    Listener.start(material, {HTTP, [primary: inert_config(), path: @path]}, 0, check)
+    plug = {HTTP, [primary: inert_config(), path: @path]}
+    Listener.start(material, plug, 0, connections(), check)
   end
 
   defp owned_checked(server) do
@@ -877,10 +878,14 @@ defmodule Telelem.Test.Serve.HTTPSLoopbackChild do
   def bandit_options(plug_init, tls), do: bandit_options(plug_init, tls, [], 0)
 
   @doc false
+  # The policy's one input: the most client connections at once.
+  def connections, do: 512
+
+  @doc false
   # As `bandit_options/2`, plus `ti_extra` added to `thousand_island_options`
   # and the given port (the permit modes; see the moduledoc).
   def bandit_options(plug_init, tls, ti_extra, port) do
-    policy = ListenerSpec.options()
+    policy = ListenerSpec.options(connections())
     ti = Keyword.fetch!(policy, :thousand_island_options)
     runnable = [plug: {HTTP, plug_init}, ip: {127, 0, 0, 1}, port: port]
 

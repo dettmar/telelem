@@ -2,8 +2,9 @@
 # launcher and not the artifact entry. README.md has the commands and the limits.
 #
 # It takes a staged boot directory through the foreground's own parts, in the entry's order:
-# BootCheck.inputs_with_auth/1, FileStore.start/1, Composition.start/1 and rehearsal_bind/4
-# (the real TLS listener). It differs from the entry in four ways:
+# BootCheck.inputs_with_auth/1, FileStore.start/1, Composition.start/1 and rehearsal_bind/5
+# (the real TLS listener). It differs from the entry in five ways:
+#   * its limits are those of a made-up box with 128 slots, not of this machine;
 #   * this command loop replaces the foreground loop;
 #   * one receipt reader of a second tenant is accepted besides the manifest's own tokens;
 #   * the final check is Diagnostics.check/0 (this VM is not started as the artifact is);
@@ -34,7 +35,7 @@ defmodule Telelem.Integration.FaultNode do
   alias Telelem.Instance
   alias Telelem.Ops.FileStore
   alias Telelem.Receipts.{Producer, Writer}
-  alias Telelem.Serve.{Bearer, Diagnostics, Listener, LoggerContainment}
+  alias Telelem.Serve.{Bearer, Diagnostics, Listener, LoggerContainment, Sizing}
   alias Telelem.Wire.Holder
 
   @tenant "local"
@@ -83,13 +84,18 @@ defmodule Telelem.Integration.FaultNode do
         route_id: @route
       )
 
+    # A made-up box whose open files allow 128 slots.
+    box = %{memory: 6 * 1024 ** 3, memory_from: :cgroup, in_use: 0, cpus: 1}
+    {:ok, limits} = Sizing.derive(Map.put(box, :open_files, Sizing.files(128)))
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-    {:ok, comp} = Composition.start(spec)
+    {:ok, comp} = Composition.start(Map.put(spec, :limits, limits))
     http = with_second_tenant(comp.http, second_sha256)
 
     :ok = Diagnostics.check()
     cell = Admission.new()
-    {:ok, listener} = Foreground.rehearsal_bind(material, http, cell, &Diagnostics.check/0)
+    check = &Diagnostics.check/0
+    n = limits.connections
+    {:ok, listener} = Foreground.rehearsal_bind(material, http, n, cell, check)
     :ok = Admission.open(cell)
     line(%{event: "ready", port: listener.port})
 

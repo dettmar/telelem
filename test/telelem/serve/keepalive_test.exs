@@ -402,7 +402,7 @@ defmodule Telelem.Serve.KeepaliveTest do
     http = %Opts{primary: nil, path: @path, requester: [], max_body: 4_096}
 
     options =
-      ListenerSpec.options()
+      ListenerSpec.options(512)
       |> Keyword.update!(:thousand_island_options, fn policy ->
         policy |> Keyword.merge(limits) |> Keyword.put(:transport_options, ctx.tls)
       end)

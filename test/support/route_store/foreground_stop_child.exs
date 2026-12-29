@@ -282,7 +282,7 @@ defmodule RouteStore.ForegroundStopChild do
   # The ctx holds a started composition over exactly the opened store.
   defp composed(%{comp: %Composition{} = c, pid: store}, step) do
     pins = Map.values(c.monitors)
-    check(length(pins) == 5 and Enum.all?(pins, &Process.alive?/1), step <> "_comp_alive")
+    check(length(pins) == 6 and Enum.all?(pins, &Process.alive?/1), step <> "_comp_alive")
     check(c.http.primary.ingress.context.store == {FileStore, store}, step <> "_comp_store")
     check(Process.info(self(), :trap_exit) == {:trap_exit, false}, step <> "_trap_exit")
     {:links, links} = Process.info(self(), :links)
@@ -367,6 +367,7 @@ defmodule RouteStore.ForegroundStopChild do
       trusted_dir: ok,
       lock: fn -> {:ok, %{fd: 9, dev: 1, ino: 1}} end,
       boot: fn -> {:ok, %{}, :no_material, b, :deny_all} end,
+      limits: fn -> {:ok, Telelem.Test.Serve.Box.limits()} end,
       pending_stop: &F.pending_stop/0,
       pending_down: &F.pending_down?/2,
       alive: &Process.alive?/1,

@@ -3,7 +3,7 @@
 #
 # It takes a staged boot directory through the foreground's own parts, in the entry's
 # order, with nothing replaced: BootCheck.inputs_with_auth/1, FileStore.start/1 on the
-# provisioned store, Composition.start/1 and rehearsal_bind/4 (the real TLS listener). So
+# provisioned store, Composition.start/1 and rehearsal_bind/5 (the real TLS listener). So
 # the manifest's version alone decides whom the listener admits and whether it has the
 # route operations. As in first_request_child.exs, the final check is Diagnostics.check/0
 # (this VM is not the artifact) and this VM opens the admission itself, before "ready".
@@ -70,12 +70,15 @@ defmodule Telelem.Test.Serve.OpsRequestChild do
         route_id: @route
       )
 
+    limits = Telelem.Test.Serve.Box.limits()
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-    {:ok, comp} = Composition.start(spec)
+    {:ok, comp} = Composition.start(Map.put(spec, :limits, limits))
 
     :ok = Diagnostics.check()
     cell = Admission.new()
-    {:ok, listener} = Foreground.rehearsal_bind(material, comp.http, cell, &Diagnostics.check/0)
+    check = &Diagnostics.check/0
+    n = limits.connections
+    {:ok, listener} = Foreground.rehearsal_bind(material, comp.http, n, cell, check)
     :ok = Admission.open(cell)
     line("ready #{listener.port}")
 

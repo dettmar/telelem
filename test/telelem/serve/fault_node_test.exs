@@ -38,6 +38,7 @@ defmodule Telelem.Serve.FaultNodeTest do
 
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
+  alias Telelem.Serve.Sizing
   alias Telelem.Test.Serve.RawClient
 
   @moduletag :tmp_dir
@@ -402,7 +403,7 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert %{"active" => 0} = settled(node)
     kept!(node, connect(node), "after")
     counts = ask(node, "holder")["holder"]
-    assert counts |> Map.values() |> Enum.sum() <= 128
+    assert counts |> Map.values() |> Enum.sum() <= 32
     stop_node(node)
     # A request without a slot reached no upstream. The others shared connections there:
     # each has one process, and one that nobody wants for 3 s or that breaks is replaced.
@@ -411,14 +412,14 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert arrivals |> Enum.uniq_by(&elem(&1, 2)) |> length() <= div(served, 4)
   end
 
-  test "the limit is 512 kept connections, one open file each; an orderly stop with all of them idle",
+  test "with 128 slots the limit is 320 kept connections, one open file each; an orderly stop with all of them idle",
        %{tmp_dir: tmp} do
     node = start_node(tmp)
     own = ask(node, "holder")["open_files"]
     test = self()
 
-    # Each of the four acceptors serves 128 and holds one more before its handshake.
-    for _ <- 1..516 do
+    # Each of the four acceptors serves 80 and holds one more before its handshake.
+    for _ <- 1..324 do
       spawn_link(fn ->
         sock = RawClient.connect!(node.listener, node.cacerts, 60_000)
         :ok = :ssl.controlling_process(sock, test)
@@ -427,7 +428,7 @@ defmodule Telelem.Serve.FaultNodeTest do
     end
 
     socks =
-      for _ <- 1..512 do
+      for _ <- 1..320 do
         assert_receive {:connected, sock}, 30_000
         sock
       end
@@ -436,15 +437,17 @@ defmodule Telelem.Serve.FaultNodeTest do
     |> Task.async_stream(&kept!(node, &1, "one of many"), max_concurrency: 32, timeout: 60_000)
     |> Enum.each(fn {:ok, _response} -> :ok end)
 
-    assert %{"connections" => 512} = ask(node, "connections")
+    assert %{"connections" => 320} = ask(node, "connections")
     refute_received {:connected, _}
 
-    # The budget: 512 clients and 4 that wait, 128 upstream connections in use and 128 with
+    # The budget: 320 clients and 4 that wait, 128 upstream connections in use and 32 with
     # the holder. No attempt runs here, so only the holder's are there.
     assert %{"holder" => held, "open_files" => files} = ask(node, "holder")
     upstream = held |> Map.values() |> Enum.sum()
-    assert_in_delta files, own + 516 + upstream, 4
-    assert own + 516 + 128 + 128 <= 1_024 - 200
+    assert_in_delta files, own + 324 + upstream, 4
+    # What the limits were derived with. The VM's own files are fewer than the 64 set aside.
+    assert own <= 64
+    assert Sizing.files(128) == 64 + 324 + 128 + 32
 
     # Room for one: exactly one of those that wait gets it.
     :ok = :ssl.close(hd(socks))

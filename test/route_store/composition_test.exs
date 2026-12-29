@@ -62,6 +62,7 @@ defmodule RouteStore.CompositionTest do
   alias Telelem.Sandbox.{Bootstrap, Principal}
   alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
+  alias Telelem.Test.Serve.Box
   alias Telelem.Wire.Holder
 
   @moduletag :tmp_dir
@@ -71,7 +72,7 @@ defmodule RouteStore.CompositionTest do
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
-  # The composition's fixed limits, written out here rather than read from it.
+  # The slots of the made-up box that the tests' limits are for.
   @slots 128
   # The dispatches after which the gateway used to stop. It has no such limit.
   @many 1_000_000
@@ -121,7 +122,8 @@ defmodule RouteStore.CompositionTest do
           tenant: @tenant,
           route: @route,
           bindings: ctx.bindings,
-          auth: :deny_all
+          auth: :deny_all,
+          limits: Box.limits(@slots)
         },
         over
       )
@@ -138,22 +140,25 @@ defmodule RouteStore.CompositionTest do
 
     # Exact pins, each alive and local. The authority is the instance's own child, found
     # through the handle, and is not one of them.
-    pins = [c.instance, c.receipts, c.tree.root, c.tree.coordinators, c.tree.guards]
+    pins = [c.instance, c.receipts, c.bodies, c.tree.root, c.tree.coordinators, c.tree.guards]
     assert Enum.all?(pins, &(is_pid(&1) and node(&1) == node() and Process.alive?(&1)))
-    assert length(Enum.uniq(pins)) == 5
+    assert length(Enum.uniq(pins)) == 6
 
-    # The holder's supervisor runs, has the shipped limits, and is no pin.
+    # The holder's supervisor runs, has room for a quarter of the slots, and is no pin.
     assert is_pid(Holder.current(c.holder)) and c.holder not in pins
-    limits = %{max_idle: 128, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000}
+    limits = %{max_idle: 32, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000}
     assert %{limits: ^limits} = :sys.get_state(Holder.current(c.holder))
 
     # So does the switch. Ingress has its table.
     assert c.switch not in pins
     assert c.http.primary.ingress.switch == Switch.table(c.switch)
 
-    # And the budget for large bodies, with the shipped sizes.
-    assert c.bodies not in pins
-    assert %{limit: 536_870_912, used: 0} = :sys.get_state(c.bodies)
+    # And the budget for the requests' memory, with what is left of the box's: 85 % of
+    # 6 GiB, less 200 MiB.
+    requests = div(6 * 1_024 ** 3 * 85, 100) - 200 * 1_024 ** 2
+    large = 16_384 + div(requests, 9)
+    assert %{limit: ^requests, large: ^large, used: 0} = state = :sys.get_state(c.bodies)
+    assert state.stream == 1_664 * 1_024
     assert c.http.bodies == c.bodies and c.http.primary.bodies == c.bodies
     assert c.http.primary.ingress.max_body_bytes == 1_048_576
     assert c.http.primary.ingress.long_body_bytes == 16_777_216
@@ -172,11 +177,11 @@ defmodule RouteStore.CompositionTest do
     assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
     assert snap.incarnation == 1
 
-    # The shipped limits: slots only. Each attempt counts one unit (below).
+    # Slots are limited, units are not. Each attempt counts one unit (below).
     assert %{limits: %{slots: @slots, units: :infinity}, available_units: :infinity} = snap
     assert snap.available_slots == @slots
 
-    # Bounded sandbox receipts store at the contract ceilings, canonical producer.
+    # Bounded sandbox receipts store, with the least sizes for so few slots, canonical producer.
     cfg = c.http.primary
     assert %Primary.Config{authority: inst, store: rcpt, tree: tree, units: 1} = cfg
     assert inst == Instance.handle(c.instance)
@@ -199,7 +204,7 @@ defmodule RouteStore.CompositionTest do
 
     # PID ownership: no link to any component, trap_exit restored, nothing queued.
     {:links, links} = Process.info(self(), :links)
-    assert Enum.all?([c.holder, c.switch, c.bodies | pins], &(&1 not in links))
+    assert Enum.all?([c.holder, c.switch | pins], &(&1 not in links))
     assert Process.info(self(), :trap_exit) == {:trap_exit, false}
     assert mailbox() == []
 
@@ -229,7 +234,7 @@ defmodule RouteStore.CompositionTest do
   test "C2: stop is bounded, stops every pin, leaves the FileStore open and the mailbox empty",
        ctx do
     {:ok, c} = C.start(spec(ctx))
-    spare = [c.holder, Holder.current(c.holder), c.switch, c.bodies]
+    spare = [c.holder, Holder.current(c.holder), c.switch]
     pins = spare ++ Map.values(c.monitors)
 
     {us, r} = :timer.tc(fn -> C.stop(c) end)
@@ -336,11 +341,11 @@ defmodule RouteStore.CompositionTest do
     stop_hangs!(ctx, :switch)
   end
 
-  test "C3e: a lost body budget is no loss, and nothing restarts it; one that hangs is still stopped",
+  test "C3e: a lost body budget is a loss, since no request can be counted; one that hangs is still stopped",
        ctx do
     {:ok, c} = C.start(spec(ctx))
     kill!(c.bodies)
-    refute C.lost?(c)
+    assert C.lost?(c)
     assert C.stop(c) == :ok
     assert mailbox() == []
 
@@ -468,6 +473,8 @@ defmodule RouteStore.CompositionTest do
           spec(ctx, %{tenant: :local}),
           Map.delete(spec(ctx), :bindings),
           Map.delete(spec(ctx), :auth),
+          Map.delete(spec(ctx), :limits),
+          spec(ctx, %{limits: Map.from_struct(Box.limits())}),
           spec(ctx, %{auth: :allow_all}),
           spec(ctx, %{auth: {:bearer_sha256, String.duplicate("a", 64)}}),
           spec(ctx, %{auth: {:bearer_sha256, binary_part(elem(bearer(@token), 1), 0, 31)}}),

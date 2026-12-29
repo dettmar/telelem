@@ -86,7 +86,7 @@ defmodule RouteStore.RequestLimitsTest do
   in this VM. An upstream holds a stream open until the test ends it, so that "at once"
   is a fact and not a matter of speed.
 
-  L1 runs the composition unmodified, with its shipped limits. The others replace only
+  L1 runs the composition unmodified, with the limits of a box that has 128 slots. The others replace only
   the instance's limits with small ones.
 
     * L1 128 open streams all complete, each with its own content, id and receipt.
@@ -118,6 +118,7 @@ defmodule RouteStore.RequestLimitsTest do
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
   alias Telelem.Serve.HTTP
+  alias Telelem.Test.Serve.Box
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -125,7 +126,7 @@ defmodule RouteStore.RequestLimitsTest do
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
-  # Written out here rather than read from the composition.
+  # Those of a made-up box whose open files allow no more. Its memory would.
   @slots 128
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
@@ -479,7 +480,8 @@ defmodule RouteStore.RequestLimitsTest do
       tenant: @tenant,
       route: @route,
       bindings: bindings,
-      auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
+      auth: {:bearer_sha256, :crypto.hash(:sha256, @token)},
+      limits: Box.limits(@slots)
     }
 
     {:ok, c} = C.start(spec, starters(limits))

@@ -1,10 +1,11 @@
 defmodule Telelem.Serve.ListenerSpec do
   @moduledoc """
-  Fixed, secret-free Bandit listener *policy* options for the M2a serving
+  Secret-free Bandit listener *policy* options for the M2a serving
   listener, checked against the pinned `bandit` 1.14.1 and `thousand_island`
   1.6.0 option names.
 
-  `options/0` returns one constant keyword list. It takes no input and has no
+  `options/1` returns one keyword list. Its only input is the number of client
+  connections (`Telelem.Serve.Sizing`); everything else is constant, with no
   override, merge or environment path. It is deliberately **not runnable**: it
   has no `:plug`, port, bind address (`:ip`, `:inet`, `:inet6`), TLS material
   or paths (`:certfile`, `:keyfile`, `:otp_app`, `:cipher_suite`,
@@ -28,14 +29,14 @@ defmodule Telelem.Serve.ListenerSpec do
       `http_1_options: [max_requests: 1_000]`. Bandit announces the close in
       the last response. Whether a connection is kept at all after a response
       is `Telelem.Serve.HTTP`'s decision ("Connection reuse" there).
-    * At most 512 connections: `thousand_island_options: [num_acceptors: 4,
-      num_connections: 128]`. The second is a limit **per acceptor**. An
-      acceptor that has 128 holds the next client that it accepts, before the
-      TLS handshake, until it has room, also while another acceptor has room.
-      It looks again every second. Other clients wait in the listen backlog.
-      With 128 upstream connections in use and 128 kept, the limit leaves about
-      250 of 1,024 open files (`docs/m2a-contracts.md` §2, "Upstream
-      connections"). It is not a defense against hostile clients.
+    * At most that many connections: `thousand_island_options: [num_acceptors: 4,
+      num_connections: a quarter of them]`. The second is a limit **per
+      acceptor**. An acceptor that is full holds the next client that it accepts,
+      before the TLS handshake, until it has room, also while another acceptor
+      has room. It looks again every second. Other clients wait in the listen
+      backlog. `Telelem.Serve.Sizing` chooses the number so that these and the
+      upstream connections fit into the open files. It is not a defense against
+      hostile clients.
     * An acceptor never refuses the client that it holds:
       `max_connections_retry_count: 1_000_000_000`, in effect no end. With the
       default, 5, it would close that socket with `:ssl.close/1`, and with the
@@ -77,6 +78,8 @@ defmodule Telelem.Serve.ListenerSpec do
   observe them; that check is a snapshot, not a mute.
   """
 
+  @groups Telelem.Serve.Sizing.groups()
+
   @options [
     scheme: :https,
     startup_log: false,
@@ -99,22 +102,26 @@ defmodule Telelem.Serve.ListenerSpec do
       log_protocol_errors: false
     ],
     thousand_island_options: [
-      num_acceptors: 4,
-      num_connections: 128,
+      num_acceptors: @groups,
+      num_connections: 0,
       max_connections_retry_count: 1_000_000_000,
       read_timeout: 15_000,
       silent_terminate_on_error: true
     ]
   ]
 
-  @typedoc "The fixed policy keyword list; see the module documentation."
+  @typedoc "The policy keyword list; see the module documentation."
   @type t :: keyword()
 
   @doc """
-  The fixed listener policy options. Always the same value; contains only
-  atoms, booleans, integers and empty lists (no binaries, PIDs, references or
-  functions).
+  The listener policy options for at most this many client connections, a
+  multiple of the number of acceptors. Contains only atoms, booleans, integers and
+  empty lists (no binaries, PIDs, references or functions).
   """
-  @spec options() :: t()
-  def options, do: @options
+  @spec options(pos_integer()) :: t()
+  def options(connections)
+      when is_integer(connections) and connections > 0 and rem(connections, @groups) == 0 do
+    path = [:thousand_island_options, :num_connections]
+    put_in(@options, path, div(connections, @groups))
+  end
 end

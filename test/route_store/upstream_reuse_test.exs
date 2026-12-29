@@ -838,7 +838,7 @@ defmodule RouteStore.UpstreamReuseTest do
 
     auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-    {:ok, c} = C.start(spec)
+    {:ok, c} = C.start(Map.put(spec, :limits, Telelem.Test.Serve.Box.limits()))
     on_exit(fn -> C.stop(c) end)
     Map.merge(peers, %{c: c, ca: pki.ca, port: listen!(pki, c.http)})
   end
@@ -847,7 +847,7 @@ defmodule RouteStore.UpstreamReuseTest do
   # this VM with a failed test.
   defp listen!(pki, http) do
     options =
-      ListenerSpec.options()
+      ListenerSpec.options(512)
       |> Keyword.update!(:thousand_island_options, fn policy ->
         Keyword.put(policy, :transport_options, Keyword.take(pki.server, [:cert, :key]))
       end)

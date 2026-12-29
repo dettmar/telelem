@@ -5,7 +5,7 @@
 #
 # so this OS process holds the real store lock. A spawned runner process takes the entry's
 # own RouteStore.Foreground.sequence/1 and publish/2 over a real FileStore, as for a
-# v2 boot manifest, with the entry's own bind step, rehearsal_bind/4: the real
+# v2 boot manifest, with the entry's own bind step, rehearsal_bind/5: the real
 # Telelem.Serve.Listener.start/4 on 127.0.0.1 port 0. Constant here: every check that needs
 # the artifact or its container (the network check included), the boot inputs, the in-VM
 # lock check (the test probes the lock from outside), the composition (an empty one) and
@@ -210,7 +210,7 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
     end
 
     init = [primary: HTTPSLoopbackChild.inert_config(), path: HTTPSLoopbackChild.path()]
-    F.rehearsal_bind(material, HTTP.init(init), cell, check)
+    F.rehearsal_bind(material, HTTP.init(init), 512, cell, check)
   end
 
   defp io(mode, main, store, material, cell) do
@@ -230,7 +230,8 @@ defmodule Telelem.Test.Serve.RunnerFenceChild do
         {:ok, %{}, material, struct(Bindings), {:bearer_sha256, :binary.copy(<<0>>, 32)}}
       end,
       loopback_only: ok,
-      rehearsal_bind: fn material, _http -> bind(mode, main, material, cell) end,
+      limits: fn -> {:ok, Telelem.Test.Serve.Box.limits()} end,
+      rehearsal_bind: fn material, _http, _connections -> bind(mode, main, material, cell) end,
       write: &write(&1, mode, main),
       open_serving: fn -> Admission.open(cell) end,
       close_serving: fn -> Admission.close(cell) end,

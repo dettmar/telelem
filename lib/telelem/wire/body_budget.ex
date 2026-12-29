@@ -1,39 +1,55 @@
 defmodule Telelem.Wire.BodyBudget do
   @moduledoc """
-  The memory that all request bodies above `free_bytes/0` (1 MiB) may use together:
-  512 MiB of body bytes (D-062, D-065). Smaller bodies never come here.
+  The memory that all requests on the primary route may use together (D-065, D-082).
 
-      start_link([]) -> {:ok, pid}
+      start_link(limit: bytes, large: bytes, stream: bytes) -> {:ok, pid}
       take(pid, bytes, client_socket) -> {:ok, share} | :full | :error
       hand_over(share, pid) -> :ok      # before that process gets the body
-      sending(share, upstream_socket) -> :ok   # by the attempt, before it sends
+      sending(share, upstream_socket, bytes) -> :ok   # by the attempt, before it sends
       sent(upstream_socket) -> bytes           # by the attempt, directly after it sent
       arrived?(upstream_socket, bytes) -> boolean   # before it reports a success
+      kept(share, socket, bytes) -> :ok        # the request is over, the connection goes on
 
-  `Telelem.Serve.HTTP` takes a share of the announced length after authentication and
+  `Telelem.Serve.HTTP` takes a share for the announced length after authentication and
   routing and **before it reads any of the body**. Without room the request is refused
   then. The gateway never reads more than the announced length, so a share is never
-  smaller than its body.
+  smaller than its request.
+
+  ## What a share costs
+
+  `:stream`, the memory of one stream whatever its client does, and `body_cost/1`: 4.5 bytes
+  for each byte of the body above 16 KiB, which `:stream` covers. All shares together are at
+  most `:limit`. Bodies above `free_bytes/0` (1 MiB), the *large* ones, may also have at
+  most `:large` body bytes together, so that they cannot take the room of all others.
+  `Telelem.Serve.Sizing` works the three out and says where the figures come from.
 
   ## When a share comes back
 
-  Not when the request ends. A process that handled a large body keeps copies of it until
-  it is cleaned up or gone, about four for each body, and an idle connection can keep them
-  for a long time. So a share belongs to the processes that can hold a copy, and is
-  returned when the last of them **is gone**:
+  Not when the request ends. A process that handled a body keeps copies of it until it is
+  cleaned up or gone, about four for each body, and an idle connection can keep them for a
+  long time. So a share belongs to the processes that can hold a copy, and is returned when
+  the last of them **is gone or was let go**:
 
     * the process of the client's connection, which called `take/3`;
     * the two TLS processes of that connection;
     * the attempt, and a backup attempt, from `hand_over/2`;
-    * the two TLS processes of each attempt's upstream connection, from `sending/2`.
+    * the two TLS processes of each attempt's upstream connection, from `sending/3`.
 
-  That only ends if the connections do: after such a request the gateway closes the
-  client's connection and does not keep the upstream's. A peer that ignores the close
-  holds the share for as long as it holds our processes, normally about 5 s.
+  **A connection that ends** takes its processes with it. A peer that ignores the close
+  holds the share for as long as it holds our processes, normally about 5 s. After a large
+  body both connections always end.
+
+  **A connection that is kept** lets go of the share with `kept/4`, once its request is over.
+  If the body was above 64 KiB, this process first has each of the connection's processes
+  collect its garbage, which frees the copies, and lets go of each when that is done. It
+  does not wait for them, and neither does the caller. What a smaller body leaves behind, up
+  to about 200 KB on an idle connection, is not counted.
+
+  ## The upstream socket of a large body
 
   **The upstream socket's port** has a queue of what the kernel has not taken yet. By
   default a port whose owner exits stays, with that queue, until the upstream has read it,
-  which may be never, and nothing can end it then. So `sending/2` first sets the socket to
+  which may be never, and nothing can end it then. So `sending/3` first sets the socket to
   `linger: {true, 0}`: however it is closed later, what is still queued, here and in the
   kernel, is thrown away at once. Without that nothing is sent. An upstream that does not
   read therefore holds a share no longer than our own processes live.
@@ -52,28 +68,35 @@ defmodule Telelem.Wire.BodyBudget do
 
   ## No gap
 
-  Every process is named here before it can have a copy. `hand_over/2` and `sending/2` only
+  Every process is named here before it can have a copy. `hand_over/2` and `sending/3` only
   send a message, from a process that has the share already. Signals between two processes
   arrive in order, so this one always gets that message before it can learn that the
   sender is gone.
+
+  `kept/4` is the last message of its sender about that share. The same process's next
+  `take/3` comes after it, so the next request on a connection finds the earlier one's share
+  returned if nothing had to be collected and its attempt is gone.
 
   ## Loss
 
   Nothing starts another one: a new one would not know the copies that still exist. Without
   it, or without an answer within one second, `take/3` gives `:error` and the request is
-  refused. Bodies up to `free_bytes/0` are served as before, and so is a request that has
-  its share already.
+  refused. As no request can be served any more, the foreground then ends the gateway
+  (`RouteStore.Foreground.Composition`).
 
   ## What it does not count
 
-  The bytes are those of the body, not of the memory: that is about four times as much.
-  Copies in the kernel, and what a TLS process reads before anyone asks for it (one round
-  of the driver's small reads), are not counted.
+  An idle connection's leftovers of up to 64 KiB of body (above). For a body of up to 1 MiB
+  that its upstream does not read: what the kernel still has of it once the attempt's
+  processes are gone. Requests of the other routes, whose bodies have at most 4 KiB.
   """
   use GenServer
 
   @free 1_048_576
-  @limit 512 * 1_048_576
+  # `:stream` was measured with a body of this size.
+  @covered 16_384
+  # What a body of this size leaves on a kept connection is not worth a collection.
+  @leftover 65_536
   @call_ms 1_000
   # When to look again for a port that was still there when everything else had gone.
   @look_ms 20
@@ -85,31 +108,44 @@ defmodule Telelem.Wire.BodyBudget do
 
   @opaque share :: {pid(), reference()}
 
-  @doc "The largest body that needs no share."
+  @doc "The largest body that is not a large one."
   def free_bytes, do: @free
 
-  @doc "The bytes of all shares together, at most."
-  def limit, do: @limit
+  @doc "Whether a body of this size is a large one, after which both connections end."
+  def large?(bytes), do: bytes > @free
 
-  @doc "Starts it, linked to the caller. `:limit` accepts a smaller value than `limit/0` only."
+  @doc "The memory that a body of this size takes on top of `:stream`: 4.5 bytes for each above 16 KiB."
+  @spec body_cost(non_neg_integer()) :: non_neg_integer()
+  def body_cost(bytes), do: div(9 * max(bytes - @covered, 0) + 1, 2)
+
+  @doc "The largest body with at most this `body_cost/1`."
+  @spec largest_body(non_neg_integer()) :: pos_integer()
+  def largest_body(cost), do: @covered + div(2 * cost, 9)
+
+  @doc """
+  Starts it, linked to the caller. All three are required, positive integers: `:limit`, the
+  memory of all shares together; `:large`, the body bytes of all large bodies together;
+  `:stream`, the memory of one stream.
+  """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    limit = Keyword.get(opts, :limit, @limit)
+    unless Enum.sort(Keyword.keys(opts)) == [:large, :limit, :stream] and
+             Enum.all?(opts, fn {_, v} -> is_integer(v) and v > 0 end),
+           do: raise(ArgumentError, "BodyBudget needs :limit, :large and :stream, all positive")
 
-    unless Keyword.keys(opts) -- [:limit] == [] and is_integer(limit) and limit in 1..@limit,
-      do: raise(ArgumentError, "BodyBudget: only :limit is accepted, an integer in 1..#{@limit}")
-
-    GenServer.start_link(__MODULE__, limit)
+    GenServer.start_link(__MODULE__, Map.new(opts))
   end
 
   @doc """
-  Takes a share of `bytes` for the calling process and the TLS processes of `sock`, its
-  client's `:ssl` socket. `:full` without room. `:error` without a budget, an answer or a
-  socket of the known form.
+  Takes a share for a body of `bytes`, for the calling process and the TLS processes of
+  `sock`, its client's `:ssl` socket. `:full` without room. `:error` without a budget, an
+  answer or a socket of the known form. `:none` as the socket is for a caller that has no
+  connection, as in a test without a server: only the caller is named, and a large body is
+  an `:error`.
   """
-  @spec take(pid() | nil, pos_integer(), term()) :: {:ok, share()} | :full | :error
-  def take(server, bytes, sock) when is_pid(server) and is_integer(bytes) and bytes > 0 do
-    with {:ok, pids, _port} <- parts(sock) do
+  @spec take(pid() | nil, non_neg_integer(), term()) :: {:ok, share()} | :full | :error
+  def take(server, bytes, sock) when is_pid(server) and is_integer(bytes) and bytes >= 0 do
+    with {:ok, pids, _port} <- client(sock, bytes) do
       ref = make_ref()
 
       # Without an answer in time the share may still be taken. It then ends with this
@@ -124,28 +160,50 @@ defmodule Telelem.Wire.BodyBudget do
 
   def take(_server, _bytes, _sock), do: :error
 
+  defp client(:none, bytes), do: if(large?(bytes), do: :error, else: {:ok, [], nil})
+  defp client(sock, _bytes), do: parts(sock)
+
   @doc "Names a process that is about to get the body. The caller has it. Does not wait."
   @spec hand_over(share() | nil, pid()) :: :ok
   def hand_over(nil, _pid), do: :ok
   def hand_over({server, ref}, pid), do: GenServer.cast(server, {:hold, ref, [pid], nil})
 
   @doc """
-  Names the TLS processes and the port of the connection that the calling attempt is about
-  to send the body on, after it made sure that the port cannot outlive them ("When a share
-  comes back"). Does not wait. On `:error` the caller must not send: the socket is closed,
-  or not an `:ssl` socket of the known form.
+  Names the TLS processes of the connection that the calling attempt is about to send the
+  body of `bytes` on. For a large body also the port, after it made sure that the port
+  cannot outlive them ("The upstream socket of a large body"). Does not wait. On `:error`
+  the caller must not send: the socket is closed, or not an `:ssl` socket of the known form.
   """
-  @spec sending(share() | nil, term()) :: :ok | :error
-  def sending(nil, _sock), do: :ok
+  @spec sending(share() | nil, term(), non_neg_integer()) :: :ok | :error
+  def sending(nil, _sock, _bytes), do: :ok
 
-  def sending({server, ref}, sock) do
-    # The port itself: a TLS process could be busy.
+  def sending({server, ref}, sock, bytes) do
     with {:ok, pids, port} <- parts(sock),
-         :ok <- :inet.setopts(port, linger: {true, 0}) do
-      GenServer.cast(server, {:hold, ref, pids, {self(), port}})
+         {:ok, held} <- if(large?(bytes), do: no_linger(port), else: {:ok, nil}) do
+      GenServer.cast(server, {:hold, ref, pids, held})
     else
       _ -> :error
     end
+  end
+
+  # The port itself: a TLS process could be busy.
+  defp no_linger(port) do
+    with :ok <- :inet.setopts(port, linger: {true, 0}), do: {:ok, {self(), port}}
+  end
+
+  @doc """
+  The request with this body of `bytes` is over, but the connection `sock` goes on: its TLS
+  processes, and `others`, let go of the share ("When a share comes back"). Does not wait.
+  Not for a large body, whose connections end.
+  """
+  @spec kept(share() | nil, term(), non_neg_integer(), [pid()]) :: :ok
+  def kept(share, sock, bytes, others \\ [])
+  def kept(nil, _sock, _bytes, _others), do: :ok
+
+  def kept({server, ref}, sock, bytes, others) do
+    # Without them the share stays until they are gone.
+    pids = with {:ok, pids, _port} <- client(sock, bytes), do: pids, else: (_ -> [])
+    GenServer.cast(server, {:kept, ref, others ++ pids, bytes > @leftover})
   end
 
   @doc """
@@ -205,7 +263,7 @@ defmodule Telelem.Wire.BodyBudget do
   def share?({server, ref}), do: is_pid(server) and node(server) == node() and is_reference(ref)
   def share?(_), do: false
 
-  @doc "The bytes taken and the number of shares."
+  @doc "The memory taken, the bytes of large bodies in it, and the number of shares."
   def counts(server), do: GenServer.call(server, :counts)
 
   # The first fields of the pinned OTP's `#sslsocket{}`: the port, the connection's process
@@ -230,49 +288,71 @@ defmodule Telelem.Wire.BodyBudget do
 
   # ── server ──────────────────────────────────────────────────────────────
 
-  # `shares`: ref => %{bytes, holders, ports}. `holders` is the number of live monitors,
-  # `ports` maps an attempt to the port it sends on. `monitors`: monitor => ref.
+  # `shares`: ref => %{cost, large, holders, ports}. `holders` maps a live monitor to its
+  # process, `ports` an attempt to the port it sends on. `monitors`: monitor => ref.
   @impl true
-  def init(limit), do: {:ok, %{limit: limit, used: 0, shares: %{}, monitors: %{}}}
+  def init(limits),
+    do: {:ok, Map.merge(limits, %{used: 0, used_large: 0, shares: %{}, monitors: %{}})}
 
   @impl true
   def handle_call({:take, ref, bytes, pids}, {caller, _}, s) do
-    if s.used + bytes <= s.limit do
-      share = %{bytes: bytes, holders: 0, ports: %{}}
-      s = %{s | used: s.used + bytes, shares: Map.put(s.shares, ref, share)}
-      {:reply, :ok, hold(s, ref, [caller | pids])}
+    cost = s.stream + body_cost(bytes)
+    large = if large?(bytes), do: bytes, else: 0
+
+    if s.used + cost <= s.limit and s.used_large + large <= s.large do
+      share = %{cost: cost, large: large, holders: %{}, ports: %{}}
+      s = %{s | used: s.used + cost, used_large: s.used_large + large}
+      {:reply, :ok, hold(put_in(s.shares[ref], share), ref, [caller | pids])}
     else
       {:reply, :full, s}
     end
   end
 
   def handle_call(:counts, _from, s),
-    do: {:reply, %{used: s.used, shares: map_size(s.shares)}, s}
+    do: {:reply, %{used: s.used, large: s.used_large, shares: map_size(s.shares)}, s}
 
   @impl true
   # The sender holds the share, so it is there ("No gap").
   def handle_cast({:hold, ref, pids, port}, s) when is_map_key(s.shares, ref),
     do: {:noreply, s |> sends_on(ref, port) |> hold(ref, pids)}
 
+  def handle_cast({:kept, ref, pids, false}, s) when is_map_key(s.shares, ref),
+    do: {:noreply, let_go(s, ref, pids)}
+
+  # The answers come below. A process that is gone by now also gives one.
+  def handle_cast({:kept, ref, pids, true}, s) when is_map_key(s.shares, ref) do
+    for pid <- pids, do: :erlang.garbage_collect(pid, async: {ref, pid})
+    {:noreply, s}
+  end
+
   def handle_cast(_, s), do: {:noreply, s}
 
   @impl true
   def handle_info({:DOWN, mon, :process, pid, _}, s) when is_map_key(s.monitors, mon) do
-    {ref, monitors} = Map.pop!(s.monitors, mon)
-    share = Map.fetch!(s.shares, ref)
+    ref = Map.fetch!(s.monitors, mon)
     # An attempt closes its connection before it exits, unless it was killed.
-    end_port(share.ports[pid])
-    share = %{share | holders: share.holders - 1}
-    {:noreply, settle(%{s | monitors: monitors, shares: Map.put(s.shares, ref, share)}, ref)}
+    end_port(s.shares[ref].ports[pid])
+    {:noreply, let_go(s, ref, [pid])}
   end
+
+  def handle_info({:garbage_collect, {ref, pid}, _}, s) when is_map_key(s.shares, ref),
+    do: {:noreply, let_go(s, ref, [pid])}
 
   def handle_info({:look, ref}, s) when is_map_key(s.shares, ref), do: {:noreply, settle(s, ref)}
   def handle_info(_, s), do: {:noreply, s}
 
   defp hold(s, ref, pids) do
-    monitors = Map.new(pids, &{Process.monitor(&1), ref})
-    s = update_in(s.shares[ref].holders, &(&1 + map_size(monitors)))
-    %{s | monitors: Map.merge(s.monitors, monitors)}
+    holders = Map.new(pids, &{Process.monitor(&1), &1})
+    s = update_in(s.shares[ref].holders, &Map.merge(&1, holders))
+    %{s | monitors: Map.merge(s.monitors, Map.new(holders, fn {mon, _} -> {mon, ref} end))}
+  end
+
+  # A DOWN that is already on its way has no monitor here any more and changes nothing.
+  defp let_go(s, ref, pids) do
+    {gone, left} = Map.split_with(s.shares[ref].holders, fn {_, pid} -> pid in pids end)
+    gone = Map.keys(gone)
+    Enum.each(gone, &Process.demonitor/1)
+    settle(%{put_in(s.shares[ref].holders, left) | monitors: Map.drop(s.monitors, gone)}, ref)
   end
 
   defp sends_on(s, _ref, nil), do: s
@@ -282,7 +362,7 @@ defmodule Telelem.Wire.BodyBudget do
     share = Map.fetch!(s.shares, ref)
 
     cond do
-      share.holders > 0 ->
+      share.holders != %{} ->
         s
 
       Enum.any?(share.ports, fn {_, port} -> :erlang.port_info(port) != :undefined end) ->
@@ -290,7 +370,8 @@ defmodule Telelem.Wire.BodyBudget do
         s
 
       true ->
-        %{s | used: s.used - share.bytes, shares: Map.delete(s.shares, ref)}
+        s = %{s | used: s.used - share.cost, used_large: s.used_large - share.large}
+        %{s | shares: Map.delete(s.shares, ref)}
     end
   end
 

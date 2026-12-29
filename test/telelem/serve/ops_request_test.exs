@@ -9,7 +9,7 @@ defmodule Telelem.Serve.OpsRequestTest do
   `integration/m2a/route-store/boot_fixture.exs` makes the boot directory; only its paths
   and ports are changed here. The child (`test/support/serve/ops_request_child.exs`, see
   its header) takes it through `BootCheck`, a real `FileStore`, `Composition` and
-  `rehearsal_bind/4`. The route has one attempt and no fallback, so the deployment that
+  `rehearsal_bind/5`. The route has one attempt and no fallback, so the deployment that
   serves is the one that the current revision prefers.
 
   Checked here by HTTP status, JSON and the bytes of `route.rec`, read from this VM:

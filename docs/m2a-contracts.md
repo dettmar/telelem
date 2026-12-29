@@ -29,7 +29,7 @@ Event {tenant_id: Id, request_id: Id, route_rev: positive integer,
        outcome: none | done | incomplete | failed, exposure: none | possible | unknown}
 ```
 
-Example: `{tenant_id: local, request_id: r1, route_rev: 1, attempt: 1, deployment_id: a, at_ms: 12, kind: connect_refused, outcome: none, exposure: none}`. No free-form messages, bodies, headers, secrets, URLs, or external identifiers. Use bounded admission to the evidence queue **before** enqueueing; ceilings: 1,024 pending events, 32,768 retained events, 512 bytes canonical encoding per event. They are fixed in source, for synthetic loopback runs, and the ordinary composition's store is set to exactly them. A store started without options keeps smaller defaults (256 pending, 1,024 retained), and serving refuses a store above any ceiling. These bound event storage, not VM allocation. Producers must not wait on a full evidence queue. Overflow drops evidence, not the inference request; record a fixed-size global loss indicator/counter, and when data may be missing mark receipts incomplete and absent usage `unknown`. Never infer success from an absent event. Receipt lookup requires the authenticated tenant; allow only matching tenant and request ID. The M1 `Recorder` stays in the reference harness, never on the M2a serving path. Observe through receipts, external fixture counters and, only if necessary, a bounded opt-in observer attached outside serving code and disabled by default.
+Example: `{tenant_id: local, request_id: r1, route_rev: 1, attempt: 1, deployment_id: a, at_ms: 12, kind: connect_refused, outcome: none, exposure: none}`. No free-form messages, bodies, headers, secrets, URLs, or external identifiers. Use bounded admission to the evidence queue **before** enqueueing; ceilings: 65,536 pending events, 524,288 retained events, 512 bytes canonical encoding per event. They are fixed in source, for synthetic loopback runs. The ordinary composition's store has two pending and 16 retained events for each slot, but at least 1,024 and 32,768 ("Limits from the machine" below). A store started without options keeps smaller defaults (256 pending, 1,024 retained), and serving refuses a store above any ceiling. These bound event storage, not VM allocation. Producers must not wait on a full evidence queue. Overflow drops evidence, not the inference request; record a fixed-size global loss indicator/counter, and when data may be missing mark receipts incomplete and absent usage `unknown`. Never infer success from an absent event. Receipt lookup requires the authenticated tenant; allow only matching tenant and request ID. The M1 `Recorder` stays in the reference harness, never on the M2a serving path. Observe through receipts, external fixture counters and, only if necessary, a bounded opt-in observer attached outside serving code and disabled by default.
 
 **Canonical encoding.** The 512-byte ceiling applies to this encoding of an event: a compact UTF-8 JSON array of the literal prefix `telelem.receipt.event/1` and then the nine `Event` fields, in the order shown above. `route_rev`, `attempt` and `at_ms` are numbers and the other fields are strings, except that a `deployment_id` of `none` is `null`, since a deployment may itself be named `none`. The example above encodes as:
 
@@ -120,27 +120,58 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 *Known limits.* A dead upstream is noticed later on a long route. So is a client that leaves: the gateway notices it at its next write, so the slot and the upstream's work can go on for up to 10 minutes before the first output, and up to 5 minutes after it. A stop of the gateway cuts every open answer after about a second, however long it has been running. On other routes, the time to read the client's body counts toward the deadline, so a client that sends slowly can leave the upstream too little time, and that timeout can count as a failure of the deployment in the rule above (D-064). This must be decided before any real provider is connected.
 
-**Request bodies (ordinary composition, D-062, D-065).** A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route. All bodies above 1 MiB together may have 512 MiB: the *budget*. Smaller ones do not count and never wait for it.
+**Limits from the machine (ordinary composition, D-080, D-081, D-082).** The gateway has no fixed number of streams. Once, before it opens the store, it reads what its container or machine has and works out every limit from that. `Telelem.Serve.Sizing` has the formulas and the measurements behind them.
+
+| Read | From |
+| --- | --- |
+| Memory | The lowest cgroup limit that the process can see. Without one below what the machine has: the memory that the machine has available at that moment |
+| Open files | The soft limit. The entry script first raises it to the hard one, at most 65,536 |
+| CPUs | Reported only. Too little CPU makes streams slower; it refuses none |
+
+| Limit | Value |
+| --- | --- |
+| Memory for all requests together | 85 % of the memory, less what the gateway itself needs: what it had in use at the start plus 32 MiB, at least 200 MiB |
+| Slots: attempts at once | As many as fit into that at 1,664 KiB each, or fewer if the open files allow fewer |
+| Client connections | Two for each slot and 64 more, in four equal groups |
+| Upstream connections kept between requests | One for every four slots, at least 16 |
+| All bodies above 1 MiB together | Half of the memory for requests, at 4.5 times their size |
+| The largest body on a long route | 16 MiB, or what that half allows if it is less |
+
+| Memory of the container | Slots | Largest body |
+| --- | --- | --- |
+| 256 MiB | 10 | about 2 MiB |
+| 512 MiB | 144 | 16 MiB |
+| 1 GiB | 412 | 16 MiB |
+| 2 GiB | 948 | 16 MiB |
+
+- *1,664 KiB is the worst case that was measured*, a client that stops reading while the upstream sends events of 16 KB, not the ordinary one: a stream whose client reads takes about 0.65 MiB. It was measured with 128 streams at once, and the table is calculated from it. A full load at each size, events above 16 KB and streams of hours are not measured. The 15 % that are left out are for those.
+- *The `ready` event has all of them* in `limits`, with `slots_set_by` `memory` or `open_files`. They do not change while the gateway runs.
+- *Too small.* With fewer than 8 slots the gateway does not start: exit 6, `memory_too_small` or `open_files_too_few`, with what would be enough in `needs_mib` or `needs_open_files`. If a limit is there but cannot be read, it does not start either (`memory_unknown`, `open_files_unknown`).
+- *Known limits.* A limit on a cgroup around the container cannot be seen from inside it. Without a limit of its own the gateway takes what is available at the start, and other programs can take that memory later. `scripts/telelem up` always sets one.
+
+**Memory for each request (ordinary composition, D-062, D-065, D-082).** Every inference request takes its share of the memory for requests before any of its body is read: 1,664 KiB, and 4.5 bytes for each byte of its body above 16 KiB. This is the *budget*. A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route, if the machine allows that (above).
 
 - *The length* is the one `Content-Length` that every request needs. The gateway reads exactly that many bytes. A chunked body is refused (400), with or without a length.
-- *Before any of a large body is read*, but after the key and the route were checked, its whole announced length is taken from the budget. Without room the request gets a 503 at once, with nothing sent upstream. The gateway does not queue it. The answer has no `x-should-retry`, so an SDK may try again by itself.
+- *Before any of the body is read*, but after the key and the route were checked, the share for its whole announced length is taken from the budget. Without room the request gets a 503 at once, with nothing sent upstream. The gateway does not queue it. The answer is `{"error":"unavailable"}`, without a request ID, and there is no receipt; no event counts it. It has no `x-should-retry`, so an SDK may try again by itself.
+- *A slot is asked for later*, at admission. Since each request takes the memory of at least one slot, the budget normally refuses first, unless the open files set the number of slots.
 - *A second attempt takes no second share.* The backup sends the same body from memory. The share goes back when the processes of both attempts are gone.
-- *Both connections end* after a request with a large body: the client's, also after a completed answer, which then says `Connection: close`, and the upstream's.
-- *The length goes back into the budget* only when every process that can hold a copy of the body is gone, and the upstream socket with what it still has queued. That is later than the end of the request: normally at once after the close, but about 5 seconds later if the client or the upstream ignores it. Until then the memory really is in use. An upstream that never reads the body does not hold it longer: the gateway ends that connection with a TCP reset, which throws away what was not sent yet. It does so only while the upstream's TCP has not acknowledged the whole request, and such a request never ends as `done`. So a client that sends large bodies and does not close its side when it gets `Connection: close` can use up the budget with fewer requests.
-- *If the process that keeps the budget is lost,* every body above 1 MiB gets a 503 until the gateway is restarted, and all others are served as before. No event reports it.
+- *Both connections end* after a request with a body above 1 MiB, a *large* one: the client's, also after a completed answer, which then says `Connection: close`, and the upstream's.
+- *A connection that goes on* gives its share back when its request is over, so that it takes nothing while it is idle. After a body above 64 KiB the processes of both connections first free their copies.
+- *Otherwise the share goes back* only when every process that can hold a copy of the body is gone, and, for a large body, the upstream socket with what it still has queued. That is later than the end of the request: normally at once after the close, but about 5 seconds later if the client or the upstream ignores it. Until then the memory really is in use. An upstream that never reads a large body does not hold it longer: the gateway ends that connection with a TCP reset, which throws away what was not sent yet. It does so only while the upstream's TCP has not acknowledged the whole request, and such a request never ends as `done`. So a client that sends large bodies and does not close its side when it gets `Connection: close` can use up the budget with fewer requests.
+- *If the process that keeps the budget is lost,* no request can be counted any more, so the gateway ends itself (exit 1, `internal`), like after the loss of its receipts store. A new one would not know what the requests in progress hold.
 
 | Body | Answer |
 | --- | --- |
-| Above 16 MiB | 413, before the key is checked |
+| Above 16 MiB, or above this machine's own largest body | 413, before the key is checked |
 | Above 1 MiB, and the route is not a long one | 413, after the key was checked and before a deployment is chosen |
-| Above 1 MiB on a long route, and no room | 503 |
+| Any allowed size, and no room | 503 |
 | Not there within its time | 408 |
 
-*Memory.* A large body takes about four times its size while it is in the gateway. After a 429 or 503, or with `retry_failures` another failure, a second attempt sends it again. The first connection is closed before that, without waiting for the upstream, so its copy should be gone or going by then. The peak with many refused large bodies at once is not measured yet. The launcher gives the container 6 GiB and no swap, as a backstop for the host. Reaching it kills the gateway, so it is not the ordinary limit.
+*Memory.* A body takes a little more than four times its size while it is in the gateway. After a 429 or 503, or with `retry_failures` another failure, a second attempt sends it again. The first connection is closed before that, without waiting for the upstream, so its copy should be gone or going by then. The peak with many refused large bodies at once is not measured yet. The launcher gives the container a memory limit and no swap. Reaching it kills the gateway, and its own limits are there to keep it below.
 
 *Known limits.* A client that is still sending when it is refused can lose the answer, because the gateway closes the connection without reading the rest: it then sees only a broken connection. The pinned OpenAI SDK got the 503 and the 413 each time in a test on loopback; a real network was not tested. The budget is shared by all clients of the gateway, without a part for each.
 
-**Authority successor (ordinary composition).** The instance supervisor may restart a dead admission authority, at most 3 times within 5 seconds; beyond that the VM ends. A request pins the authority that is current when it enters, before its body is read, and never moves to another; there is no reselection or retry. So one loss reaches every request in progress, up to 128 slot-holding attempts among them, and each ends on its own as follows. The loss of its authority before its coordinator is active is a failed start: nothing sent upstream, no receipt. A later loss before terminal authorization ends the request as `failed` or, after commit, `incomplete`. After terminal authorization the loss does not decide the outcome: a timely write acknowledgement still gives `done`, otherwise it is `incomplete`. `authority_down` is recorded as above, only while no outcome is reached. The successor starts from the same in-memory ledger under a new incarnation. It releases holds that were never dispatched, keeps dispatched units encumbered (never refunded), and refuses every earlier grant. A dispatched attempt also keeps its slot until its owner process has exited, so the successor can be short of slots at first. Receipts from before the loss stay readable, because their store is a separate process; if that store is lost, the VM still ends. A successor goes on with the same count of dispatched units.
+**Authority successor (ordinary composition).** The instance supervisor may restart a dead admission authority, at most 3 times within 5 seconds; beyond that the VM ends. A request pins the authority that is current when it enters, before its body is read, and never moves to another; there is no reselection or retry. So one loss reaches every request in progress, up to as many slot-holding attempts as there are slots among them, and each ends on its own as follows. The loss of its authority before its coordinator is active is a failed start: nothing sent upstream, no receipt. A later loss before terminal authorization ends the request as `failed` or, after commit, `incomplete`. After terminal authorization the loss does not decide the outcome: a timely write acknowledgement still gives `done`, otherwise it is `incomplete`. `authority_down` is recorded as above, only while no outcome is reached. The successor starts from the same in-memory ledger under a new incarnation. It releases holds that were never dispatched, keeps dispatched units encumbered (never refunded), and refuses every earlier grant. A dispatched attempt also keeps its slot until its owner process has exited, so the successor can be short of slots at first. Receipts from before the loss stay readable, because their store is a separate process; if that store is lost, the VM still ends. A successor goes on with the same count of dispatched units.
 
 Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `observed_outcome` (`done`, `incomplete`, `failed`, or `not_observed`). A retained terminal and completeness are separate facts; an observed `done` in incomplete evidence is not a verified success. Exposure is `unknown` when evidence is incomplete; usage is always `unknown` in M2a. Serving receipt identity must be authenticated and have `receipt_read`; an authorized reader in another tenant cannot distinguish a foreign receipt from a missing one. Return only a gateway-generated opaque request ID, never a caller-supplied correlation value as evidence identity.
 
@@ -154,13 +185,13 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 **Comment lines.** A comment line (it starts with `:`) directly next to a `data:` line, with no blank line between them, is refused as a protocol violation; some proxies send their heartbeats this way.
 
-**Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, a request with a body above 1 MiB ("Request bodies" above), and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
+**Client connections (D-032).** The gateway keeps the client's connection open only after a completed answer whose final chunk it could write. The client can then send its next request on it. After anything else it closes the connection: every error answer, a stream that was cut, a request with a body above 1 MiB ("Memory for each request" above), and every receipt, operation, MCP and page answer. An early refusal can leave body bytes unread, and closing keeps them from being read as a request.
 
 - Each request is checked, authenticated and routed on its own, and has its own ID, receipt and authority. Nothing of an earlier request on the connection counts for it.
 - Requests sent ahead on one connection are answered in order, one at a time. If an earlier one does not end in a completed answer, those behind it are never started.
 - One connection carries at most 1,000 requests. The last answer says `Connection: close`.
 - The gateway closes a connection that waits 15 seconds for its next request. A client can send a request just as that happens; that request was not started. Clients should drop idle connections sooner.
-- At most 512 client connections are open, in four groups of 128. A new client whose group is full waits, before its TLS handshake, until that group has room, even if another group has some.
+- At most two client connections for each slot and 64 more are open, in four equal groups ("Limits from the machine" above). A new client whose group is full waits, before its TLS handshake, until that group has room, even if another group has some.
 - The gateway holds back the final chunk of a completed answer until its attempt has ended and freed its slot, but never longer than 100 ms. The answer, `[DONE]` included, has been sent by then, and the outcome is already decided: a slow end changes neither. So a client that sends its next request at once normally finds a slot. This is not a guarantee, above all if the attempt took longer to end: with all other slots taken, that request gets the usual 503 and a close.
 
 **Upstream connections (D-034).** After a complete exchange the gateway keeps the connection to the deployment, and a later attempt may use it instead of opening one. While a request runs, its attempt is the connection's only owner. In between, one process, the holder, owns it. That process sends nothing and parses nothing.
@@ -171,7 +202,7 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 *Who can use it.* An attempt for the same tenant, deployment, address and port, with the same TLS and socket options, CA certificates included.
 
-*Limits.* The holder has at most 128 connections: those that are idle, changing hands or being closed. One is closed after 3 seconds without a request, 60 seconds after it was opened, or after 1,000 requests, whichever comes first. The newest is used first. Any byte or close from an idle connection ends it.
+*Limits.* The holder has at most one connection for every four slots, but at least 16: those that are idle, changing hands or being closed. One is closed after 3 seconds without a request, 60 seconds after it was opened, or after 1,000 requests, whichever comes first. The newest is used first. Any byte or close from an idle connection ends it.
 
 *Failure.* A kept connection is never proof that nothing was sent.
 
@@ -186,16 +217,17 @@ So a request can now and then get a 502 because the upstream closed the connecti
 
 *Loss of the holder.* Its idle connections close. A request in progress goes on, and its connection is closed at its end. The holder is started again, at most 3 times within 60 seconds. After one crash more, every attempt opens its own connection until the gateway is restarted. That is slower and changes nothing else; no event or receipt reports it. An orderly stop ends the attempts first, then the holder.
 
-*Open files.* A connection is one open file. The budget is for a process that may open 1,024:
+*Open files.* A connection is one open file. The gateway has only as many slots as fit. With docker's usual soft limit of 1,024, which the entry script raises, that would be 274:
 
-| Connections | At most |
+| Open files | At most |
 | --- | --- |
-| Clients: 512 served and 4 waiting for their handshake | 516 |
-| Upstream, in use: one for each slot | 128 |
-| Upstream, with the holder | 128 |
-| **Together** | **772** |
+| Clients: 612 served and 4 waiting for their handshake | 616 |
+| Upstream, in use: one for each slot | 274 |
+| Upstream, with the holder | 68 |
+| Set aside for the gateway's own files (about 20 in a test) and for the connections named next | 64 |
+| **Together** | **1,022** |
 
-The rest, about 250, is for the gateway's own files (about 20 in a test) and for the connections named next. If it runs out all the same, a new upstream connection fails and the request gets a 502 without a backup, and new clients wait.
+If they run out all the same, a new upstream connection fails and the request gets a 502 without a backup, and new clients wait.
 
 *Known limits:*
 
@@ -210,8 +242,8 @@ The rest, about 250, is for the gateway's own files (about 20 in a test) and for
   | Bytes that are no valid answer | Normally a 502 | `failed` |
 
   An interim (1xx) response is skipped, as always. A missing `[DONE]` marks the answer as unfinished. It does not take back what was delivered. After a whole event stream the real answer is still to come. If it arrives while the connection is idle, the connection is closed; if it falls into the same gap of a later request, that request gets it.
-- **A connection that cannot be closed.** If an upstream stops reading and blocks the process that handles its TLS connection, the gateway does not end that process. The connection stays open until the upstream goes away. With the holder it counts toward the 128, so there it can only use up the reuse.
-- **What the 128 leaves out.** Connections that an attempt closes itself, for example after an error, are not in it. Normally they are in the slot of that attempt. If closing takes longer than the attempt may live, they are in neither number. A new holder also does not know the connections that the one before it was still closing.
+- **A connection that cannot be closed.** If an upstream stops reading and blocks the process that handles its TLS connection, the gateway does not end that process. The connection stays open until the upstream goes away. With the holder it counts toward the holder's limit, so there it can only use up the reuse.
+- **What that limit leaves out.** Connections that an attempt closes itself, for example after an error, are not in it. Normally they are in the slot of that attempt. If closing takes longer than the attempt may live, they are in neither number. A new holder also does not know the connections that the one before it was still closing.
 - **An upstream that no longer listens** but keeps its open connections can still get requests on them.
 
 **Failed requests on the primary route.** An error answer to a request that can have a receipt carries the request ID in one `x-telelem-rid` header, as a stream does. Its body is the error object that OpenAI SDKs read, with fixed text:

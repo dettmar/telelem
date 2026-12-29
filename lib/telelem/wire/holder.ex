@@ -26,7 +26,8 @@ defmodule Telelem.Wire.Holder do
 
   ## Limits
 
-  `start_link/1` accepts smaller values only.
+  `start_link/1` accepts smaller values only, but for `:max_idle`, which follows from the
+  machine (`Telelem.Serve.Sizing`) and may be up to 16,384.
 
   | Option | Default | Meaning |
   | --- | --- | --- |
@@ -95,6 +96,7 @@ defmodule Telelem.Wire.Holder do
   alias Telelem.Wire.Limits
 
   @defaults [max_idle: 128, idle_ms: 3_000, max_age_ms: 60_000, max_uses: 1_000]
+  @most Keyword.put(@defaults, :max_idle, 16_384)
   @call_ms 100
   @restarts [max_restarts: 3, max_seconds: 60]
   @tags [:ssl, :ssl_closed, :ssl_error]
@@ -105,11 +107,11 @@ defmodule Telelem.Wire.Holder do
 
   # ── API ─────────────────────────────────────────────────────────────────
 
-  @doc "Starts a holder. Raises `ArgumentError` for an unknown option or one above its default."
+  @doc "Starts a holder. Raises `ArgumentError` for an unknown option or one that is too large."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
     for {k, v} <- opts do
-      max = @defaults[k] || raise ArgumentError, "Holder: option #{inspect(k)} is not accepted"
+      max = @most[k] || raise ArgumentError, "Holder: option #{inspect(k)} is not accepted"
 
       unless is_integer(v) and v in 1..max,
         do: raise(ArgumentError, "Holder: #{inspect(k)} must be an integer in 1..#{max}")

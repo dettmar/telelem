@@ -80,7 +80,7 @@ For a request that the gateway has accepted, before a stream starts:
 | The last upstream that got the request answered with a complete 429 | 429, with `upstream_status` |
 | It answered with another complete response that is not an event stream with status 200 | 502, with the upstream's status in `upstream_status` |
 | It recorded a timeout | 504 |
-| No slot is free, there is no room for a body above 1 MiB, or the first attempt could not be started | 503. Without a slot or room, the request is not sent to an upstream |
+| There is no memory for one more request, no slot is free, or the first attempt could not be started | 503. Without memory or a slot, the request is not sent to an upstream. Without memory, its body is not read either, and the answer has no request ID |
 | Another failure, such as an upstream response that broke off, or a kept upstream connection that closed just as the request was sent | 502. The other deployment is not tried, unless the route has `retry_failures` |
 
 If a stream breaks or times out after it has started, the client gets the part that arrived, then a closed connection without `[DONE]`. In the stream experiment, the OpenAI SDK then raises an error.
@@ -100,9 +100,9 @@ The [contracts](docs/m2a-contracts.md) have the exact rules.
 - **Synthetic use only.** Do not use real provider keys or real data, and do not expose the gateway to a network.
 - **Small scope.** One machine, one route, two deployments of the same protocol, streaming answers only.
 - **No spending limit.** The gateway does not limit how many requests it sends in all. Before any real provider is connected, that needs its own spending decision.
-- **Fixed ceilings.** At most 128 upstream attempts at once. At most 512 client connections are open at once; further clients wait. At most 128 upstream connections are kept between requests, each for up to 3 seconds.
+- **Limits from the machine.** How much the gateway serves at once follows from the memory and open files that its container has, read once at the start. With `--memory 512m` it is 144 streams at a time, with `1g` 412. The `ready` event lists all limits and what set them. These figures are calculated from measurements with 128 streams; a full load at each size is not measured yet. Without room for one more, a request gets a 503 at once. Clients beyond the connection limit, a little more than two for each stream, wait without an answer.
 - **Time limits.** The sandbox's route gives a request 5 seconds unless its first start says otherwise, and 65 minutes at most. On a route with a deadline above 60 seconds, the upstream may take 10 minutes to the first output and 5 minutes between two outputs; heartbeats do not count. The gateway notices only at its next write that a client has left.
-- **Size limits.** A request body may have up to 1 MiB, or 16 MiB on a route with a deadline above 60 seconds. All bodies above 1 MiB together may have 512 MiB; without room, such a request gets a 503 before any of its body is read. The gateway closes the connection after each of them. The sandbox's container may use at most 6 GiB of memory.
+- **Size limits.** A request body may have up to 1 MiB, or 16 MiB on a route with a deadline above 60 seconds. Bodies above 1 MiB can take at most half of the memory for requests, and in a small container the largest one is smaller than 16 MiB. The gateway closes the connection after each of them.
 - **A simple rule for the backup.** It does not compare the two deployments, so traffic can stay on a backup that fails more often than the preferred one. Nothing shows yet where new requests go, except the receipts.
 - **No usage or cost figures.** Receipts always report usage as `unknown`.
 - **No license yet.** You can read the code, but no permission to reuse it has been granted.

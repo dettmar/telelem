@@ -5,7 +5,7 @@
   (cd fixtures/wire && uv sync --locked)     # once, online (fixture and pinned SDK)
   integration/sdk/run [cases.py options]     # offline from here on, a few minutes
 
-It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox`, and runs cases.py in a second
+It builds the artifact of HEAD, starts it once with `scripts/telelem up --sandbox --memory 512m`, and runs cases.py in a second
 container in the gateway's network, which is loopback only. Then it stops the gateway. Without options, three more parts follow:
 the slow reader again, against a test process that can also list its own processes; one case against a second gateway, whose
 route was made with `up --retry-failures`; and lifecycle.py, which starts, stops and kills more gateways of the same artifact, on
@@ -31,7 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another
 READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
-CHECKS = {"cases": 164, "processes": 8, "retry": 11, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
+MEMORY_MIB = 512  # of the gateway's container: few enough streams that one machine can also be all of their clients
+CHECKS = {"cases": 162, "processes": 8, "retry": 11, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
 STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
 
 
@@ -118,7 +119,7 @@ def gateway(log, results, flags, sandbox, artifact, identity, out, image, env, o
     """One gateway from `up` to its stop, with cases.py in between: the exit status of that, and how the gateway stopped."""
     with open(out / f"{log}.jsonl", "wb") as o, open(out / f"{log}.err", "wb") as e:
         up = subprocess.Popen([ROOT / "scripts/telelem", "up", "--sandbox", "--dir", sandbox, "--out", artifact,
-                               "--artifact-sha256", identity, *flags],
+                               "--artifact-sha256", identity, "--memory", f"{MEMORY_MIB}m", *flags],
                               cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
     code = 3
     try:
@@ -151,8 +152,14 @@ def drive(up, log, results, sandbox, out, image, env, options):
     """cases.py in the gateway's network, once the gateway is ready."""
     if not (ready := ready_line(up, out / f"{log}.jsonl", "the gateway")):
         return 3
+    limits = ready["limits"]
+    print(f"==> limits {json.dumps(limits)}", flush=True)
+    if [limits["memory_mib"], limits["memory_from"], limits["slots_set_by"]] != [MEMORY_MIB, "cgroup", "memory"]:
+        print("the gateway did not size itself by its container's memory")
+        return 3
     run = Path(re.search(r"this run: +(/\S+)$", (out / f"{log}.err").read_text(), re.M)[1])
     name = re.search(r"^container (\S+)$", (run / "launch").read_text(), re.M)[1]
+    options = ["--slots", str(limits["slots"]), "--connections", str(limits["connections"]), *options]
     return cases(name, ready["listener_port"], run, sandbox, out / results, image, env, {}, options)
 
 

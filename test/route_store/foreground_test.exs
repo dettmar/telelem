@@ -12,7 +12,8 @@ defmodule RouteStore.ForegroundTest do
   alias RouteStore.Foreground.{Admission, Composition, Signals}
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
-  alias Telelem.Serve.Listener
+  alias Telelem.Serve.{Listener, Sizing}
+  alias Telelem.Test.Serve.Box
 
   @b String.duplicate("b", 64)
   @a String.duplicate("a", 64)
@@ -78,7 +79,7 @@ defmodule RouteStore.ForegroundTest do
     pending_down: 2,
     alive: 1,
     bind: 1,
-    rehearsal_bind: 2,
+    rehearsal_bind: 3,
     store_stop: 1,
     compose: 1,
     comp_stop: 1,
@@ -101,6 +102,7 @@ defmodule RouteStore.ForegroundTest do
       trusted_dir: :ok,
       lock: {:ok, @lock},
       boot: {:ok, @summary, @material, @bindings, :deny_all},
+      limits: {:ok, Box.limits()},
       pending_stop: nil,
       store_start: {:ok, me},
       store_fetch: {:ok, %{revision: revision(), last_plan_digest: nil}},
@@ -140,6 +142,12 @@ defmodule RouteStore.ForegroundTest do
                 send(me, {:call, k})
                 next(k, v, [a, b])
               end
+
+            3 ->
+              fn a, b, c ->
+                send(me, {:call, k})
+                next(k, v, [a, b, c])
+              end
           end
 
         {k, f}
@@ -177,6 +185,7 @@ defmodule RouteStore.ForegroundTest do
     :trusted_dir,
     :lock,
     :boot,
+    :limits,
     :pending_stop,
     :lock,
     :gate,
@@ -208,7 +217,7 @@ defmodule RouteStore.ForegroundTest do
   @v2_teardown [:close_serving | @teardown]
 
   # @full up to the fetch and the composition, before the pre-bind step.
-  @fetched Enum.take(@full, 16)
+  @fetched Enum.take(@full, 17)
 
   test "positive: the full order, then the readiness decision publishes a non-serving ready" do
     io = io()
@@ -230,6 +239,10 @@ defmodule RouteStore.ForegroundTest do
              boot: @summary,
              record: %{route_id: "chat", rev: 3, last_plan_digest: nil}
            } = r
+
+    # The limits that everything was started with, and what set them.
+    assert r.limits == Sizing.to_map(Box.limits())
+    assert %{slots: 128, slots_set_by: :open_files, connections: 320} = r.limits
   end
 
   # io overrides for a valid v2 boot directory on a loopback-only network, whose bind
@@ -274,10 +287,13 @@ defmodule RouteStore.ForegroundTest do
       {%{boot: {:error, :mount_unexpected}}, 5, upto(7)},
       {%{boot: {:error, :env_unexpected}}, 5, upto(7)},
       {%{boot: {:error, :stderr_unexpected}}, 5, upto(7)},
-      {%{lock: {:seq, [{:ok, @lock}, :error]}}, 4, upto(9)},
-      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | fd: 10}}]}}, 4, upto(9)},
-      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | ino: 43}}]}}, 4, upto(9)},
-      {%{gate: {:seq, [:ok, {:refuse, [:diagnostics_refused]}]}}, 6, upto(10)}
+      {%{limits: {:error, :memory_unknown}}, 6, upto(8)},
+      {%{limits: {:error, :memory_too_small, 1}}, 6, upto(8)},
+      {%{limits: {:error, :open_files_too_few, 1}}, 6, upto(8)},
+      {%{lock: {:seq, [{:ok, @lock}, :error]}}, 4, upto(10)},
+      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | fd: 10}}]}}, 4, upto(10)},
+      {%{lock: {:seq, [{:ok, @lock}, {:ok, %{@lock | ino: 43}}]}}, 4, upto(10)},
+      {%{gate: {:seq, [:ok, {:refuse, [:diagnostics_refused]}]}}, 6, upto(11)}
     ]
 
     for {over, status, want_calls} <- cases do
@@ -315,6 +331,30 @@ defmodule RouteStore.ForegroundTest do
     assert out == [{:stdout, %{event: "error", op: "boot", reason: "stderr_unexpected"}}]
     {{:exit, 5, out}, _} = refused(%{boot: {:error, :stdout_unexpected}})
     assert out == [{:stdout, %{event: "error", op: "boot", reason: "stdout_unexpected"}}]
+  end
+
+  test "a box that is too small: the refusal says how much is enough, for both versions" do
+    small = Box.box(memory: 200 * 1_048_576)
+    few = Box.box(open_files: 64)
+
+    for {box, code, needs, n} <- [
+          {small, "memory_too_small", :needs_mib, 251},
+          {few, "open_files_too_few", :needs_open_files, 172}
+        ],
+        version <- [& &1, &v2/1] do
+      {{:exit, 6, out}, _} = refused(version.(%{limits: Sizing.derive(box)}))
+
+      assert out == [
+               {:stdout,
+                %{event: "error", op: "runtime", reason: code, codes: [code]}
+                |> Map.put(needs, n)},
+               {:stderr, "runtime refused: #{code} (#{needs}: #{n})"}
+             ]
+    end
+
+    # That much is.
+    assert {:ok, _} = Sizing.derive(Box.box(memory: 251 * 1_048_576))
+    assert {:ok, _} = Sizing.derive(Box.box(open_files: 172))
   end
 
   ## step 7's order: the output sinks last, immediately before the key material --------
@@ -407,6 +447,9 @@ defmodule RouteStore.ForegroundTest do
           %{artifact_ok: {:refuse, ["artifact_files_mismatch"]}},
           %{boot: {:error, :made_up}},
           %{boot: {:error, "mount_unexpected"}},
+          %{limits: {:error, :made_up}},
+          %{limits: {:ok, Map.from_struct(Box.limits())}},
+          %{limits: nil},
           %{store_start: :ignore}
         ] do
       {got, seen} = refused(over)
@@ -421,11 +464,11 @@ defmodule RouteStore.ForegroundTest do
     assert got ==
              {:exit, 0, [{:stdout, %{event: "stopped", reason: "sigterm", store: "not_opened"}}]}
 
-    assert seen == upto(8)
+    assert seen == upto(9)
 
     {got, seen} = refused(%{pending_stop: {:seq, [nil, :sigterm]}})
     assert {:exit, 0, [{:stdout, %{store: "not_opened"}}]} = got
-    assert seen == upto(11)
+    assert seen == upto(12)
     refute :store_start in seen
   end
 
@@ -612,7 +655,7 @@ defmodule RouteStore.ForegroundTest do
     assert {:exit, 3, [{:stdout, %{reason: "fetch_failed"}}, _]} = got
     assert Enum.take(seen, -2) == [:store_fetch, :store_stop]
     # No pre-bind step after a failed fetch: no lifecycle check, no G3, no bind.
-    assert seen == Enum.take(@fetched, 14) ++ [:store_stop]
+    assert seen == Enum.take(@fetched, 15) ++ [:store_stop]
     assert Enum.count(seen, &(&1 == :gate)) == 2
 
     {got, _} = refused(%{store_fetch: :not_found, store_stop: :error})
@@ -872,7 +915,8 @@ defmodule RouteStore.ForegroundTest do
              tenant: "local",
              route: "chat",
              bindings: @bindings,
-             auth: :deny_all
+             auth: :deny_all,
+             limits: Box.limits()
            }
 
     assert spec.bindings === @bindings
@@ -887,12 +931,12 @@ defmodule RouteStore.ForegroundTest do
 
   ## manifest version (step 7): v2 alone selects a digest and the rehearsal bind step -----
 
-  # A rehearsal bind step that reports its two arguments, then returns result.
+  # A rehearsal bind step that reports its three arguments, then returns result.
   defp rehearsal_reporting(result) do
     me = self()
 
-    fn material, http ->
-      send(me, {:rehearsal, material, http})
+    fn material, http, connections ->
+      send(me, {:rehearsal, material, http, connections})
       result
     end
   end
@@ -915,9 +959,9 @@ defmodule RouteStore.ForegroundTest do
     assert_received {:compose_spec, %{auth: @bearer} = spec}
     refute leaks?(spec)
 
-    assert_received {:rehearsal, m, :the_composition_http}
+    assert_received {:rehearsal, m, :the_composition_http, 320}
     assert m === @material
-    refute_received {:rehearsal, _, _}
+    refute_received {:rehearsal, _, _, _}
 
     assert ctx |> Map.keys() |> Enum.sort() == [:comp, :listener, :pid, :ready, :ref]
     assert ctx.listener === l
@@ -1276,7 +1320,7 @@ defmodule RouteStore.ForegroundTest do
     {got, seen} = refused(v2(%{compose: :error}))
     assert got == {:exit, 1, @internal}
     # @fetched and the network check.
-    assert seen == Enum.take(@v2_full, 17) ++ [:store_stop]
+    assert seen == Enum.take(@v2_full, 18) ++ [:store_stop]
   end
 
   # Static: real_io/4 runs only in the artifact VM.
@@ -1293,8 +1337,8 @@ defmodule RouteStore.ForegroundTest do
     assert real_io =~ "\n    gate = fn -> RuntimeGate.run(rel) end\n"
     assert real_io =~ "\n      gate: gate,\n"
 
-    assert real_io =~
-             "rehearsal_bind: fn material, http -> rehearsal_bind(material, http, admission, gate) end,"
+    assert real_io =~ "\n      rehearsal_bind: &rehearsal_bind(&1, &2, &3, admission, gate),\n"
+    assert real_io =~ "\n      limits: &limits_of_this_box/0,\n"
 
     assert real_io =~ "\n      open_serving: fn -> Admission.open(admission) end,\n"
     assert real_io =~ "\n      close_serving: fn -> Admission.close(admission) end,\n"
@@ -1309,7 +1353,7 @@ defmodule RouteStore.ForegroundTest do
     code = Regex.replace(~r/^\s*#.*\n/m, src, "")
     assert length(String.split(code, "RuntimeGate.run(")) == 2
     assert length(String.split(code, "Listener.start(")) == 2
-    assert code =~ "Listener.start(material, plug, @rehearsal_port, gate)"
+    assert code =~ "Listener.start(material, plug, @rehearsal_port, connections, gate)"
     assert code =~ "plug = {&Admission.call/2, {admission, http}}"
     # One cell for the plug, the runner and the signal handler.
     assert length(String.split(code, "Admission.new()")) == 2
@@ -1582,7 +1626,7 @@ defmodule RouteStore.ForegroundTest do
     assert ready.boot == @summary
 
     assert ready |> Map.keys() |> Enum.sort() ==
-             ~w(artifact_sha256 boot commit event listener mode os_pid record runtime serving tenant_id)a
+             ~w(artifact_sha256 boot commit event limits listener mode os_pid record runtime serving tenant_id)a
   end
 
   test "material: a summary-only or malformed boot result is internal, before the store" do

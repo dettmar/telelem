@@ -820,20 +820,21 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
         &Keyword.delete(&1, :handshake_timeout)
       )
 
-    assert Listener.options(plug, 0) == want
-    # Malformed material, port or final check: refused before the permit is armed.
+    assert Listener.options(plug, 0, Child.connections()) == want
+    # Malformed material, port, connections or final check: refused before the permit is armed.
     material = %{cert: "synthetic", key: {:PrivateKeyInfo, "synthetic"}}
 
     check = fn -> :ok end
 
-    for {m, port, final} <- [
-          {nil, 0, check},
-          {%{material | key: "synthetic"}, 0, check},
-          {material, 65_536, check},
-          {material, 0, nil},
-          {material, 0, :ok}
+    for {m, port, connections, final} <- [
+          {nil, 0, 512, check},
+          {%{material | key: "synthetic"}, 0, 512, check},
+          {material, 65_536, 512, check},
+          {material, 0, nil, check},
+          {material, 0, 512, nil},
+          {material, 0, 512, :ok}
         ],
-        do: assert(Listener.start(m, plug, port, final) == :error)
+        do: assert(Listener.start(m, plug, port, connections, final) == :error)
 
     assert Permit.claim() == {:error, :listen_permit_unarmed}
     assert Permit.final_check() == {:error, :final_check_refused}

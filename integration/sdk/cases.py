@@ -39,7 +39,6 @@ from telelem_wire.server import TOOL_ARGS, TOOL_FRAGMENT, WireFixture  # noqa: E
 PORTS = {"a": 18443, "b": 18444}
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
-SLOTS, CLIENTS = 128, 512
 DEADLINE_S, IDLE_S = 5, 15  # the route's deadline in the sandbox; the gateway's limit for an idle client connection
 TRIES = 3
 LIMIT_S = 600
@@ -224,6 +223,7 @@ class Check:
         with open(a.operator_token_file) as f:
             self.operator_key = f.read()
         self.ca, self.port, self.up, self.rids = a.ca, a.port, up, set()
+        self.n_slots, self.n_clients = a.slots, a.connections
         self.url = f"https://localhost:{a.port}/v1"
         self.sync = self.client()
 
@@ -708,37 +708,42 @@ class Check:
             check("the route applied again: back to a", True, call(c, "backup-applied").right())
 
     def slots(self):
-        """128 streams at once, then one more. All of it must fit into the route's deadline."""
+        """As many streams at once as the gateway has memory for, by its "ready" event, then one more. All of it must fit
+        into the route's deadline."""
+        slots = self.n_slots
+
         async def run():
             async with self.aclient() as c:
                 for attempt in range(TRIES):
                     self.up.set_fault("a", "stall", after_events=2)
                     mark, start = self.mark(), time.monotonic()
-                    tasks = [asyncio.create_task(acall(c, f"slot-{i}")) for i in range(SLOTS)]
-                    full = await asyncio.to_thread(self.up.holding, SLOTS)
+                    tasks = [asyncio.create_task(acall(c, f"slot-{i}")) for i in range(slots)]
+                    full = await asyncio.to_thread(self.up.holding, slots)
                     extra = await acall(c, "one too many")
                     self.up.set_fault("a", "valid")
                     await asyncio.to_thread(self.up.release, lane="a")
                     held = await asyncio.gather(*tasks)
                     took = round(time.monotonic() - start, 1)
-                    say(note="seconds for all 128, of the 5 s they have", got=took, all_held=full)
+                    say(note="seconds for all of them, of the 5 s they have", got=took, all_held=full, streams=slots)
                     if full and took < DEADLINE_S - 0.5:
                         break
                     await asyncio.sleep(1)
                 return mark, held, extra, await acall(c, "after")
         mark, held, extra, after = asyncio.run(run())
         e = extra.error or {}
-        check("call 129: type, status, code, x-should-retry", ["InternalServerError", 503, "unavailable", None],
-              [e.get("type"), e.get("status"), e.get("code"), e.get("should_retry")])
-        say(note="call 129: message the user sees", got=e.get("message"))
-        check("the 128 end right, and so does the next call", [SLOTS, True], [sum(s.right() for s in held), after.right()])
-        check("the upstream never got call 129", SLOTS + 1, len(self.since(mark)))
-        self.receipts([extra], "failed", exposure="none", kinds=("ingress", "terminal"))
+        # Refused before its body was read and before it became a request with an ID.
+        check("one call more: type, status, code, x-should-retry, request ID", ["InternalServerError", 503, None, None, None],
+              [e.get("type"), e.get("status"), e.get("code"), e.get("should_retry"), extra.rid])
+        say(note="one call more: message the user sees", got=e.get("message"))
+        check("the others end right, and so does the next call", [slots, True], [sum(s.right() for s in held), after.right()])
+        check("the upstream never got that call", slots + 1, len(self.since(mark)))
         self.receipts(held + [after], "done")
 
     def connections(self):
         """More client connections than the gateway serves, idle and without a request, then an SDK call. All of it must
         fit into the gateway's idle limit. The SDK's default connect timeout is 5 s."""
+        clients = self.n_clients
+
         async def run():
             for attempt in range(TRIES):
                 ctx, writers, start = self.tls(), [], time.monotonic()
@@ -746,8 +751,8 @@ class Check:
                 async def connect():
                     _, w = await asyncio.open_connection("127.0.0.1", self.port, ssl=ctx, server_hostname="localhost", ssl_handshake_timeout=30)
                     writers.append(w)
-                tasks = [asyncio.create_task(connect()) for _ in range(CLIENTS + 40)]
-                while len(writers) < CLIENTS and time.monotonic() - start < 7:
+                tasks = [asyncio.create_task(connect()) for _ in range(clients + 40)]
+                while len(writers) < clients and time.monotonic() - start < 7:
                     await asyncio.sleep(0.05)
                 opened = round(time.monotonic() - start, 1)
                 await asyncio.sleep(1)  # so that one more would show
@@ -755,18 +760,18 @@ class Check:
                 async with self.aclient() as c:
                     s = await acall(c, "no room")
                 took = round(time.monotonic() - start, 1)
-                say(note="seconds to open 512 connections, and in all", got=[opened, took])
+                say(note="seconds to open the connections, and in all", got=[opened, took], connections=clients)
                 for t in tasks:
                     t.cancel()
                 for w in writers:
                     w.close()
                 await asyncio.gather(*tasks, *(w.wait_closed() for w in writers), return_exceptions=True)
                 await asyncio.sleep(1)
-                if served >= CLIENTS and took < IDLE_S - 0.5:
+                if served >= clients and took < IDLE_S - 0.5:
                     break
             return served, s
         served, s = asyncio.run(run())
-        check("connections served at once", CLIENTS, served)
+        check("connections served at once", clients, served)
         check("one more SDK call: no answer, a timeout", "APITimeoutError", (s.error or {}).get("type"))
         check("with the others gone, a call works", True, call(self.sync, "room again").right())
 
@@ -784,6 +789,8 @@ def main():
     ap.add_argument("--trust-dir", required=True)
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--operator-token-file", required=True)
+    ap.add_argument("--slots", type=int, help="limits.slots of the gateway's \"ready\" event")
+    ap.add_argument("--connections", type=int, help="limits.connections of the same")
     ap.add_argument("--node-in", help="the fault process serves; its commands go here")
     ap.add_argument("--node-out", help="and its answers come here")
     ap.add_argument("--only", choices=CASES + OPT_IN, action="append")
