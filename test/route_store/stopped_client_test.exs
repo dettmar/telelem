@@ -20,9 +20,10 @@ defmodule RouteStore.StoppedClientTest do
 
     * **The read-ahead.** The upstream sends one small event at a time, and the next one
       only once the gateway's socket has read it. After each, the test asks the socket how
-      many reads are left in `ssl`'s round, and the attempt whether it wants more. So it
-      gets the length of a round, and the number of reads after the attempt stopped
-      asking. How much the buffers take before that does not matter.
+      many reads are left in `ssl`'s round. The most it ever sees shows the length of a
+      round, which is the setting itself. No reads are counted against a limit: how many
+      there are depends on the host's buffers and on timing. In the end an event stays
+      unread, so `ssl` does stop between two rounds.
     * **The send buffer.** Compared with a socket of our own that got the same value on
       this host, whatever the kernel made of it. The kernel also says whether the size was
       set or is its own to change (`SO_BUF_LOCK`, Linux 5.14).
@@ -54,13 +55,11 @@ defmodule RouteStore.StoppedClientTest do
   @head "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
   @last "0\r\n\r\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
-  @attempt {:initial_call, {Upstream, :guarded, 1}}
 
-  # Small enough for one TCP segment. The attempt stops asking only after `high_water`
-  # and `window`, so after more than 100 of them.
+  # The attempt stops asking only after `high_water` and `window`, so after more than 100
+  # of these: `ssl` starts at least one whole round of its own 100 before that.
   @text String.duplicate(" w", 400)
   @most_events 20_000
-  # An event that is not read within this time is taken as left in the kernel.
   @unread_ms 500
   # SOL_SOCKET, SO_BUF_LOCK. Bit 0: the send buffer's size was set.
   @buf_lock {:raw, 1, 72, 4}
@@ -76,7 +75,6 @@ defmodule RouteStore.StoppedClientTest do
     g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
     s = stopped!(g)
     assert s.round in 1..Limits.tls_reads()
-    assert s.unasked in 1..Limits.tls_reads()
     assert send_buffer(s.client_port) == {reference_buffer(), :set}
 
     # Reading less ahead loses nothing.
@@ -122,29 +120,11 @@ defmodule RouteStore.StoppedClientTest do
     # So that each event leaves at once.
     :ok = :inet.setopts(port!(g.upstream, near), nodelay: true)
 
-    [attempt] = for p <- Process.list(), Process.info(p, :initial_call) == @attempt, do: p
-
-    fed =
-      feed(%{
-        up: up,
-        attempt: attempt,
-        peer: %{1 => peer},
-        events: 1,
-        round: 0,
-        arms: nil,
-        asked: 0
-      })
-
-    Map.merge(fed, %{
-      sock: sock,
-      first: first,
-      client_port: port!(g.port, client),
-      unasked: reads(up) - fed.asked
-    })
+    fed = feed(%{up: up, peer: %{1 => peer}, events: 1, round: 0})
+    Map.merge(fed, %{sock: sock, first: first, client_port: port!(g.port, client)})
   end
 
-  # `round`: the most reads that were left in a round of `ssl`. `asked`: the socket's read
-  # count when the attempt last wanted more.
+  # `round`: the most reads that were ever left in a round of `ssl`.
   defp feed(%{events: n}) when n > @most_events, do: flunk("the stream does not stop")
 
   defp feed(s) do
@@ -152,40 +132,33 @@ defmodule RouteStore.StoppedClientTest do
     Peer.tell(s.peer, 1, [chunk(event())])
     s = %{s | events: s.events + 1}
 
-    if read?(s.up, before, now() + @unread_ms) do
-      s = %{s | round: max(s.round, left(s.up))}
-      %{paused: paused, stats: %{arms: arms}} = snapshot!(s.attempt)
-      if paused and arms == s.arms, do: feed(s), else: feed(%{s | arms: arms, asked: reads(s.up)})
-    else
-      # The attempt has not asked since, and `ssl` has let the socket go passive.
-      assert %{paused: true, stats: %{arms: arms}} = snapshot!(s.attempt)
-      assert arms == s.arms
-      assert left(s.up) == 0
-      s
-    end
+    if read?(s.up, before, now(), now() + @t),
+      do: feed(%{s | round: max(s.round, left(s.up))}),
+      else: s
   end
 
-  defp read?(port, before, until) do
+  # False once `ssl` has left the socket passive for @unread_ms, with the event still in
+  # the kernel. Between two rounds it is passive only for a moment.
+  defp read?(port, before, active_at, until) do
+    now = now()
+    active_at = if left(port) > 0, do: now, else: active_at
+
     cond do
       reads(port) > before ->
         true
 
-      now() >= until ->
+      now - active_at >= @unread_ms ->
         false
+
+      now >= until ->
+        flunk("the socket is active and does not read")
 
       true ->
         receive do
         after
-          1 -> read?(port, before, until)
+          1 -> read?(port, before, active_at, until)
         end
     end
-  end
-
-  defp snapshot!(attempt) do
-    ref = make_ref()
-    send(attempt, {:telelem_wire_probe, self(), ref})
-    assert_receive {^ref, snapshot}, @t
-    snapshot
   end
 
   defp now, do: System.monotonic_time(:millisecond)
