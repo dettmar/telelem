@@ -112,12 +112,13 @@ defmodule Telelem.Serve.SizingTest do
     {:ok, s} = Sizing.derive(Box.box())
 
     assert s |> Sizing.to_map() |> JSON.encode!() |> JSON.decode!() == %{
-             "memory_mib" => 512,
+             "limit_kib" => 524_288,
+             "others_kib" => 0,
+             "memory_kib" => 524_288,
              "memory_from" => "cgroup",
-             "others_mib" => 0,
-             "in_use_mib" => 0,
-             "base_mib" => 200,
-             "requests_mib" => 235,
+             "in_use_kib" => 0,
+             "base_kib" => 204_800,
+             "requests_kib" => 240_844,
              "stream_kib" => 1_664,
              "cpus" => 1,
              "open_files" => 65_536,
@@ -125,9 +126,43 @@ defmodule Telelem.Serve.SizingTest do
              "slots_set_by" => "memory",
              "connections" => 352,
              "kept_upstream" => 36,
-             "large_bodies_mib" => 26,
+             "large_bodies_kib" => 26_776,
              "max_body_bytes" => 16_777_216
            }
+
+    {:ok, s} = Sizing.derive(Box.box(memory_from: :machine))
+    assert %{limit_kib: nil, others_kib: 0, memory_kib: 524_288} = Sizing.to_map(s)
+  end
+
+  test "a little used by others shows as such, apart from the limit, and can cost a slot" do
+    # As in a real container of 512 MiB: 8 KiB. Then the last of the 144 slots' spare memory.
+    for {others, slots} <- [{0, 144}, {8, 144}, {1_440, 144}, {1_452, 143}, {4_096, 142}] do
+      box = Box.box(memory: (524_288 - others) * @kib, others: others * @kib)
+      {:ok, s} = Sizing.derive(box)
+      map = Sizing.to_map(s)
+      assert {others, map.slots} == {others, slots}
+      assert {map.limit_kib, map.others_kib} == {524_288, others}
+      assert map.memory_kib == 524_288 - others
+    end
+  end
+
+  property "the slots follow from what the ready event says, to the KiB" do
+    check all(
+            memory <- integer((400 * @kib)..(64 * @mib)),
+            private <- integer(0..(300 * @kib)),
+            others <- integer(0..@mib)
+          ) do
+      box = [memory: memory * @kib, private: private * @kib, others: others * @kib]
+
+      with {:ok, %{slots_set_by: :memory} = s} <- Sizing.derive(Box.box(box)) do
+        map = Sizing.to_map(s)
+        # The same as in integration/sdk/run, from the reported figures alone.
+        requests = div(map.memory_kib * @kib * 85, 100) - map.base_kib * @kib
+        assert map.slots == div(requests, map.stream_kib * @kib)
+        assert map.requests_kib == div(requests, @kib)
+        assert map.limit_kib == map.memory_kib + map.others_kib
+      end
+    end
   end
 
   # ── the box ─────────────────────────────────────────────────────────────

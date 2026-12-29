@@ -148,14 +148,36 @@ def ready_line(process, log, what):
     return ready
 
 
+def missized(x):
+    """What is wrong with the limits of a gateway alone in a container of MEMORY_MIB, or None. The limit is exact. What is left
+    of it can be a few KiB less from one start to the next, and with it the slots, so those are worked out again from the
+    reported figures, as in Telelem.Serve.Sizing."""
+    mib = 1024
+    if x["limit_kib"] is None:
+        return "it saw no limit that leaves less than the machine has"
+    requests = x["memory_kib"] * 1024 * 85 // 100 - x["base_kib"] * 1024
+    slots = requests // (1664 * 1024)
+    facts = {
+        "the limit is the container's": [x["limit_kib"], x["memory_from"]] == [MEMORY_MIB * mib, "cgroup"],
+        "the memory is the limit less what others use": x["memory_kib"] == x["limit_kib"] - x["others_kib"],
+        # Nobody else is in there. The gateway's own memory taken for that of others would be 4 MiB or more.
+        "others use next to nothing": 0 <= x["others_kib"] <= 2 * mib,
+        "the base is at least 200 MiB, and no more than its own memory asks for":
+            200 * mib <= x["base_kib"] <= max(200 * mib, x["in_use_kib"] + 32 * mib),
+        "the slots follow from that": [x["slots"], x["slots_set_by"], x["stream_kib"]] == [slots, "memory", 1664],
+        "the connections follow from the slots": x["connections"] == (2 * slots + 64 + 3) // 4 * 4,
+    }
+    return "; ".join(f"not so: {fact}" for fact, ok in facts.items() if not ok) or None
+
+
 def drive(up, log, results, sandbox, out, image, env, options):
     """cases.py in the gateway's network, once the gateway is ready."""
     if not (ready := ready_line(up, out / f"{log}.jsonl", "the gateway")):
         return 3
     limits = ready["limits"]
     print(f"==> limits {json.dumps(limits)}", flush=True)
-    if [limits["memory_mib"], limits["memory_from"], limits["slots_set_by"]] != [MEMORY_MIB, "cgroup", "memory"]:
-        print("the gateway did not size itself by its container's memory")
+    if wrong := missized(limits):
+        print(f"the gateway did not size itself by its container's memory: {wrong}")
         return 3
     run = Path(re.search(r"this run: +(/\S+)$", (out / f"{log}.err").read_text(), re.M)[1])
     name = re.search(r"^container (\S+)$", (run / "launch").read_text(), re.M)[1]

@@ -456,25 +456,35 @@ defmodule Telelem.Serve.Sizing do
   defp connections(slots), do: @groups * ceil((2 * slots + 64) / @groups)
   defp kept(slots), do: max(16, div(slots, 4))
 
-  @doc "The limits and what set them, for the `ready` event. Sizes are rounded down."
+  @doc """
+  The limits and what set them, for the `ready` event. `limit_kib` is the limit of the cgroup
+  that leaves the least, `others_kib` what others use of it, and `memory_kib` the rest; without
+  such a limit it is `nil`, and `memory_kib` is what the machine leaves.
+
+  All that is read comes in whole KiB, so `limit_kib` to `base_kib` are exact, and the slots
+  can be worked out again from them. `requests_kib` and `large_bodies_kib` are rounded down.
+  """
   @spec to_map(t()) :: map()
   def to_map(%__MODULE__{} = s) do
     %{
-      memory_mib: div(s.memory, @mib),
+      limit_kib: if(s.memory_from == :cgroup, do: to_kib(s.memory + s.others)),
+      others_kib: to_kib(s.others),
+      memory_kib: to_kib(s.memory),
       memory_from: s.memory_from,
-      others_mib: div(s.others, @mib),
-      in_use_mib: div(s.in_use, @mib),
-      base_mib: div(s.base, @mib),
-      requests_mib: div(s.requests, @mib),
-      stream_kib: div(s.stream, 1_024),
+      in_use_kib: to_kib(s.in_use),
+      base_kib: to_kib(s.base),
+      requests_kib: to_kib(s.requests),
+      stream_kib: to_kib(s.stream),
       cpus: s.cpus,
       open_files: s.open_files,
       slots: s.slots,
       slots_set_by: s.slots_set_by,
       connections: s.connections,
       kept_upstream: s.kept,
-      large_bodies_mib: div(s.large, @mib),
+      large_bodies_kib: to_kib(s.large),
       max_body_bytes: s.max_body
     }
   end
+
+  defp to_kib(bytes), do: div(bytes, 1_024)
 end
