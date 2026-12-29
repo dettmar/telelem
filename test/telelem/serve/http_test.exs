@@ -878,7 +878,13 @@ defmodule Telelem.Serve.HTTPTest do
           {refused, {:status, 429}, :upstream_rate_limited},
           {{:outcome, {:failed, :dispatch_deadline}}, {:status, 503}, :upstream_error},
           {{:outcome, {:failed, :authority_down}}, {:status, 429}, :upstream_rate_limited},
-          {{:fallback, :expired}, {:status, 503}, :upstream_error}
+          {{:fallback, :expired}, {:status, 503}, :upstream_error},
+          # Its failure, with `retry_failures`.
+          {refused, :other, :bad_gateway},
+          {refused, :timeout, :gateway_timeout},
+          {{:fallback, :expired}, :other, :bad_gateway},
+          {{:fallback, :start_failed}, :timeout, :gateway_timeout},
+          {{:outcome, {:failed, :dispatch_deadline}}, :other, :bad_gateway}
         ] do
       out = no_write!(ctx, why, %{request_id: @rid, upstream: upstream, exposure: :none})
       assert assert_failed!(out, code, upstream) == @rid, inspect({why, upstream})

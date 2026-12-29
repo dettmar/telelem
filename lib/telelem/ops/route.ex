@@ -57,7 +57,14 @@ defmodule Telelem.Ops.Route do
 
   alias Telelem.Ops.{Context, PlanDigest}
 
-  @fixed_fields [:route_id, :deployments, :fallback_on_refusal, :deadline_ms, :max_attempts]
+  @fixed_fields [
+    :route_id,
+    :deployments,
+    :fallback_on_refusal,
+    :deadline_ms,
+    :max_attempts,
+    :retry_failures
+  ]
   @revision_fields [:rev, :preferred, :digest | @fixed_fields]
 
   @type principal :: %{
@@ -184,7 +191,11 @@ defmodule Telelem.Ops.Route do
 
   # Field-wise, so a store may return an equal plain map instead of a struct.
   defp same_revision?(written, proposed),
-    do: Enum.all?(@revision_fields, &(Map.get(written, &1) == Map.get(proposed, &1)))
+    do: Enum.all?(@revision_fields, &(field(written, &1) == field(proposed, &1)))
+
+  # A plain map need not have `retry_failures` (`Telelem.Ops.Revisions`).
+  defp field(%{} = revision, :retry_failures), do: Map.get(revision, :retry_failures, false)
+  defp field(%{} = revision, name), do: Map.get(revision, name)
 
   defp outcome_unknown(cause, s),
     do:
@@ -319,12 +330,12 @@ defmodule Telelem.Ops.Route do
            deadline_ms: deadline_ms,
            max_attempts: max_attempts,
            digest: digest
-         },
+         } = revision,
          route_id
        ) do
     pos_int?(rev) and deployments != [] and ids?(deployments) and id?(preferred) and
       is_boolean(fallback) and pos_int?(deadline_ms) and max_attempts in [1, 2] and
-      hex_digest?(digest)
+      is_boolean(field(revision, :retry_failures)) and hex_digest?(digest)
   end
 
   defp revision?(_, _), do: false
@@ -369,8 +380,8 @@ defmodule Telelem.Ops.Route do
       not is_map(proposed) ->
         fault(:shape)
 
-      Enum.any?(@fixed_fields, &(Map.get(proposed, &1) != Map.fetch!(current, &1))) ->
-        fault(Enum.find(@fixed_fields, &(Map.get(proposed, &1) != Map.fetch!(current, &1))))
+      changed = Enum.find(@fixed_fields, &(field(proposed, &1) != field(current, &1))) ->
+        fault(changed)
 
       Map.get(proposed, :rev) != current.rev + 1 ->
         fault(:rev)

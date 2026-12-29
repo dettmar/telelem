@@ -29,6 +29,50 @@ defmodule Telelem.Route.RevisionTest do
     end
   end
 
+  describe "retry_failures" do
+    test "false, given or not, is the revision from before the field; true has its own digest" do
+      off = Revision.new!(@example)
+      assert off.retry_failures == false
+      assert Revision.new!(Keyword.put(@example, :retry_failures, false)) == off
+      assert off.digest == @example_digest
+
+      on = Revision.new!(Keyword.put(@example, :retry_failures, true))
+
+      assert Revision.digest_input(on) ==
+               ~s(["telelem.route_revision.v2","chat",1,["a","b"],"a",true,5000,2,true])
+
+      # Computed outside Elixir, as the one above.
+      assert on.digest == "0524215638540d984e17eac192cb0a516dd281d5c22d21cbcfd23a469f345742"
+      assert Revision.verify(on) == :ok
+      assert Revision.verify(%{on | retry_failures: false}) == {:error, :digest_mismatch}
+      assert Revision.verify(%{off | retry_failures: true}) == {:error, :digest_mismatch}
+    end
+
+    test "a boolean, and only on a route with a backup" do
+      for over <- [
+            [retry_failures: "true"],
+            [retry_failures: nil],
+            [retry_failures: 1],
+            [retry_failures: true, max_attempts: 1],
+            [retry_failures: true, fallback_on_refusal: false],
+            [retry_failures: true, max_attempts: 1, fallback_on_refusal: false]
+          ] do
+        assert {over, Revision.new(Keyword.merge(@example, over))} ==
+                 {over, {:error, {:invalid, :retry_failures}}}
+      end
+    end
+
+    test "a successor keeps it, also of a plain map that does not have the field" do
+      for on? <- [true, false] do
+        r = Revision.new!(Keyword.put(@example, :retry_failures, on?))
+        assert {:ok, %{rev: 2, retry_failures: ^on?}} = Revision.with_preferred(r, "b")
+      end
+
+      old = Revision.new!(@example) |> Map.from_struct() |> Map.delete(:retry_failures)
+      assert {:ok, %{rev: 2, retry_failures: false}} = Revision.with_preferred(old, "b")
+    end
+  end
+
   describe "digest" do
     test "contract example matches golden input and digest" do
       r = Revision.new!(@example)

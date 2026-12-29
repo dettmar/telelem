@@ -263,6 +263,7 @@ defmodule Telelem.Serve.Ingress do
     :fallback_on_refusal,
     :deadline_ms,
     :max_attempts,
+    :retry_failures,
     :digest
   ]
 

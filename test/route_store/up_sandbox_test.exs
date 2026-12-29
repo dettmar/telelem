@@ -344,6 +344,28 @@ defmodule RouteStore.UpSandboxTest do
     assert {0, _} = up(t, args(t, t.dir))
   end
 
+  test "--retry-failures is passed on by the first run only, with a warning, and is off otherwise",
+       t do
+    assert {0, out} = up(t, args(t, t.dir) ++ ["--retry-failures"])
+    assert out =~ "carried out and paid for twice"
+    [%{argv: provision} | _] = containers(t)
+    assert Enum.take(provision, -4) == ~w(--max-attempts 2 --retry-failures true)
+    before = [runs(t.dir) | kept(t.dir)]
+    started = length(calls(t))
+
+    # The route has it, or not, for good.
+    assert {2, out} = up(t, args(t, t.dir) ++ ["--retry-failures"])
+    assert out =~ "first run only"
+    assert {2, out} = up(t, args(t, t.dir) ++ ["--retry-failures", "true"])
+    assert out =~ "unknown argument"
+    assert {2, out} = up(t, args(t, t.dir) ++ ["--retry-failures", "--retry-failures"])
+    assert out =~ "given twice"
+    assert [runs(t.dir) | kept(t.dir)] == before
+    assert length(calls(t)) == started
+
+    assert {0, _} = up(t, args(t, t.dir))
+  end
+
   test "a busy store is exit 75 and changes nothing of the first run", t do
     assert {0, _} = up(t, args(t, t.dir))
     [run] = runs(t.dir)

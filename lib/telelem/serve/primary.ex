@@ -125,8 +125,10 @@ defmodule Telelem.Serve.Primary do
     * starts the coordinator with `coordinator_grant: {:refusal_backup,
       units}`, `retry_on: [:upstream_refused]` and the receipt metadata naming
       both deployments. So the backup opens after a refused connect, and after a
-      complete 429 or 503 (`Telelem.Wire.Upstream`, "A refusal"). **In the second
-      case both deployments can get the request**, once each;
+      complete 429 or 503 (`Telelem.Wire.Upstream`, "A refusal"). For a revision with
+      `retry_failures`, `:attempt_failed` is in that list too, so also after any other
+      failure before any output reaches the client (the same module, "Other failures"). **In all cases but the
+      refused connect both deployments can get the request**, once each;
     * preflights a second payload, `id: :backup`, equal to the primary's
       except for its target: Ingress's pinned `backup_target`. Each payload is
       built only if its target's `deployment_id` is exactly the one the
@@ -228,7 +230,8 @@ defmodule Telelem.Serve.Primary do
   itself. None of this is an error of `start/4`.
 
   It changes no rule about a second attempt. A backup still needs the primary's
-  refused connect, which only a new connection can have, or its complete refusal.
+  refused connect, which only a new connection can have, its complete refusal, or, with
+  `retry_failures`, another failure, such as a kept connection that was dead.
 
   ## Order of `start/4` (each step only if every earlier one succeeded)
 
@@ -549,7 +552,7 @@ defmodule Telelem.Serve.Primary do
       s = min(t1 + cfg.coordinator_ms, d)
       id = p.gateway_id
 
-      case coordinator(cfg, meta, d, s, d - t1) do
+      case coordinator(cfg, meta, retry_on(p.revision, meta), {d, s, d - t1}) do
         {:ok, h} -> launch(cfg, id, h, d, {payload, backup}, guard_opts)
         {:error, why, h, activation} -> coordinator_failed(why, id, h, activation)
       end
@@ -660,14 +663,18 @@ defmodule Telelem.Serve.Primary do
     if t1 < d, do: {:ok, t1}, else: {:error, {:deadline_exceeded, :before_coordinator}}
   end
 
+  # The ends of the primary, other than a refused connect, that open the backup.
+  defp retry_on(%Revision{retry_failures: true}, %{backup_deployment_id: _}),
+    do: [:upstream_refused, :attempt_failed]
+
+  defp retry_on(_revision, %{backup_deployment_id: _}), do: [:upstream_refused]
+  defp retry_on(_revision, _meta), do: []
+
   # One CoordinatorStart on the pinned coordinators branch, bounded by S.
   # `register_timeout` is `D - t1`, armed at activation (at or after t1), so
   # it fires no earlier than D.
-  defp coordinator(cfg, meta, d, s, register_ms) do
-    {mode, retry_on} =
-      if is_map_key(meta, :backup_deployment_id),
-        do: {:refusal_backup, [:upstream_refused]},
-        else: {:one_primary, []}
+  defp coordinator(cfg, meta, retry_on, {d, s, register_ms}) do
+    mode = if is_map_key(meta, :backup_deployment_id), do: :refusal_backup, else: :one_primary
 
     opts = [
       admission_authority: cfg.authority,

@@ -17,7 +17,8 @@ An LLM gateway in Elixir/OTP that switches deployments only when that is safe, a
 ## What works today
 
 - **Streaming chat completions.** `POST /v1/chat/completions` over HTTPS. The request body is passed on unchanged. The stream experiment below uses the OpenAI Python SDK 3.52.0 with a test gateway; no test uses an SDK with the built one.
-- **Safe fallback.** One route has two deployments. If the preferred one refuses the connection, or answers the request with a 429 or 503, the gateway can try the other, once, if it is available and there is time and capacity left. After any other failure it does not send a request again that may have reached an upstream, and never once an answer has started. A 503 can come from a proxy after the model server already had the request, so both deployments may then carry it out and charge for it. An upstream can prevent the second try with `x-should-retry: false` on its 503.
+- **Safe fallback.** One route has two deployments. If the preferred one refuses the connection, or answers the request with a 429 or 503, the gateway can try the other, once, if it is available and there is time and capacity left. After any other failure it does not send a request again that may have reached an upstream, unless the route opted in (next point), and never once an answer has started. A 503 can come from a proxy after the model server already had the request, so both deployments may then carry it out and charge for it. An upstream can prevent the second try with `x-should-retry: false` on its 503.
+- **Retry after other failures, off by default.** A route created with `--retry-failures` also tries the other deployment, once, after most other failures before any output reaches the client: a 500, a broken connection or a timeout. **This can bill or execute a request twice:** the first deployment may still be working on it, or may already have generated and billed part of an answer that the client never sees. The [contracts](docs/m2a-contracts.md) list the failures and say how to set it.
 - **Backup during a failure.** While the preferred deployment keeps failing, new requests go to the other one. Now and then a live request tries the preferred one, and one complete answer brings traffic back. This changes only where new requests go: it does not repeat one that failed.
 - **Kept connections.** After a complete answer, the connections to the client and to the upstream stay open for the next request.
 - **Receipts.** Each receipt lists what the gateway did for one request: dispatches, refusals and the outcome.
@@ -80,7 +81,7 @@ For a request that the gateway has accepted, before a stream starts:
 | It answered with another complete response that is not an event stream with status 200 | 502, with the upstream's status in `upstream_status` |
 | It recorded a timeout | 504 |
 | No slot is free, the dispatch budget is spent, there is no room for a body above 1 MiB, or the first attempt could not be started | 503. Without a slot, budget or room, the request is not sent to an upstream |
-| Another failure, such as an upstream response that broke off, or a kept upstream connection that closed just as the request was sent | 502. The other deployment is not tried |
+| Another failure, such as an upstream response that broke off, or a kept upstream connection that closed just as the request was sent | 502. The other deployment is not tried, unless the route has `retry_failures` |
 
 If a stream breaks or times out after it has started, the client gets the part that arrived, then a closed connection without `[DONE]`. In the stream experiment, the OpenAI SDK then raises an error.
 

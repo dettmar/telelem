@@ -25,7 +25,7 @@ say() { printf '%s: %s\n' "$ME" "$*" >&2; }
 die() { say "$*"; exit 2; }
 
 help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
-                  [--deadline-ms N]
+                  [--deadline-ms N] [--retry-failures]
 
   --dir              absolute path in a directory that only you can use (mode 700). The
                      first run creates it; later runs keep its route and its keys.
@@ -34,6 +34,11 @@ help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
   --deadline-ms      first run only: the most time one request may take, 1 to 3900000
                      (65 minutes), 5000 if not given. It stays with DIR for good. Above
                      60000 the route is a long route (docs/m2a-contracts.md, "Time limits")
+  --retry-failures   first run only: after most failures of the preferred deployment before
+                     any output reaches the client, send the request to the other one too,
+                     once. The first may have written and billed part of an answer by then.
+                     So a request CAN BE CARRIED OUT AND PAID FOR TWICE. Off if not given.
+                     It stays with DIR for good (docs/m2a-contracts.md, "Retry after other failures")
 
 Throwaway credentials and synthetic data only. The gateway listens on the loopback of its
 own container, which has no other network and no published port.
@@ -57,12 +62,17 @@ MARK=telelem.sandbox.v1
 
 [[ ${1-} == up ]] || usage "the only command is: up"
 shift
-sandbox='' dir='' out='' asha='' deadline=''
+sandbox='' dir='' out='' asha='' deadline='' retry=''
 while (($#)); do
   case $1 in
     --sandbox)
       [[ -z $sandbox ]] || usage "--sandbox given twice"
       sandbox=1
+      shift
+      continue ;;
+    --retry-failures)
+      [[ -z $retry ]] || usage "--retry-failures given twice"
+      retry=1
       shift
       continue ;;
     --dir) v=dir ;;
@@ -139,6 +149,8 @@ if [[ -e $dir || -L $dir ]]; then
   # Its route has a deadline already, which nothing can change.
   [[ -z $deadline ]] ||
     die "--deadline-ms is for the first run only; nothing was changed. Choose a new --dir for another deadline"
+  [[ -z $retry ]] ||
+    die "--retry-failures is for the first run only; nothing was changed. Choose a new --dir for a route with it"
 else
   first=1
 fi
@@ -187,11 +199,16 @@ if [[ -n $first ]]; then
   new_key "$dir/keys/client-token"
   new_key "$dir/keys/operator-token"
   say "first run: provisioning the route in $dir"
+  retry_args=()
+  if [[ -n $retry ]]; then
+    say "--retry-failures: this route can send one request to both deployments, so it can be carried out and paid for twice"
+    retry_args=(--retry-failures true)
+  fi
   rc=0
   TELELEM_IMAGE=$image "$ROOT/scripts/route-store/provision" \
     --container-name "$name-provision" --store "$dir/store" --tenant local --route chat \
     --deployments a,b --preferred a --fallback-on-refusal true --deadline-ms "${deadline:-5000}" \
-    --max-attempts 2 || rc=$?
+    --max-attempts 2 "${retry_args[@]}" || rc=$?
   if ((rc)); then
     say "provisioning did not finish (exit $rc). $dir cannot be used; choose a new --dir"
     exit "$rc"

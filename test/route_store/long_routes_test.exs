@@ -242,6 +242,24 @@ defmodule RouteStore.LongRoutesTest do
     end
   end
 
+  test "other, with retry_failures: an upstream that does not read: the backup has the whole request, once",
+       ctx do
+    g = gateway!(ctx, 60_000, %{send_timeout_ms: 500}, a: :deaf, retry: true)
+    body = unique() <> String.duplicate("x", @large - 100)
+    {ms, raw} = timed(fn -> chat!(g, body) end)
+    assert %{status: 200} = parsed(raw)
+    # What is still queued for the first one is given up at once, and not after 5 s.
+    assert ms in 500..4_500
+
+    assert {"done", ["ingress", "dispatch", "attempt_failed", "dispatch", "commit", "terminal"]} =
+             receipt!(g, raw)
+
+    assert_received :deaf_connection
+    refute_received :deaf_connection
+    assert [{^body, :b}] = arrivals()
+    stopped!(g)
+  end
+
   test "other: one heartbeat just before send_timeout_ms does not put the limit off", ctx do
     limits = %{send_timeout_ms: 800, response_timeout_ms: 5_000}
     g = gateway!(ctx, 60_000, limits, a: :deaf_one_beat)
@@ -307,6 +325,25 @@ defmodule RouteStore.LongRoutesTest do
     assert SwitchLog.take(g.log) == []
     assert Enum.frequencies_by(arrivals(), &elem(&1, 1)) == %{a: 12}
     once!(g)
+    stopped!(g)
+  end
+
+  test "long, with retry_failures: a broken connection goes to the backup, a time limit does not",
+       ctx do
+    g = gateway!(ctx, @long, %{first_output_ms: 300}, retry: true)
+    script(g, [:close])
+    raw = chat!(g)
+    assert %{status: 502} = r = parsed(raw)
+    assert RawClient.values(r, "x-should-retry") == ["false"]
+    assert {"failed", kinds} = receipt!(g, raw)
+    assert kinds == ["ingress", "dispatch", "attempt_failed", "dispatch", "terminal"]
+    assert [{body, :a}, {body, :b}] = Enum.sort_by(arrivals(), &elem(&1, 1))
+
+    script(g, [@head, :hold])
+    raw = chat!(g)
+    assert %{status: 504} = parsed(raw)
+    assert {"failed", ["ingress", "dispatch", "terminal"]} = receipt!(g, raw)
+    assert length(arrivals()) == 3
     stopped!(g)
   end
 
@@ -440,8 +477,10 @@ defmodule RouteStore.LongRoutesTest do
   defp script(g, steps), do: true = :ets.insert(g.does, {:steps, steps})
 
   # `limits` replaces fields of `Telelem.Wire.Limits`. `lanes`: `:refusing` for one that
-  # refuses every connect; the others are at `deaf_port/2`.
+  # refuses every connect; the others are at `deaf_port/2`. `retry: true` in there is the
+  # route's `retry_failures`.
   defp gateway!(%{tmp_dir: dir}, deadline_ms, limits, lanes \\ [], body_ms \\ nil) do
+    {retry, lanes} = Keyword.pop(lanes, :retry, false)
     pki = pki()
     does = :ets.new(:does, [:public])
     :ets.insert(does, {:steps, [@head, chunk(all("answer")), @last]})
@@ -477,7 +516,8 @@ defmodule RouteStore.LongRoutesTest do
         preferred: "a",
         fallback_on_refusal: true,
         deadline_ms: deadline_ms,
-        max_attempts: 2
+        max_attempts: 2,
+        retry_failures: retry
       )
 
     :ok = FileStore.provision(store_dir, @tenant, rev)

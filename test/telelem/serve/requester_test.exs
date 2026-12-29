@@ -837,6 +837,39 @@ defmodule Telelem.Serve.RequesterTest do
     end
   end
 
+  test "the primary never got as far as a permission, and neither did the backup: the primary's report counts unless its connect was refused",
+       ctx do
+    for {step, report, want} <- [
+          {&Handoff.failed(&1, :primary, :attempt_failed),
+           {:connect_failed, :ambiguous, :timeout}, :other},
+          {&Handoff.refused(&1, :primary), {:connect_failed, :refused, :econnrefused},
+           :not_observed}
+        ] do
+      c =
+        start!(ctx, 5_000,
+          handoff: [
+            attempts: [:primary, :backup],
+            coordinator_grant: {:refusal_backup, 1},
+            retry_on: [:attempt_failed]
+          ]
+        )
+
+      assert {:ok, _} = att!(c, fn -> Handoff.attach(c.h, :primary, deadline: c.d) end)
+      assert att!(c, fn -> step.(c.h) end) == :ok
+      {req, message} = {c.req, {:telelem_wire, c.att, :primary, report}}
+      att!(c, fn -> send(req, message) end)
+
+      serve!(c, writer(self()))
+      assert_receive {:result, _, {:no_write, why, ev, _} = res}, @t
+      safe!(res)
+      assert why == {:fallback, :not_prepared}
+      assert %{sends: 0, exposure: :none, upstream: ^want, retry_after: nil} = ev
+
+      Process.exit(c.att, :kill)
+      reconcile_all!(ctx.auth)
+    end
+  end
+
   # The killed authority is reported by its supervisor; keep it out of the output.
   @tag :capture_log
   test "no report from the owner: its death ends the wait, else observe_ms or D + grace does; other outcomes do not wait",

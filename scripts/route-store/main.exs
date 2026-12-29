@@ -6,7 +6,14 @@
 # the store unless it can see that this OS process holds that lock.
 #
 #   elixir -pa EBIN main.exs provision --dir D --tenant T --route R --deployments A,B \
-#       --preferred A --fallback-on-refusal true|false --deadline-ms N --max-attempts 1|2
+#       --preferred A --fallback-on-refusal true|false --deadline-ms N --max-attempts 1|2 \
+#       [--retry-failures true|false]
+#
+# --retry-failures is false if not given. With true, a request that fails before any output
+# reaches the client goes to the other deployment too, once, after most failures and not only
+# a refusal. The first one may have written and billed part of an answer by then. So the
+# request CAN BE CARRIED OUT AND PAID FOR TWICE. It needs --fallback-on-refusal true and --max-attempts 2,
+# and it cannot be changed later (docs/m2a-contracts.md, "Retry after other failures").
 #
 # It creates revision 1 of one route in an empty store, and nothing else: it never
 # opens, changes or replaces a provisioned one. The compiled artifact's foreground entry
@@ -45,19 +52,16 @@ defmodule RouteStore.Main do
     deadline_ms: :integer,
     max_attempts: :integer
   ]
+  @provision_optional [retry_failures: :string]
 
   defp provision(argv) do
-    opts = parse(argv, @provision_opts)
+    opts = parse(argv, @provision_opts, @provision_optional)
     dir = opts[:dir]
     trusted_dir!(dir)
     lock_held!(dir)
 
-    fallback =
-      case opts[:fallback_on_refusal] do
-        "true" -> true
-        "false" -> false
-        _ -> usage("--fallback-on-refusal must be true or false")
-      end
+    fallback = boolean(opts, :fallback_on_refusal)
+    retry = boolean(Keyword.put_new(opts, :retry_failures, "false"), :retry_failures)
 
     attrs = %{
       route_id: opts[:route],
@@ -66,7 +70,8 @@ defmodule RouteStore.Main do
       preferred: opts[:preferred],
       fallback_on_refusal: fallback,
       deadline_ms: opts[:deadline_ms],
-      max_attempts: opts[:max_attempts]
+      max_attempts: opts[:max_attempts],
+      retry_failures: retry
     }
 
     with {:ok, revision} <- Revision.new(attrs) |> tag(:invalid_revision),
@@ -119,8 +124,8 @@ defmodule RouteStore.Main do
 
   ## helpers
 
-  defp parse(argv, spec) do
-    case OptionParser.parse(argv, strict: spec) do
+  defp parse(argv, spec, optional) do
+    case OptionParser.parse(argv, strict: spec ++ optional) do
       {opts, [], []} ->
         missing = Enum.reject(Keyword.keys(spec), &Keyword.has_key?(opts, &1))
         if missing != [], do: usage("missing #{Enum.map_join(missing, ", ", &flag/1)}")
@@ -128,6 +133,14 @@ defmodule RouteStore.Main do
 
       {_, rest, bad} ->
         usage("unexpected arguments #{inspect(rest ++ Enum.map(bad, &elem(&1, 0)))}")
+    end
+  end
+
+  defp boolean(opts, key) do
+    case opts[key] do
+      "true" -> true
+      "false" -> false
+      _ -> usage("#{flag(key)} must be true or false")
     end
   end
 
@@ -143,6 +156,7 @@ defmodule RouteStore.Main do
       fallback_on_refusal: r.fallback_on_refusal,
       deadline_ms: r.deadline_ms,
       max_attempts: r.max_attempts,
+      retry_failures: r.retry_failures,
       digest: r.digest,
       last_plan_digest: nil
     }

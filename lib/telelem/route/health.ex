@@ -11,7 +11,7 @@ defmodule Telelem.Route.Health do
 
   The choice is made once per request, before anything is sent. The rule never
   refuses a request and never has one sent again. (The one try at the backup after a
-  refusal is the coordinator's. Here it is one verdict: the preferred deployment failed.)
+  refusal, or after another failure on a route that opted in, is the coordinator's. Here it is one verdict: the preferred deployment failed.)
   Time is an argument, in the caller's monotonic milliseconds (which may be negative).
   The state has a fixed size and holds no list of requests.
 
@@ -102,6 +102,13 @@ defmodule Telelem.Route.Health do
             | {:away, pos_integer(), pos_integer() | nil}
   @type verdict :: :complete | :failed | :none
 
+  @doc """
+  Whether a whole answer with this status, and no usable stream, is a failure of the
+  deployment. Any other status is about the request. `Telelem.Wire.Upstream` asks the same
+  ("Other failures").
+  """
+  defguard is_failed_status(code) when code in 500..599 or code in [401, 408, 429]
+
   @doc "At home, with everything cleared."
   @spec new(integer()) :: t()
   def new(now) when is_integer(now), do: %__MODULE__{due: now, unanswered_since: now}
@@ -140,8 +147,8 @@ defmodule Telelem.Route.Health do
   The verdict on one request to one deployment, from what the requester knows.
 
   `ending` is `{:fallback, :backup}` as soon as the requester sees it, since that
-  proves that the preferred deployment refused the connection or the request, whatever
-  the backup does next.
+  proves that the preferred deployment refused the connection or the request, or failed in
+  another way before any output reached the client, whatever the backup does next.
   Else it is the `outcome` of `Telelem.Serve.Requester`'s evidence, with that
   evidence's `upstream`. `now` is when the ending was seen: a stream cut at or
   after the deadline says nothing about the upstream.
@@ -151,7 +158,7 @@ defmodule Telelem.Route.Health do
   def verdict(:done, _upstream, _now, _deadline), do: :complete
 
   def verdict({:failed, :no_winner}, {:status, code}, _now, _deadline)
-      when code in 500..599 or code in [401, 408, 429],
+      when is_failed_status(code),
       do: :failed
 
   def verdict({:failed, :no_winner}, upstream, _now, _deadline)

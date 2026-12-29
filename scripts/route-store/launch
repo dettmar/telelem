@@ -3,7 +3,7 @@
 #
 #   scripts/route-store/provision --store HOST_DIR --tenant T --route R \
 #       --deployments A,B --preferred A --fallback-on-refusal true|false \
-#       --deadline-ms N --max-attempts 1|2
+#       --deadline-ms N --max-attempts 1|2 [--retry-failures true|false]
 #   scripts/route-store/boot-artifact --store HOST_DIR --boot BOOT_DIR --out OUT \
 #       --image-id sha256:HEX64 --commit HEX40 --artifact-sha256 HEX64 \
 #       --boot-sha256 HEX64 --tenant T --route R

@@ -141,7 +141,10 @@ defmodule Telelem.Ops.CLI do
 
   defp invalid(field) when is_atom(field), do: %{field: field}
 
-  defp revision(rev), do: Map.new(@revision_fields, &{&1, Map.fetch!(rev, &1)})
+  defp revision(rev) do
+    fields = Map.new(@revision_fields, &{&1, Map.fetch!(rev, &1)})
+    Map.put(fields, :retry_failures, Map.get(rev, :retry_failures, false))
+  end
 
   defp emit(status, body), do: {status, JSON.encode!(body)}
 end
