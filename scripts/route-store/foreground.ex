@@ -379,7 +379,7 @@ defmodule RouteStore.Foreground.Composition do
   # and never moves to a successor (Telelem.Serve.Primary, "Authority successor"). The
   # successor starts from the instance's ledger: it releases holds that were never
   # dispatched, keeps the units of dispatched ones, and refuses every earlier grant. So
-  # a restart gives back no dispatch (@units). The receipts store is not touched. One
+  # a restart forgets no dispatch. The receipts store is not touched. One
   # exit beyond the limit takes the instance down: a loss like any other above. The limit
   # is a rate, not a total for the VM's life.
   #
@@ -436,20 +436,17 @@ defmodule RouteStore.Foreground.Composition do
   # and its supervisor never wait for anything.
   @optional_stop_ms 250
   @call_timeout_ms 5_000
-  # The fixed limits, for synthetic loopback runs only; a real provider key needs a new
-  # budget decision. At most @slots attempts hold a slot at once. A request past that is
-  # refused at admission (503), not queued. A slot is free again once the attempt's owner
+  # For synthetic loopback runs only. Nothing here limits what a real provider key could
+  # spend: that needs its own decision first. At most @slots attempts hold a slot at once.
+  # A request past that is refused at admission (503), not queued. A slot is free again once the attempt's owner
   # process has exited. A refused primary gives its slot back before its backup asks for
   # one, so with every other slot taken another request can get it first: the call is then
   # refused too, with nothing sent.
   @slots 128
-  # The dispatch budget, a stop for a runaway loop: @units in all for this VM's life,
-  # @request_units for each attempt. A refused primary gives its unit back. A dispatched
-  # attempt keeps it whatever its outcome, also across an authority restart: nothing here
-  # settles, reconciles or refunds it. So this VM dispatches at most @units times; then
-  # every request is refused at admission (503), with nothing sent upstream. Volatile: a
-  # new VM starts with all of it and knows nothing of an earlier one's exposure.
-  @units 1_000_000
+  # Units count dispatches and cap nothing: @request_units for each attempt. A refused
+  # primary gives its unit back. A dispatched attempt keeps it whatever its outcome, also
+  # across an authority restart: nothing here settles, reconciles or refunds it. Volatile:
+  # a new VM counts from zero and knows nothing of an earlier one's exposure.
   @request_units 1
   # Finished grants the ledger keeps one by one, for inspecting a fault; older ones only
   # as totals, with their units still held. Needs a new op id for every reservation: the
@@ -525,7 +522,7 @@ defmodule RouteStore.Foreground.Composition do
     [
       id: :telelem_listener_disabled,
       scope: %{tenant: tenant, route: route},
-      limits: %{slots: @slots, units: @units},
+      limits: %{slots: @slots, units: :infinity},
       keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
       reserve_ttl: nil,

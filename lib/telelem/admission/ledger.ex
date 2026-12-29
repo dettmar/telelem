@@ -32,7 +32,8 @@ defmodule Telelem.Admission.Ledger do
     `:dispatched` or `:unresolved`
   * `available_units = limit - reserved - encumbered - spent`. If a
     settlement reports more than the reservation, this goes negative
-    (truthful overspend).
+    (truthful overspend). With `units: :infinity` it is `:infinity`: units are
+    still counted, and never refuse a reservation. The gateway runs this way.
 
   ## Identity and fencing
 
@@ -135,7 +136,7 @@ defmodule Telelem.Admission.Ledger do
           state: state(),
           actual: non_neg_integer() | nil
         }
-  @type limits :: %{slots: non_neg_integer(), units: non_neg_integer()}
+  @type limits :: %{slots: non_neg_integer(), units: non_neg_integer() | :infinity}
   @type keep_closed :: :infinity | pos_integer()
   @type folded :: %{
           released: non_neg_integer(),
@@ -157,7 +158,8 @@ defmodule Telelem.Admission.Ledger do
   @doc "An empty ledger. `keep_closed` bounds the finished grants it keeps (see moduledoc)."
   @spec new(limits(), instance_id(), keep_closed()) :: t()
   def new(%{slots: slots, units: units} = limits, instance_id, keep_closed \\ :infinity)
-      when is_integer(slots) and slots >= 0 and is_integer(units) and units >= 0 and
+      when is_integer(slots) and slots >= 0 and
+             (units == :infinity or (is_integer(units) and units >= 0)) and
              is_binary(instance_id) and byte_size(instance_id) >= 16 and
              (keep_closed == :infinity or (is_integer(keep_closed) and keep_closed >= 1)) do
     %__MODULE__{
@@ -304,7 +306,10 @@ defmodule Telelem.Admission.Ledger do
     end)
   end
 
-  @spec available_units(t()) :: integer()
+  # Any integer is less than `:infinity`, an atom.
+  @spec available_units(t()) :: integer() | :infinity
+  def available_units(%{limits: %{units: :infinity}}), do: :infinity
+
   def available_units(l),
     do: l.limits.units - l.reserved_units - l.encumbered_units - l.spent_units
 

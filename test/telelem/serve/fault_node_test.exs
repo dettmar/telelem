@@ -125,7 +125,8 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert %{"incarnation" => 1, "active" => 0, "grants" => [], "authority" => first} =
              before = ask(node, "grants")
 
-    units = before["available_units"]
+    # Units are counted, and limit nothing.
+    assert %{"encumbered_units" => 0, "available_units" => "infinity"} = before
 
     # One stream is under way: its first event has reached the client.
     {sock, _upstream, seen} = hold(node)
@@ -148,7 +149,7 @@ defmodule Telelem.Serve.FaultNodeTest do
     # Nothing is given back.
     lost = settled(node)
     assert %{"authority" => ^second, "incarnation" => 2, "spent_units" => 0} = lost
-    assert lost["encumbered_units"] == 1 and lost["available_units"] == units - 1
+    assert lost["encumbered_units"] == 1 and lost["available_units"] == "infinity"
     assert [%{"grant" => "1.1", "state" => "unresolved"}] = lost["grants"]
 
     assert ask(node, "old-grants") ==
@@ -163,7 +164,7 @@ defmodule Telelem.Serve.FaultNodeTest do
     served = rest(chat(node, "serve"))
     assert complete?(served), served
     assert %{"authority" => ^second, "spent_units" => 0} = next = settled(node)
-    assert next["encumbered_units"] == 2 and next["available_units"] == units - 2
+    assert next["encumbered_units"] == 2 and next["available_units"] == "infinity"
 
     assert for(g <- next["grants"], do: {g["grant"], g["state"]}) ==
              [{"1.1", "unresolved"}, {"2.2", "unresolved"}]
