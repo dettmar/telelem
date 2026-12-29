@@ -548,6 +548,38 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
+  test "an attempt killed before it reported to the coordinator: an answer at once, nothing sent, and the share comes back",
+       ctx do
+    g = gateway!(ctx, limit: 5 * @mib)
+    guards = g.c.tree.guards
+    # Held here, the launch leaves time to stop the client's process before it goes on.
+    :ok = :sys.suspend(guards)
+    client = Task.async(fn -> chat!(g, body(4 * @mib)) end)
+    until!(fn -> Process.info(guards, :message_queue_len) == {:message_queue_len, 1} end)
+    connection = process!(g, :connection)
+    true = :erlang.suspend_process(connection)
+    :ok = :sys.resume(guards)
+    until!(fn -> length(attempts(g)) == 1 end)
+    attempt = process!(g, :attempt)
+    true = :erlang.suspend_process(attempt)
+    true = :erlang.resume_process(connection)
+    # It has the request, and has not run since.
+    until!(fn -> Process.info(attempt, :message_queue_len) == {:message_queue_len, 1} end)
+    assert taken(g) == 4 * @mib
+    Process.exit(attempt, :kill)
+
+    raw = Task.await(client, @t)
+    assert %{status: 502} = r = parsed(raw)
+    # Nothing was sent, so the client may try again.
+    assert RawClient.values(r, "x-should-retry") == []
+    assert outcome!(g, raw) == "failed"
+    assert arrivals() == []
+    empty!(g)
+    assert %{status: 200} = parsed(chat!(g, body(5 * @mib)))
+    empty!(g)
+    stopped!(g)
+  end
+
   test "processes killed while the upstream never reads nor closes: the queue goes, and there is room again each time",
        ctx do
     # Room for one of them only.
