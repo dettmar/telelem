@@ -258,6 +258,34 @@ defmodule Telelem.Serve.RequesterTest do
     :ok = :sys.resume(ctx.pins.guards)
   end
 
+  test "real Primary, an owner that gets its GO but runs only after the activation limit: it ends by itself, and so does the request",
+       ctx do
+    {:ok, cfg} = Primary.config(cfg_opts(ctx, activation_ms: 500))
+    guards = ctx.pins.guards
+    r = owner!()
+    # The requester is stopped while the guard starts the owner, so that the owner can be too.
+    :ok = :sys.suspend(guards)
+    go(r, fn -> Requester.run(cfg, @auth, reader(@body), writer(self())) end)
+    await_mailbox!(guards, &match?({:"$gen_call", _, {:start_child, _}}, &1))
+    true = :erlang.suspend_process(r)
+    :ok = :sys.resume(guards)
+    await_mailbox!(r, &match?({:telelem_owner_guard, _, :watching, _, _}, &1))
+    [owner] = for {_, _, :watching, _, o} <- mailbox(r), do: o
+    true = :erlang.suspend_process(owner)
+    om = Process.monitor(owner)
+    true = :erlang.resume_process(r)
+    await_mailbox!(owner, &match?({:telelem_owner_go, _, _}, &1))
+    # Later than its limit, which was set before now.
+    wait_until!(now() + 500)
+    true = :erlang.resume_process(owner)
+    assert_receive {:DOWN, ^om, :process, ^owner, {:shutdown, :expired}}, @t
+
+    assert_receive {:result, ^r, {:no_write, why, ev, _} = res}, @t
+    safe!(res)
+    assert why == {:outcome, {:failed, :no_winner}}
+    assert %{sends: 0, exposure: :none, upstream: :not_observed, cancel: :not_submitted} = ev
+  end
+
   test "no current authority: a closed start reason, no evidence, nothing written", ctx do
     {:ok, cfg} = Primary.config(Keyword.put(cfg_opts(ctx), :authority, ctx.inst))
     :ok = stop_supervised(:serve_requester_gw)
@@ -684,6 +712,47 @@ defmodule Telelem.Serve.RequesterTest do
       assert Enum.count(mb, &(&1 == report)) == 1
       :trace.session_destroy(tr)
     end
+  end
+
+  test "an owner that dies before it attached ends the request: before or while the requester waits, and nothing was sent",
+       ctx do
+    for early? <- [true, false] do
+      c = start!(ctx, 60_000, handoff: [coordinator_grant: {:one_primary, 1}])
+      seed!(c.req)
+      am = Process.monitor(c.att)
+
+      if early? do
+        Process.exit(c.att, :kill)
+        assert_receive {:DOWN, ^am, :process, _, _}, @t
+        serve!(c, writer(self()))
+      else
+        serve!(c, writer(self()))
+        await_monitor!(c.req, c.att)
+        Process.exit(c.att, :kill)
+      end
+
+      assert_receive {:result, _, {:no_write, why, ev, _} = res}, @t
+      safe!(res)
+      assert why == {:outcome, {:failed, :no_winner}}
+      assert %{sends: 0, exposure: :none, upstream: :not_observed, cancel: :not_submitted} = ev
+      refute_received {:writer, _, _, _}
+      assert Enum.take(mailbox(c.req), 3) == seeded()
+      assert Process.info(c.req, :monitors) == {:monitors, []}
+    end
+  end
+
+  test "an attached owner's death is the coordinator's to report: what the requester sends about it changes nothing",
+       ctx do
+    c = start!(ctx, 60_000, handoff: [coordinator_grant: {:one_primary, 1}])
+    serve!(c, writer(self()))
+    assert {:ok, _} = att!(c, fn -> Handoff.attach(c.h, :primary, deadline: c.d) end)
+    assert att!(c, fn -> Handoff.begin_dispatch(c.h, :primary, deadline: c.d) end) == :ok
+    # The requester sees it first; the coordinator still has the attempt as its own.
+    assert Handoff.submit_unattached(c.h, :primary) == :submitted
+    assert %{outcome: nil, attempts: %{primary: %{cleanup: nil}}} = Handoff.status(c.h)
+    Process.exit(c.att, :kill)
+    assert_receive {:result, _, {:no_write, {:outcome, {:failed, :no_winner}}, ev, _}}, @t
+    assert %{sends: 1, exposure: :possible} = ev
   end
 
   test "after the deadline only the owner's own report makes it one: not a guard's stop, not a killed owner",
@@ -1511,6 +1580,17 @@ defmodule Telelem.Serve.RequesterTest do
   end
 
   # ── helpers: generic ────────────────────────────────────────────────────
+
+  defp await_monitor!(pid, on, until \\ nil) do
+    until = until || now() + @t
+    {:monitors, ms} = Process.info(pid, :monitors)
+
+    cond do
+      {:process, on} in ms -> :ok
+      now() >= until -> flunk("#{inspect(pid)} does not monitor #{inspect(on)}")
+      true -> await_monitor!(pid, on, until)
+    end
+  end
 
   defp await_mailbox!(pid, pred, until \\ nil) do
     until = until || now() + @t
