@@ -1058,8 +1058,8 @@ defmodule Telelem.Wire.Upstream do
             timeout: s.limits.connect_timeout_ms,
             nodelay: true,
             recbuf: s.limits.upstream_recbuf,
-            # user-level read size of the TCP driver: caps one TCP read, so
-            # (measured) one TLS delivery; hard_cap still enforces the bound
+            # Only until the handshake is done: Mint then raises it (`Limits`,
+            # "Socket buffers"). It does not cap a read or a delivery.
             buffer: s.limits.upstream_read_buffer
           ]
     ]
@@ -1075,6 +1075,20 @@ defmodule Telelem.Wire.Upstream do
         connect_failed(s, other)
     end
   end
+
+  @doc """
+  Makes OTP `ssl` look after every `Limits.tls_reads/0` network reads whether anyone wants
+  more, instead of every 100. The attempt's own `active: n` only limits what `ssl` hands
+  over, so without this a stream whose client has stopped can hold about 100 reads. It
+  makes that less and is not a bound in bytes (`Limits`, "Read ahead by TLS").
+
+  It is for the whole VM and both directions, and each connection takes it up when it
+  starts: call it before the first one. `internal_active_n` is an undocumented setting
+  that an OTP update may drop without an error;
+  `test/route_store/stopped_client_test.exs` fails then.
+  """
+  @spec limit_read_ahead() :: :ok
+  def limit_read_ahead, do: Application.put_env(:ssl, :internal_active_n, Limits.tls_reads())
 
   @doc false
   # The list that Mint would build for `versions` at every connection, built by Mint
