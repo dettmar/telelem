@@ -41,9 +41,9 @@ defmodule RouteStore.CompositionTest do
       one-attempt revision with none, and the mixed forms are refused.
     * C9 authority successor: an authority's exit is no loss. The successor released
       the hold that was never dispatched, kept the dispatched one's unit, and refuses
-      both old grants. With the rest of the budget dispatched too, a request gets 503
-      at admission. The earlier receipt is still read, and the stop is `:ok`.
-      (`dispatch_budget_test.exs` spends a small budget on requests;
+      both old grants. A million more units are dispatched, and a request is still
+      admitted. The earlier receipt is still read, and the stop is `:ok`.
+      (`dispatch_budget_test.exs` serves requests after that many units;
       `request_limits_test.exs` has the tests with many requests at once.)
 
   Runs `async: false` so the before/after inet port and socket counts see no
@@ -73,7 +73,8 @@ defmodule RouteStore.CompositionTest do
   @token "synthetic-rehearsal-token-0001"
   # The composition's fixed limits, written out here rather than read from it.
   @slots 128
-  @budget 1_000_000
+  # The dispatches after which the gateway used to stop. It has no such limit.
+  @many 1_000_000
 
   setup %{tmp_dir: dir} do
     sb = Path.join(dir, "sbx")
@@ -171,8 +172,8 @@ defmodule RouteStore.CompositionTest do
     assert %{spool: :none_sandbox_rehearsal, prior_exposure: :unknown} = snap.coverage
     assert snap.incarnation == 1
 
-    # The shipped limits, the whole budget unspent; each attempt costs one unit (below).
-    assert %{limits: %{slots: @slots, units: @budget}, available_units: @budget} = snap
+    # The shipped limits: slots only. Each attempt counts one unit (below).
+    assert %{limits: %{slots: @slots, units: :infinity}, available_units: :infinity} = snap
     assert snap.available_slots == @slots
 
     # Bounded sandbox receipts store at the contract ceilings, canonical producer.
@@ -721,22 +722,23 @@ defmodule RouteStore.CompositionTest do
     for f <- [&Authority.authorize/2, &Authority.cancel/2],
         do: assert(f.(third, sent) == {:error, :stale_incarnation})
 
-    # Exactly that one unit is gone. Dispatch all the others.
+    # Units are counted, and limit nothing.
     last = spawn(fn -> receive do: (:never -> :ok) end)
     on_exit(fn -> Process.exit(last, :kill) end)
-    assert Authority.reserve(third, "all", last, @budget) == {:error, :insufficient_units}
-    {:ok, rest} = Authority.reserve(third, "rest", last, @budget - 1)
+    {:ok, rest} = Authority.reserve(third, "rest", last, @many)
     {:ok, ^rest} = Authority.authorize(third, rest)
     kill!(last)
     assert_receive {:telelem_admission, _, {:owner_down, ^last, [{^rest, {:ok, ^rest}}]}}, @t
 
-    # Every slot is free and the budget is spent, so an ordinary request is refused at
-    # admission, by a coordinator that ran (its receipt), and nothing is refunded for it.
-    assert {503, _} = post_chat(c.http)
+    # An ordinary request is admitted: it dials, and both upstreams refuse the connection.
+    # Its two grants were never dispatched, so they are released.
+    assert {502, _} = post_chat(c.http)
     assert %{receipts: 2} = Store.stats(c.receipts)
     snap = Authority.snapshot(third)
-    assert %{active: 0, encumbered_units: @budget, spent_units: 0, available_units: 0} = snap
-    assert Map.keys(snap.grants) |> Enum.sort() == Enum.sort([held, sent, rest])
+    assert %{active: 0, spent_units: 0} = snap
+    assert snap.encumbered_units == @many + 1
+    tried = Map.values(Map.drop(snap.grants, [held, sent, rest]))
+    assert [%{state: :released}, %{state: :released}] = tried
     assert snap.grants[sent].state == :unresolved and snap.grants[rest].state == :unresolved
 
     # The receipts store outlived both; the composition lost nothing.

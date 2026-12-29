@@ -6,7 +6,7 @@ defmodule Telelem.Instance do
         {Telelem.Instance,
          id: :gw_a,                                # child-spec id, must be distinct
          scope: %{route: "chat", tenant: "acme"},  # human scope; may equal another instance's
-         limits: %{slots: 2, units: 10},
+         limits: %{slots: 2, units: 10},           # units: :infinity counts and never refuses
          spool_dir: "/tmp/a",
          clock: {Telelem.Instance.ManualClock, clock_pid},   # default SystemClock
          reserve_ttl: 50,                          # ms, or nil for no TTL

@@ -177,6 +177,18 @@ defmodule Telelem.Admission.BoundedLedgerTest do
     assert {:error, :insufficient_units, ^late} = Ledger.reserve(late, :next, :owner, 1)
   end
 
+  test "with unlimited units only the slots refuse, and every unit is still counted" do
+    iid = Ledger.new_instance_id()
+    l = Ledger.new(%{slots: 1, units: :infinity}, iid, 64)
+    l = Enum.reduce(1..1_000, l, &dispatched/2)
+    assert %{encumbered_units: 1_000, available_units: :infinity} = Ledger.snapshot(l)
+    assert Ledger.consistent?(l) and map_size(l.grants) == 64
+
+    assert {:ok, _, l} = Ledger.reserve(l, :huge, :owner, 1_000_000_000_000)
+    assert {:error, :no_slot, ^l} = Ledger.reserve(l, :next, :owner, 1)
+    assert {:error, :invalid_units, _} = Ledger.reserve(l, :none, :owner, :infinity)
+  end
+
   # -- a removed grant ---------------------------------------------------------
 
   test "a removed grant: unknown, or stale from an earlier incarnation; its op id is new again" do
