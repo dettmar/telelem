@@ -683,16 +683,13 @@ defmodule RouteStore.LargeBodiesTest do
       [:close]
     ]
 
-    mixer =
-      spawn_link(fn ->
-        mix = fn mix ->
-          script(g, Enum.random(faults))
-          Process.sleep(3)
-          mix.(mix)
-        end
-
-        mix.(mix)
-      end)
+    # Drawn per request: of every six at an upstream, each gets another fault, in random
+    # order. Changed by the clock instead, a whole run could go by without a refusal.
+    for lane <- [:a, :b] do
+      mixed = List.to_tuple(for _ <- 1..40, fault <- Enum.shuffle(faults), do: fault)
+      drawn = :atomics.new(1, [])
+      script(g, fn -> elem(mixed, :atomics.add_get(drawn, 1, 1) - 1) end, lane)
+    end
 
     killer =
       spawn_link(fn ->
@@ -714,10 +711,8 @@ defmodule RouteStore.LargeBodiesTest do
       |> Enum.map(fn {:ok, s} -> s end)
       |> Enum.frequencies()
 
-    for pid <- [mixer, killer] do
-      Process.unlink(pid)
-      Process.exit(pid, :kill)
-    end
+    Process.unlink(killer)
+    Process.exit(killer, :kill)
 
     empty!(g)
     send(watcher, :stop)
@@ -727,10 +722,13 @@ defmodule RouteStore.LargeBodiesTest do
     assert Map.get(statuses, 200, 0) > 0
     assert Map.get(statuses, 503, 0) > 0, inspect(statuses)
 
-    # Once at an upstream, or once at each.
+    # Once at an upstream, or once at each. Some were at each: "a" refused every sixth, and
+    # the killed processes are too few to stop all of those retries.
     arrived = arrivals()
     assert arrived == Enum.uniq(arrived)
-    assert length(arrived) > arrived |> Enum.uniq_by(&elem(&1, 0)) |> length()
+    lanes = arrived |> Enum.map(&elem(&1, 1)) |> Enum.frequencies()
+    twice = length(arrived) - (arrived |> Enum.uniq_by(&elem(&1, 0)) |> length())
+    assert twice > 0, inspect(lanes)
 
     script(g, whole())
     assert %{status: 200} = parsed(chat!(g, body(limit)))
@@ -934,6 +932,13 @@ defmodule RouteStore.LargeBodiesTest do
   # What both lanes, or one, do with their next requests.
   defp script(g, steps), do: for(lane <- [:a, :b], do: script(g, steps, lane))
   defp script(g, steps, lane), do: true = :ets.insert(g.does, {lane, steps})
+
+  # A script can be a function that gives the steps for one request.
+  defp does(table, lane) do
+    steps = :ets.lookup_element(table, lane, 2)
+    if is_function(steps), do: steps.(), else: steps
+  end
+
   defp whole, do: [@head, chunk(all("answer")), @last]
 
   # Options: `deadline_ms`, `body_ms`, `limit` of the budget, `new` (the one deployment whose
@@ -949,7 +954,7 @@ defmodule RouteStore.LargeBodiesTest do
         port =
           case opts[lane] do
             nil ->
-              Peer.start(pki, fn _ -> :ets.lookup_element(does, lane, 2) end, &{lane, &1}).port
+              Peer.start(pki, fn _ -> does(does, lane) end, &{lane, &1}).port
 
             :refusing ->
               refusing_port()
