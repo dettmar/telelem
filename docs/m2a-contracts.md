@@ -130,7 +130,7 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 | Limit | Value |
 | --- | --- |
-| Memory for all requests together | 85 % of the memory, less what the gateway itself needs: what it had in use at the start plus 32 MiB, at least 200 MiB |
+| Memory for all requests together | 85 % of the memory, less what the gateway itself needs: its private memory at the start plus 32 MiB, at least 200 MiB |
 | Slots: attempts at once | As many as fit into that at 1,664 KiB each, or fewer if the open files allow fewer |
 | Client connections | Two for each slot and 64 more, in four equal groups |
 | Upstream connections kept between requests | One for every four slots, at least 16 |

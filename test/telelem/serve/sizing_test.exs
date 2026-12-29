@@ -38,15 +38,15 @@ defmodule Telelem.Serve.SizingTest do
   property "whatever the box: everything fits into it, and one slot more would not" do
     check all(
             memory <- integer((100 * @mib)..(256 * @gib)),
-            in_use <- integer(0..(400 * @mib)),
+            private <- integer(0..(400 * @mib)),
             others <- integer(0..@gib),
             files <- integer(1..65_536)
           ) do
-      box = Box.box(memory: memory, in_use: in_use, others: others, open_files: files)
+      box = Box.box(memory: memory, private: private, others: others, open_files: files)
 
       case Sizing.derive(box) do
         {:ok, s} ->
-          assert s.base >= in_use + 32 * @mib and s.base >= 200 * @mib
+          assert s.base == max(private + 32 * @mib, 200 * @mib)
           assert s.base + s.requests <= memory * 0.85
           assert s.slots * s.stream <= s.requests
           assert Sizing.files(s.slots) <= files
@@ -74,7 +74,7 @@ defmodule Telelem.Serve.SizingTest do
         {:error, :memory_too_small, needed} ->
           # A limit that would do, of which others use the same as now.
           assert needed > memory + others
-          enough = Box.box(memory: needed - others, in_use: in_use)
+          enough = Box.box(memory: needed - others, private: private)
           assert {:ok, %{slots: 8}} = Sizing.derive(enough)
           less = %{enough | memory: enough.memory - 2}
           assert {:error, :memory_too_small, _} = Sizing.derive(less)
@@ -115,6 +115,7 @@ defmodule Telelem.Serve.SizingTest do
              "memory_mib" => 512,
              "memory_from" => "cgroup",
              "others_mib" => 0,
+             "in_use_mib" => 0,
              "base_mib" => 200,
              "requests_mib" => 235,
              "stream_kib" => 1_664,
@@ -168,7 +169,8 @@ defmodule Telelem.Serve.SizingTest do
   defp v2(dir, over) do
     c = Map.merge(%{max: nil, high: nil, used: @own, alone: false, below: 0}, Map.new(over))
     bytes = fn n -> if n, do: "#{n * @mib}\n", else: "max\n" end
-    pids = if c.alone, do: "#{System.pid()}\n", else: "1\n#{System.pid()}\n"
+    # This VM can itself be PID 1.
+    pids = if c.alone, do: "#{System.pid()}\n", else: "#{System.pid()}\n88#{System.pid()}\n"
 
     %{
       (dir <> "memory.max") => bytes.(c.max),
@@ -298,16 +300,37 @@ defmodule Telelem.Serve.SizingTest do
     below = [max: 512, used: used, alone: true, below: 1]
     assert mib([v2(@top, below)]) == {512 - kernel, :cgroup, kernel}
 
+    # The VM's own helper, which a real cgroup always has, is no other. Anything else is, also
+    # a child, since PID 1 is given those of others.
+    me = System.pid()
+
+    for {name, parent, others} <- [
+          {"erl_child_setup", me, 0},
+          {"erl_child_setup", "1#{me}", kernel},
+          {"something", me, kernel},
+          {nil, nil, kernel}
+        ] do
+      files = %{(@top <> "cgroup.procs") => "#{me}\n99#{me}\n"}
+      status = if name, do: "Name:\t#{name}\nPid:\t99#{me}\nPPid:\t#{parent}\n"
+      files = if status, do: Map.put(files, "/proc/99#{me}/status", status), else: files
+      seen = mib([v2(@top, max: 512, used: used, alone: true), files])
+      assert {name, parent, seen} == {name, parent, {512 - others, :cgroup, others}}
+    end
+
     # 25 of the shared memory are this process's, the other 40 are not.
     tmpfs = [max: 512, used: used + 40, shared: 65, alone: true]
     assert mib([v2(@top, tmpfs)]) == {472, :cgroup, 40}
 
-    # `in_use` has the kernel's part too, and it is in `base` once.
-    rollup = %{"/proc/self/smaps_rollup" => @rollup}
-    {:ok, box} = read(Map.merge(rollup, v2(@top, max: 512, used: 180, alone: true)))
-    assert box.in_use == 180 * @mib
-    {:ok, s} = Sizing.derive(box)
-    assert s.base == 212 * @mib and s.requests == div(512 * @mib * 85, 100) - 212 * @mib
+    # Its own memory is subtracted once, in `base`: all of the 512 are there to share.
+    for {private, base} <- [{125, 200}, {300, 332}] do
+      rollup = "Pss_Anon:  #{private * @kib} kB\nPss_Shmem:  #{25 * @kib} kB\n"
+      files = v2(@top, max: 512, used: private + 37, alone: true)
+      {:ok, box} = read(Map.put(files, "/proc/self/smaps_rollup", rollup))
+      assert {box.in_use, box.others} == {(private + 37) * @mib, 0}
+      {:ok, s} = Sizing.derive(box)
+      assert s.base == base * @mib
+      assert s.requests == div(512 * @mib * 85, 100) - base * @mib
+    end
   end
 
   test "every cgroup above that can be seen: the one that leaves the least" do

@@ -25,8 +25,9 @@ defmodule Telelem.Serve.Sizing do
   What cannot be read is an error, never a guess.
 
   **This process's own memory** counts once, in `base`, and must not count as used by others
-  too. If it is alone in a cgroup of version 2, as in its container, all that is charged
-  there is its own, the kernel's memory for it included; only files in a tmpfs are not.
+  too. If it is alone in a cgroup of version 2, as in its container, but for the helper process
+  that the VM always has, all that is charged there is its own, the kernel's memory for it
+  included; only files in a tmpfs are not.
   Otherwise its own is what `smaps_rollup` says is its own: private memory, and the JIT's code,
   which is shared memory that `RssAnon` leaves out. Its share of the kernel's memory, about
   4 MiB, then counts as used by others, which gives a few slots less and never more.
@@ -40,7 +41,7 @@ defmodule Telelem.Serve.Sizing do
   ## What follows
 
       usable      = 85 % of memory
-      base        = in use + 32 MiB, at least 200 MiB
+      base        = private memory in use + 32 MiB, at least 200 MiB
       requests    = usable - base                   shared by all requests (`BodyBudget`)
       slots       = the lower of requests / stream
                     and what the open files allow
@@ -73,7 +74,9 @@ defmodule Telelem.Serve.Sizing do
       the figure. A larger one costs 4.5 bytes for each byte above 16 KiB
       (`Telelem.Wire.BodyBudget.body_cost/1`): 4.17 was measured with bodies of 1 to 297 KB,
       up to 4.42 at the end of the interval, and 4.0 to 4.3 with 1 to 16 MiB.
-    * **`base`.** 132 to 164 MiB were in use without a request.
+    * **`base`.** 141 to 160 MiB were in use without a request, 4 s after each of 16 starts,
+      with 25 of the JIT and 4 of the kernel in it. When the limits are read it is at least
+      10 to 15 more, what the start itself left. So the 32 are added to the private memory alone.
 
   **The 15 % that are left** are for what was not measured: events larger than 16 KB, long
   routes, a stopped client together with a large body, a second attempt while the first
@@ -104,6 +107,7 @@ defmodule Telelem.Serve.Sizing do
     :memory,
     :memory_from,
     :others,
+    :in_use,
     :base,
     :cpus,
     :open_files,
@@ -124,6 +128,7 @@ defmodule Telelem.Serve.Sizing do
           memory: pos_integer(),
           memory_from: :cgroup | :machine,
           others: non_neg_integer(),
+          in_use: non_neg_integer(),
           base: pos_integer(),
           cpus: pos_integer(),
           open_files: pos_integer(),
@@ -140,7 +145,8 @@ defmodule Telelem.Serve.Sizing do
         }
 
   @typedoc """
-  What the box has: bytes, and counts. `memory` includes `in_use`. It is not above 0 if others
+  What the box has: bytes, and counts. `memory` includes `in_use`, all that this process has,
+  of which `private` is without shared and the kernel's memory. It is not above 0 if others
   use the whole limit. `memory` and `others` together are the limit, if `memory_from` is
   `:cgroup`; else `others` is 0.
   """
@@ -149,6 +155,7 @@ defmodule Telelem.Serve.Sizing do
           memory_from: :cgroup | :machine,
           others: non_neg_integer(),
           in_use: non_neg_integer(),
+          private: non_neg_integer(),
           cpus: pos_integer(),
           open_files: pos_integer()
         }
@@ -190,6 +197,7 @@ defmodule Telelem.Serve.Sizing do
       {:ok,
        Map.merge(Enum.min_by(limited ++ [machine], & &1.memory), %{
          in_use: own,
+         private: process.private,
          cpus: :erlang.system_info(:schedulers_online),
          open_files: min(files, :erlang.system_info(:port_limit))
        })}
@@ -203,12 +211,12 @@ defmodule Telelem.Serve.Sizing do
     with {:ok, text} <- read.("/proc/self/smaps_rollup"),
          {:ok, anon} <- kib(text, "Pss_Anon"),
          {:ok, shared} <- kib(text, "Pss_Shmem") do
-      {:ok, %{memory: anon + shared, shared: shared}}
+      {:ok, %{memory: anon + shared, private: anon, shared: shared}}
     else
       _ ->
         with {:ok, status} <- memory_file(read, "/proc/self/status"),
              {:ok, anon} <- kib(status, "RssAnon"),
-             do: {:ok, %{memory: anon, shared: 0}}
+             do: {:ok, %{memory: anon, private: anon, shared: 0}}
     end
   end
 
@@ -342,16 +350,30 @@ defmodule Telelem.Serve.Sizing do
     end
   end
 
-  # Whether this process is the only one in this cgroup and those below it. Version 1 does
-  # not say whether there are any below.
+  # Whether this process, with the VM's helper, is the only one in this cgroup and those
+  # below it. Version 1 does not say whether there are any below.
   defp alone?(:v1, _dir, _read), do: false
 
   defp alone?(:v2, dir, read) do
     with {:ok, pids} <- read.(dir <> "cgroup.procs"),
-         {:ok, below} <- read.(dir <> "cgroup.stat") do
-      pids == System.pid() <> "\n" and stat(below, "nr_descendants") == {:ok, 0}
+         {:ok, below} <- read.(dir <> "cgroup.stat"),
+         {:ok, 0} <- stat(below, "nr_descendants") do
+      {me, others} = pids |> String.split() |> Enum.split_with(&(&1 == System.pid()))
+      me != [] and Enum.all?(others, &helper?(&1, read))
     else
       _ -> false
+    end
+  end
+
+  # The VM starts `erl_child_setup` by itself, always, to start other programs with. Being a
+  # child is not enough: as PID 1 this process is given the children of others that ended.
+  defp helper?(pid, read) do
+    case read.("/proc/#{pid}/status") do
+      {:ok, status} ->
+        status =~ ~r/^Name:\terl_child_setup$/m and status =~ ~r/^PPid:\t#{System.pid()}$/m
+
+      _ ->
+        false
     end
   end
 
@@ -379,7 +401,7 @@ defmodule Telelem.Serve.Sizing do
   @spec derive(box()) ::
           {:ok, t()} | {:error, :memory_too_small | :open_files_too_few, pos_integer()}
   def derive(%{memory: memory, in_use: in_use, open_files: files} = box) do
-    base = max(in_use + @base_extra, @base_min)
+    base = max(box.private + @base_extra, @base_min)
     requests = div(memory * @usable_percent, 100) - base
     by_memory = Integer.floor_div(requests, @stream)
     by_files = by_files(files)
@@ -402,6 +424,7 @@ defmodule Telelem.Serve.Sizing do
            memory: memory,
            memory_from: box.memory_from,
            others: box.others,
+           in_use: in_use,
            base: base,
            cpus: box.cpus,
            open_files: files,
@@ -440,6 +463,7 @@ defmodule Telelem.Serve.Sizing do
       memory_mib: div(s.memory, @mib),
       memory_from: s.memory_from,
       others_mib: div(s.others, @mib),
+      in_use_mib: div(s.in_use, @mib),
       base_mib: div(s.base, @mib),
       requests_mib: div(s.requests, @mib),
       stream_kib: div(s.stream, 1_024),
