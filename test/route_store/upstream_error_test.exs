@@ -642,7 +642,8 @@ defmodule RouteStore.UpstreamErrorTest do
         tenant: @tenant,
         route: @route,
         bindings: bindings,
-        auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
+        auth: {:bearer_sha256, :crypto.hash(:sha256, @token)},
+        limits: Telelem.Test.Serve.Box.limits()
       })
 
     c

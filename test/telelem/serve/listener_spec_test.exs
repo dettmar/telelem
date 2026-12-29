@@ -31,16 +31,20 @@ defmodule Telelem.Serve.ListenerSpecTest do
 
   @groups [:http_options, :http_1_options, :http_2_options, :websocket_options]
 
-  test "the policy is exactly the fixed value, every time" do
-    assert ListenerSpec.options() == @expected
-    assert ListenerSpec.options() === ListenerSpec.options()
-    assert function_exported?(ListenerSpec, :options, 0)
-    refute function_exported?(ListenerSpec, :options, 1)
+  test "the policy is exactly the fixed value, but for the number of connections" do
+    assert ListenerSpec.options(512) == @expected
+    other = put_in(@expected, [:thousand_island_options, :num_connections], 94)
+    assert ListenerSpec.options(376) == other
+    # Only what divides evenly over the acceptors.
+    for bad <- [0, -4, 510, 512.0, nil],
+        do: assert_raise(FunctionClauseError, fn -> ListenerSpec.options(bad) end)
+
+    refute function_exported?(ListenerSpec, :options, 0)
     refute function_exported?(ListenerSpec, :child_spec, 1)
   end
 
   test "no key appears twice at any level" do
-    opts = ListenerSpec.options()
+    opts = ListenerSpec.options(512)
     assert Keyword.keys(opts) == Enum.uniq(Keyword.keys(opts))
 
     for {_group, sub} <- opts, is_list(sub) do
@@ -49,7 +53,7 @@ defmodule Telelem.Serve.ListenerSpecTest do
   end
 
   test "it is not runnable and carries no bind, TLS, plug or handler config" do
-    opts = ListenerSpec.options()
+    opts = ListenerSpec.options(512)
 
     for key <- [
           :plug,
@@ -79,7 +83,7 @@ defmodule Telelem.Serve.ListenerSpecTest do
   end
 
   test "policy semantics: HTTPS HTTP/1.1, bounded reuse, no HTTP/2, WebSocket or compression" do
-    opts = ListenerSpec.options()
+    opts = ListenerSpec.options(512)
     assert opts[:scheme] == :https
     assert opts[:startup_log] == false
     assert opts[:http_1_options][:enabled] == true
@@ -118,7 +122,7 @@ defmodule Telelem.Serve.ListenerSpecTest do
       websocket_options: attr_keys(source, "websocket_keys")
     }
 
-    opts = ListenerSpec.options()
+    opts = ListenerSpec.options(512)
     assert Keyword.keys(opts) -- valid.top == []
 
     for group <- @groups do
@@ -135,7 +139,7 @@ defmodule Telelem.Serve.ListenerSpecTest do
           into: %{},
           do: {name, typed_keys(ast)}
 
-    opts = ListenerSpec.options()
+    opts = ListenerSpec.options(512)
     assert Keyword.keys(opts) -- Map.keys(typed.options) == []
 
     for group <- @groups do
@@ -154,7 +158,7 @@ defmodule Telelem.Serve.ListenerSpecTest do
     server_keys = ThousandIsland.ServerConfig.__struct__() |> Map.from_struct() |> Map.keys()
     handler_keys = ThousandIsland.HandlerConfig.__struct__() |> Map.from_struct() |> Map.keys()
 
-    for key <- Keyword.keys(ListenerSpec.options()[:thousand_island_options]) do
+    for key <- Keyword.keys(ListenerSpec.options(512)[:thousand_island_options]) do
       assert key in server_keys
     end
 

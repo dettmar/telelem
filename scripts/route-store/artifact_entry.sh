@@ -54,6 +54,10 @@
 # (stdout_unexpected, stderr_unexpected, exit 5). This authorizes no serving and changes
 # nothing about core-dump or host policy, or the lifetime observer policy; each remains a
 # separate decision.
+# Before step 5 it sets the soft limit of open files to the hard one, but to no more than
+# 65536: docker's usual soft limit, 1024, would allow only 274 streams at once. This refuses
+# nothing: the VM reads the limit that it really has and sizes itself by it
+# (Telelem.Serve.Sizing).
 # Then exec the lock wrapper on /sbx/store, which execs erl, which execs beam.smp: one
 # PID (the container's PID 1), holding the locked descriptor. erl boots the artifact in
 # embedded mode, so only the artifact's code runs; RouteStore.Foreground (in the
@@ -116,6 +120,15 @@ got=$(/usr/bin/sha256sum 2>/dev/null <"$ERL_INETRC") || boot_refuse entry_resolv
 A=/opt/artifact
 rs_artifact "$A" "$artifact_sha" "$commit" || boot_refuse "entry_$RS_ARTIFACT_CODE"
 R=$A/rt/releases/0.1.0
+
+# The open files (see the header): `ulimit` is a builtin of this shell.
+files=$(ulimit -H -n) || files=
+case $files in
+  unlimited) files=65536 ;;
+  '' | *[!0-9]*) files= ;;
+  *) [ "$files" -le 65536 ] || files=65536 ;;
+esac
+[ -z "$files" ] || ulimit -S -n "$files" 2>/dev/null || :
 
 # 5. The output sinks, immediately before the final exec (see the header): after them,
 # fds 1 and 2 are /dev/null for the shell and everything it execs, and fd 3 is the

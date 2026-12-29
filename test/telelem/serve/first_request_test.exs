@@ -8,7 +8,7 @@ defmodule Telelem.Serve.FirstRequestTest do
   The child (`test/support/serve/first_request_child.exs`, see its header) runs the
   production `RouteStore.Foreground.Composition`, unmodified, with the authentication
   choice of a v2 boot manifest (the token's SHA-256), behind the entry's own v2 bind
-  step, `RouteStore.Foreground.rehearsal_bind/4`. The client is Elixir (Mint), not the
+  step, `RouteStore.Foreground.rehearsal_bind/5`. The client is Elixir (Mint), not the
   OpenAI SDK. One child per route:
 
     * one attempt, no fallback, only "a" bound;

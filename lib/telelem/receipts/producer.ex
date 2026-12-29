@@ -262,12 +262,13 @@ defmodule Telelem.Receipts.Producer do
   defp limits?(_, _), do: false
 
   # Contract §2 ceilings. The only definition: Telelem.Handoff and
-  # Telelem.Serve.Primary both ask within_ceilings?/1.
-  @ceilings %{max_pending: 1_024, max_retained: 32_768, max_event_bytes: 512}
+  # Telelem.Serve.Primary both ask within_ceilings?/1. The first two are those of the
+  # most slots that 65,536 open files allow (Telelem.Serve.Sizing), rounded up.
+  @ceilings %{max_pending: 65_536, max_retained: 524_288, max_event_bytes: 512}
 
   @doc """
   Whether a store's actual `limits`, as `binding/2` returns them, are within
-  the contract §2 ceilings: at most 1,024 pending and 32,768 retained records,
+  the contract §2 ceilings: at most 65,536 pending and 524,288 retained records,
   and 512 bytes per event. `loss_slots` has no ceiling.
   """
   @spec within_ceilings?(%{

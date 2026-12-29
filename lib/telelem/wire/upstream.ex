@@ -148,7 +148,7 @@ defmodule Telelem.Wire.Upstream do
   counts and socket buffer sizes, and whose relations `Limits.new/1`
   accepts), `:gate`, and optionally `:terminal_deadline` equal to the gate's
   deadline, `:reuse` ("Kept connections"), `:long`, a boolean ("Long routes"), and
-  `:share` ("Large bodies"), without which a body above `BodyBudget.free_bytes/0` is
+  `:share` ("The request's share"), without which a body above `BodyBudget.free_bytes/0` is
   refused; each once. Legacy attempts and
   the `Limits` defaults are not affected by these checks. `:lane`, `:path` and
   any other key are refused: the destination, trust and transport options
@@ -274,7 +274,7 @@ defmodule Telelem.Wire.Upstream do
   with a body above 1 MiB the attempt then ends with `{:protocol_violation, :too_early}` and
   the claim `:possible`, and not as a success: the `[DONE]` is not passed on.
 
-    * This is asked only for a request with a share (`share:`). Directly after the write the
+    * This is asked only for a request with such a body. Directly after the write the
       attempt notes how much the connection was given to send so far (`BodyBudget.sent/1`),
       and `BodyBudget.arrived?/2` says whether all of that is acknowledged. It asks every
       20 ms and with each delivery until the answer is yes, and a last time before the
@@ -374,16 +374,18 @@ defmodule Telelem.Wire.Upstream do
   an unfinished chunk header that fills it, the limit goes on. Once the read side has
   ended neither limit applies: the upstream has nothing more to say.
 
-  ## Large bodies (`share:`, D-065)
+  ## The request's share (`share:`, D-065, D-082)
 
-  A body above `BodyBudget.free_bytes/0` (1 MiB) comes with its share of
+  In the ordinary composition every request comes with its share of
   `Telelem.Wire.BodyBudget`. `Telelem.Wire.OwnerGuard` names this process there before the
-  GO. The attempt itself names its connection's TLS processes and port directly before it
-  sends, which also makes every close of that socket throw away what is still queued, until
-  the upstream has the whole request ("An answer that is too early").
-  If that fails, nothing is sent and the attempt ends, with the claim `:possible`. After
-  such a body the connection is always closed, whatever the end: its TLS processes would
-  keep copies. It may have come from the holder.
+  GO. The attempt itself names its connection's TLS processes directly before it sends. If
+  that fails, nothing is sent and the attempt ends, with the claim `:possible`. Once the
+  holder has the connection, those processes let go of the share (`BodyBudget.kept/4`).
+
+  **A body above `BodyBudget.free_bytes/0` (1 MiB)** needs a share. Its connection's port is
+  named too, which also makes every close of that socket throw away what is still queued,
+  until the upstream has the whole request ("An answer that is too early"). After such a
+  body the connection is always closed, whatever the end. It may have come from the holder.
 
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
@@ -665,7 +667,7 @@ defmodule Telelem.Wire.Upstream do
       do: gate_error(":body must be a binary of at most max_request_body bytes")
 
     unless BodyBudget.share?(opts[:share]) or
-             (opts[:share] == nil and byte_size(body) <= BodyBudget.free_bytes()),
+             (opts[:share] == nil and not BodyBudget.large?(byte_size(body))),
            do: gate_error(":share must be a BodyBudget share, and a large body needs one")
 
     %{target: target, deadline: deadline}
@@ -778,7 +780,7 @@ defmodule Telelem.Wire.Upstream do
       stop_token: if(guard, do: guard.token),
       # nil, or the guarded owner's activation limit A.
       until: if(guard, do: guard.until),
-      # nil, or a share of the BodyBudget (see "Large bodies").
+      # nil, or a share of the BodyBudget (see "The request's share").
       share: if(gate, do: opts[:share]),
       # nil, or %{holder:, key:} (see "Kept connections").
       reuse: if(gate, do: reuse(opts[:reuse], gate.target, limits)),
@@ -985,7 +987,7 @@ defmodule Telelem.Wire.Upstream do
   defp given_back?(%{reuse: r} = s, :finished) when r != nil do
     # Passive last: `touched?/1` below then sees everything that was delivered.
     clean? =
-      byte_size(s.body) <= BodyBudget.free_bytes() and not s.late and s.rest == "" and
+      not BodyBudget.large?(byte_size(s.body)) and not s.late and s.rest == "" and
         Mint.HTTP.open?(s.conn) and
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
         not unsent?(s) and (not s.armed or Holder.passive?(s.sock))
@@ -993,8 +995,12 @@ defmodule Telelem.Wire.Upstream do
     lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
     go? = fn -> check(s) == :ok end
 
-    clean? and not Holder.touched?(s.sock) and go?.() and
-      Holder.give(r.holder, r.key, lease, go?) == :ok
+    given? =
+      clean? and not Holder.touched?(s.sock) and go?.() and
+        Holder.give(r.holder, r.key, lease, go?) == :ok
+
+    if given?, do: BodyBudget.kept(s.share, s.sock, byte_size(s.body))
+    given?
   end
 
   defp given_back?(_, _), do: false
@@ -1197,7 +1203,11 @@ defmodule Telelem.Wire.Upstream do
     ]
 
     # Not sent, but the permission is used, as in last_look/1.
-    if BodyBudget.sending(s.share, s.sock) == :error, do: stop(s, {:dispatch_error, :closed})
+    bytes = byte_size(s.body)
+
+    if BodyBudget.sending(s.share, s.sock, bytes) == :error,
+      do: stop(s, {:dispatch_error, :closed})
+
     s = %{s | since_ms: now_ms()}
 
     case Mint.HTTP.request(s.conn, "POST", s.path, headers, s.body) do
@@ -1205,7 +1215,7 @@ defmodule Telelem.Wire.Upstream do
         s = %{s | conn: conn, ref: ref, dispatched: true}
         sending? = s.gate != nil and unsent?(s)
         by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
-        ask? = s.share != nil
+        ask? = s.share != nil and BodyBudget.large?(bytes)
         if ask?, do: Process.send_after(self(), @look, @look_ms)
         loop(%{s | send_by: by, sent: if(ask?, do: BodyBudget.sent(s.sock))})
 

@@ -38,6 +38,10 @@
 #      key material                                                               -> 5
 #      v2 and v3, next: this network namespace is loopback-only (loopback_only/2,
 #      below), else network_not_loopback                                          -> 6
+#      Every version, next: the limits, from what this machine or container has
+#      (Telelem.Serve.Sizing), read here once and never again. A box that is too small or
+#      cannot be read is refused, with what would be enough (needs_mib or
+#      needs_open_files)                                                          -> 6
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
 #   9. L2: the same lock (descriptor, device, inode) still held                    -> 4
 #  10. G2: a fresh RuntimeGate pass, immediately before the store; stop pending? as 8
@@ -47,10 +51,10 @@
 #  13. pre-bind, only after a successful fetch:
 #        0. the composition, which itself opens no listener, once (io.compose, production
 #           RouteStore.Foreground.Composition.start/1, above): the exact store pid,
-#           tenant, route and the step-7 Bindings and authentication choice
+#           tenant, route and the step-7 Bindings, authentication choice and limits
 #           (retained, not re-read) -> a spool-free Instance, which may restart its
 #           authority, a bounded receipts store, a holder of upstream connections, a
-#           switch between the two deployments, a budget for large request bodies, a
+#           switch between the two deployments, a budget for the requests' memory, a
 #           Serve.Tree, the Ops.Context over that
 #           exact store, the Primary config and inert HTTP plug options. No socket,
 #           listener, dial or request. A composition that does not start has stopped what
@@ -66,8 +70,9 @@
 #             v1  io.bind.(material): in production a constant that ignores the
 #                 material, returns :ok and binds nothing. Only :ok is accepted;
 #             v2 and v3
-#                 io.rehearsal_bind.(material, composition's HTTP options): in production
-#                 rehearsal_bind/4, which is Telelem.Serve.Listener.start/4 with this same
+#                 io.rehearsal_bind.(material, composition's HTTP options, the most client
+#                 connections): in production
+#                 rehearsal_bind/5, which is Telelem.Serve.Listener.start/5 with this same
 #                 gate (b) as the final check, behind a closed admission (below). That
 #                 gate runs again, in full, in the listen callback, right before the
 #                 listen. Only {:ok, %Listener{}} is accepted; the ctx then owns it.
@@ -90,7 +95,8 @@
 #      Other messages, including DOWNs of other monitors, are left in the mailbox and
 #      do not affect the decision. A stop, store exit or component exit that arrives
 #      during a G3 and bind step that both succeeded is caught here.
-#  15. "ready": the store is open under the lock and composed. v1: listener "none",
+#  15. "ready": the store is open under the lock and composed. Its `limits` are those of
+#      step 7, with what set them (Telelem.Serve.Sizing.to_map/1). v1: listener "none",
 #      serving "not_authorized". v2 and v3: listener "bound", listener_port (the port
 #      read back from the listener), serving "synthetic_rehearsal" (below). That write may
 #      block for any time ("Output", below), so with these two the checks 14a to 14d are
@@ -318,6 +324,7 @@ defmodule RouteStore.Foreground.Composition do
   #   0. the spec: the exact FileStore pid, the tenant and route, the Sandbox
   #      Bindings that BootCheck already validated (retained, never re-read: only the
   #      pure Bindings.check/1 runs on them), with bindings.tenant_id == tenant, and
+  #      the limits of step 7 (a Telelem.Serve.Sizing), which size every component below, and
   #      BootCheck's authentication choice, which gives the one callback:
   #        :deny_all                  deny_all/1;
   #        {:bearer_sha256, digest}   Telelem.Serve.Bearer over that one 32-byte digest
@@ -336,19 +343,19 @@ defmodule RouteStore.Foreground.Composition do
   #      :none_sandbox_rehearsal, no spool_dir, no worker is ever started) that may restart
   #      its authority up to @authority_restarts times within @authority_restart_s seconds;
   #   2. that instance's handle (two calls, 5000 ms each);
-  #   3. a bounded Telelem.Receipts.Store (mode :sandbox, @receipt_limits);
+  #   3. a bounded Telelem.Receipts.Store (mode :sandbox, receipts_opts/1);
   #   4. a Telelem.Wire.Holder under its own supervisor (Holder.start_supervisor/1), which
   #      keeps upstream connections between requests, then a Telelem.Serve.Switch,
   #      which sends new requests to the backup while the preferred deployment keeps
-  #      failing, then a Telelem.Wire.BodyBudget, the memory that request bodies above
-  #      1 MiB may use together, then a Telelem.Serve.Tree root;
+  #      failing, then a Telelem.Wire.BodyBudget, the memory that all requests may use
+  #      together, then a Telelem.Serve.Tree root;
   #   5. Telelem.Ops.Context {mode :sandbox, store {FileStore, exact pid}, revisions
   #      Telelem.Route.Revision}; Ingress.config/1 with the retained bindings, the
   #      step-0 callback, the switch and max_attempts: 2 (a route revision with two
   #      attempts and fallback_on_refusal gets one backup, only after a proved connect
   #      refusal or a complete 429 or 503, or with retry_failures after most other failures
   #      before any output reaches the client; a one-attempt revision gets none), and a body of at most 1 MiB, or 16 MiB
-  #      on a long route; Primary.config/1 over that instance handle and
+  #      on a long route, or less there if the box is too small for that; Primary.config/1 over that instance handle and
   #      the exact receipts store, tree root, holder supervisor and body budget (it resolves
   #      the tree pins once and the canonical producer); the result must name exactly those;
   #   6. Telelem.Serve.HTTP.init/1 over that config, with the receipt read route under
@@ -366,13 +373,13 @@ defmodule RouteStore.Foreground.Composition do
   # started pid is flushed and the earlier trap_exit flag restored before start/1
   # returns. The runner therefore keeps no link to any component, and a component exit
   # reaches it only as the DOWN of an exact monitor: of the instance, the receipts store,
-  # the tree root or either pinned branch. None of these is ever restarted, re-resolved
-  # or reselected: the tree allows zero restarts, the store has no supervisor.
+  # the tree root, either pinned branch or the body budget. None of these is ever restarted,
+  # re-resolved or reselected: the tree allows zero restarts, the other two have no
+  # supervisor. A new body budget would not know what the requests in progress hold, and
+  # without one every request gets a 503.
   #
-  # The holder, the switch and the body budget are the exceptions: they have no monitor, and
-  # losing one is no loss here, and no event says so. Nothing restarts the body budget, since
-  # a new one would not know what the requests in progress hold: without it every body above
-  # 1 MiB gets a 503, and all others are served. The holder's supervisor restarts it, at most 3 times
+  # The holder and the switch are the exceptions: they have no monitor, and
+  # losing one is no loss here, and no event says so. The holder's supervisor restarts it, at most 3 times
   # within 60 seconds; after that this VM opens a new upstream connection for every attempt.
   # Nothing restarts the switch, which only owns a table that the requests use themselves:
   # without it every request goes to the preferred deployment first.
@@ -412,7 +419,7 @@ defmodule RouteStore.Foreground.Composition do
   alias Telelem.Receipts.Store
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
-  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Switch, Tree}
+  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Sizing, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.{BodyBudget, Holder, Limits, Upstream}
 
@@ -440,13 +447,13 @@ defmodule RouteStore.Foreground.Composition do
   @optional_stop_ms 250
   @call_timeout_ms 5_000
   # For synthetic loopback runs only. Nothing here limits what a real provider key could
-  # spend: that needs its own decision first. At most @slots attempts hold a slot at once.
-  # A request past that is refused at admission (503), not queued. A slot is free again once the attempt's owner
+  # spend: that needs its own decision first. At most `limits.slots` attempts hold a slot at
+  # once. A request past that is refused at admission (503), not queued. Normally the body
+  # budget has refused it before, since each request takes at least the memory that one slot
+  # was counted with. A slot is free again once the attempt's owner
   # process has exited. A refused primary gives its slot back before its backup asks for
   # one, so with every other slot taken another request can get it first: the call is then
-  # refused too, with nothing sent.
-  @slots 128
-  # Units count dispatches and cap nothing: @request_units for each attempt. A refused
+  # refused too, with nothing sent. Units count dispatches and cap nothing: @request_units for each attempt. A refused
   # primary gives its unit back. A dispatched attempt keeps it whatever its outcome, also
   # across an authority restart: nothing here settles, reconciles or refunds it. Volatile:
   # a new VM counts from zero and knows nothing of an earlier one's exposure.
@@ -458,10 +465,6 @@ defmodule RouteStore.Foreground.Composition do
   # Telelem.Instance's own defaults, stated because the foreground relies on them.
   @authority_restarts 3
   @authority_restart_s 5
-  # The receipts store's limits, at the contract §2 ceilings. An event past the first is
-  # dropped and marked, and the request goes on; past the second, finished
-  # requests lose their events, before any open one does.
-  @receipt_limits [max_pending: 1_024, max_retained: 32_768]
   @client_subject "rehearsal-client"
   @client_permissions [:dispatch, :receipt_read]
   @operator_subject "rehearsal-operator"
@@ -521,11 +524,20 @@ defmodule RouteStore.Foreground.Composition do
     }
   end
 
-  defp instance_opts(tenant, route) do
+  # What each component gets of the limits. Of the receipts store's two, an event past the
+  # first is dropped and marked, and the request goes on; past the second, finished requests
+  # lose their events, before any open one does.
+  defp receipts_opts(limits),
+    do: [mode: :sandbox, max_pending: limits.pending, max_retained: limits.retained]
+
+  defp bodies_opts(limits),
+    do: [limit: limits.requests, large: limits.large, stream: limits.stream]
+
+  defp instance_opts(tenant, route, limits) do
     [
       id: :telelem_listener_disabled,
       scope: %{tenant: tenant, route: route},
-      limits: %{slots: @slots, units: :infinity},
+      limits: %{slots: limits.slots, units: :infinity},
       keep_closed: @keep_closed,
       authority_spool: :none_sandbox_rehearsal,
       reserve_ttl: nil,
@@ -539,13 +551,14 @@ defmodule RouteStore.Foreground.Composition do
   def start(spec, starters \\ starters())
 
   def start(
-        %{store: store, tenant: tenant, route: route, bindings: b, auth: auth},
+        %{store: store, tenant: tenant, route: route, bindings: b, auth: auth, limits: limits},
         %{} = starters
       )
-      when is_pid(store) and is_binary(tenant) and is_binary(route) do
+      when is_pid(store) and is_binary(tenant) and is_binary(route) and
+             is_struct(limits, Sizing) do
     with true <- Bindings.check(b) == :ok and b.tenant_id == tenant and Revision.id?(route),
          {:ok, authenticate} <- authenticate(auth, tenant) do
-      started(store, tenant, route, {b, authenticate, ops(auth)}, starters)
+      started(store, {tenant, route, limits}, {b, authenticate, ops(auth)}, starters)
     else
       _ -> :error
     end
@@ -555,10 +568,10 @@ defmodule RouteStore.Foreground.Composition do
 
   # b_auth: {bindings, authentication callback, HTTP options for the route operations};
   # the first two only for Ingress.config/1.
-  defp started(store, tenant, route, b_auth, starters) do
+  defp started(store, scope, b_auth, starters) do
     :ok = Upstream.limit_read_ahead()
     old = Process.flag(:trap_exit, true)
-    result = steps(store, tenant, route, b_auth, starters, %{pids: [], monitors: %{}})
+    result = steps(store, scope, b_auth, starters, %{pids: [], monitors: %{}})
     acc = elem(result, tuple_size(result) - 1)
     flush_exits(acc.pids)
     Process.flag(:trap_exit, old)
@@ -576,22 +589,23 @@ defmodule RouteStore.Foreground.Composition do
   # {:ok, comp, acc} or {:error, acc}. Every step is contained, so acc always holds every
   # pid started so far (most recent first: the stop order; the holder's and the switch's as
   # {:optional, pid}, the body budget's as {:kill, pid}) and every monitor.
-  defp steps(store, tenant, route, b_auth, starters, acc) do
-    with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route), acc),
+  defp steps(store, {tenant, route, limits}, b_auth, starters, acc) do
+    with {:ok, inst, acc} <- launch(starters.instance, instance_opts(tenant, route, limits), acc),
          {:ok, handle} <- handle(inst, acc),
-         {:ok, rcpt, acc} <- launch(starters.receipts, [mode: :sandbox] ++ @receipt_limits, acc),
-         {:ok, holder, acc} <- launch(starters.holder, [], acc, :optional),
+         {:ok, rcpt, acc} <- launch(starters.receipts, receipts_opts(limits), acc),
+         {:ok, holder, acc} <- launch(starters.holder, [max_idle: limits.kept], acc, :optional),
          {:ok, switch, acc} <- launch(starters.switch, [], acc, :optional),
-         {:ok, bodies, acc} <- launch(starters.bodies, [], acc, :kill),
+         {:ok, bodies, acc} <- launch(starters.bodies, bodies_opts(limits), acc, :kill),
          {:ok, root, acc} <- launch(starters.tree, [], acc) do
-      configured(store, route, b_auth, {handle, rcpt, {holder, switch, bodies}, root}, acc)
+      parts = {handle, rcpt, {holder, switch, bodies}, root}
+      configured(store, {route, limits.max_body}, b_auth, parts, acc)
     end
   end
 
-  defp configured(store, route, {_b, _authenticate, ops} = b_auth, parts, acc) do
+  defp configured(store, route_max, {_b, _authenticate, ops} = b_auth, parts, acc) do
     {handle, rcpt, {holder, switch, bodies}, _root} = parts
 
-    with {:ok, cfg} <- primary(store, route, b_auth, parts),
+    with {:ok, cfg} <- primary(store, route_max, b_auth, parts),
          {:ok, http} <- http(cfg, ops) do
       acc = acc |> watch(cfg.tree.coordinators) |> watch(cfg.tree.guards)
 
@@ -611,16 +625,14 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  # A local pid is unlinked at once, and monitored unless its loss is no loss here.
+  # A local pid is unlinked at once, and monitored unless its loss is no loss here (:optional).
   # Any other result, or a raise, throw or exit of the starter, is a failure.
   defp launch(start, opts, acc, kind \\ :pinned) do
     case contained(fn -> start.(opts) end) do
       {:returned, {:ok, pid}} when is_pid(pid) and node(pid) == node() ->
         Process.unlink(pid)
-
-        if kind == :pinned,
-          do: {:ok, pid, %{watch(acc, pid) | pids: [pid | acc.pids]}},
-          else: {:ok, pid, %{acc | pids: [{kind, pid} | acc.pids]}}
+        acc = if kind == :optional, do: acc, else: watch(acc, pid)
+        {:ok, pid, %{acc | pids: [if(kind == :pinned, do: pid, else: {kind, pid}) | acc.pids]}}
 
       _ ->
         {:error, acc}
@@ -635,8 +647,8 @@ defmodule RouteStore.Foreground.Composition do
     end
   end
 
-  defp primary(store, route, {b, authenticate, _ops}, {handle, rcpt, optional, root}) do
-    {holder, switch, bodies} = optional
+  defp primary(store, {route, max_body}, {b, authenticate, _ops}, {handle, rcpt, more, root}) do
+    {holder, switch, bodies} = more
 
     ingress = [
       authenticate: authenticate,
@@ -646,8 +658,9 @@ defmodule RouteStore.Foreground.Composition do
       max_attempts: 2,
       deadline_ceiling_ms: Ingress.max_ceiling_ms(),
       max_body_bytes: BodyBudget.free_bytes(),
-      # D-062. Only here is a body above 1 MiB allowed at all.
-      long_body_bytes: Ingress.max_body_limit(),
+      # D-062. Only here is a body above 1 MiB allowed at all. No larger one could ever get
+      # its share, so it is a 413 and not a 503.
+      long_body_bytes: max_body,
       clock: {Telelem.Instance.SystemClock, nil},
       switch: switch
     ]
@@ -659,7 +672,7 @@ defmodule RouteStore.Foreground.Composition do
       bodies: bodies,
       tree: root,
       units: @request_units,
-      limits: Limits.new(max_request_body: Ingress.max_body_limit()),
+      limits: Limits.new(max_request_body: max_body),
       coordinator_ms: 5_000,
       grace_ms: 5_000,
       activation_ms: 5_000
@@ -724,7 +737,8 @@ defmodule RouteStore.Foreground.Composition do
     :ok
   end
 
-  # No wait: a later Process.alive?/1 from here sees the kill.
+  # The body budget has nothing to finish, also if it was lost before: that is reported by its
+  # DOWN or lost?/1, not here. No wait: a later Process.alive?/1 from here sees the kill.
   defp stop_one({:kill, pid}) do
     Process.exit(pid, :kill)
     :ok
@@ -773,7 +787,7 @@ defmodule RouteStore.Foreground do
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bindings, PathPolicy}
-  alias Telelem.Serve.{HTTP, Listener, RuntimeGate}
+  alias Telelem.Serve.{HTTP, Listener, RuntimeGate, Sizing}
 
   @name :telelem_route_store
   @sandbox_root "/sbx"
@@ -852,7 +866,7 @@ defmodule RouteStore.Foreground do
   ]
 
   @doc false
-  def runtime_codes, do: @runtime_codes ++ RuntimeGate.codes()
+  def runtime_codes, do: @runtime_codes ++ Sizing.codes() ++ RuntimeGate.codes()
 
   ## entry -------------------------------------------------------------------------------
 
@@ -1095,15 +1109,32 @@ defmodule RouteStore.Foreground do
          {:ok, l1} <- lock(io.lock.()),
          {:ok, summary, material, bindings, auth} <- boot(io.boot.()),
          :ok <- network(auth, io),
+         {:ok, limits} <- limits(io.limits.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, l2} <- lock(io.lock.()),
          :ok <- if(StoreLock.same?(l1, l2), do: :ok, else: lock(:error)),
          :ok <- runtime(io.gate.()),
          :ok <- not_opened(io.pending_stop.()),
          {:ok, pid} <- store(io.store_start.()) do
-      opened(io, opts, summary, pid, material, {bindings, auth})
+      opened(io, opts, summary, pid, material, {bindings, auth, limits})
     end
   end
+
+  # Step 7's last part (header). A box that is too small says how much would be enough.
+  defp limits({:ok, %Sizing{} = limits}), do: {:ok, limits}
+  defp limits({:error, code}), do: runtime({:refuse, [code]})
+
+  defp limits({:error, code, needed}) do
+    with {:exit, 6, [{:stdout, event}, {:stderr, text}]} <- runtime({:refuse, [code]}) do
+      {key, n} = needs(code, needed)
+      {:exit, 6, [{:stdout, Map.put(event, key, n)}, {:stderr, "#{text} (#{key}: #{n})"}]}
+    end
+  end
+
+  defp limits(_), do: {:exit, 1, internal()}
+
+  defp needs(:memory_too_small, bytes), do: {:needs_mib, ceil(bytes / 1_048_576)}
+  defp needs(:open_files_too_few, files), do: {:needs_open_files, files}
 
   # v2 and v3 only (header, "Network"); v1 binds nothing and never reads it.
   defp network(:deny_all, _io), do: :ok
@@ -1114,7 +1145,8 @@ defmodule RouteStore.Foreground do
   # it is never put in ctx, the composition, the ready event or any output. bindings
   # (the step-7 Sandbox Bindings, not re-read) and auth (the step-7 authentication
   # choice) go only to the composition; past it, only which bind step auth selects.
-  defp opened(io, opts, summary, pid, material, {bindings, auth}) do
+  # limits go to the composition, the ready event and, as one number, the bind step.
+  defp opened(io, opts, summary, pid, material, {bindings, auth, limits}) do
     ref = io.monitor.(pid)
 
     case io.store_fetch.() do
@@ -1126,11 +1158,12 @@ defmodule RouteStore.Foreground do
           tenant: opts.tenant,
           route: opts.route,
           bindings: bindings,
-          auth: auth
+          auth: auth,
+          limits: limits
         }
 
-        ctx = %{ready: ready, pid: pid, ref: ref}
-        composed(io.compose.(spec), ctx, io, {bind_step(auth), material})
+        ctx = %{ready: Map.put(ready, :limits, Sizing.to_map(limits)), pid: pid, ref: ref}
+        composed(io.compose.(spec), ctx, io, {bind_step(auth), material, limits.connections})
 
       _ ->
         closed_then(io, pid, {:exit, 3, store_refusal("fetch_failed")})
@@ -1164,15 +1197,17 @@ defmodule RouteStore.Foreground do
 
   # G3, then on exactly :ok the selected bind step at once, given the material: nothing
   # (no I/O, no mailbox read, no log) runs between the gate returning :ok and that call.
-  defp gate_then_bind(io, {step, material}, http) do
+  defp gate_then_bind(io, {step, material, connections}, http) do
     case io.gate.() do
-      :ok -> {step, bind(step, io, material, http)}
+      :ok -> {step, bind(step, io, material, http, connections)}
       other -> {:gate, other}
     end
   end
 
-  defp bind(:no_bind, io, material, _http), do: io.bind.(material)
-  defp bind(:rehearsal, io, material, http), do: io.rehearsal_bind.(material, http)
+  defp bind(:no_bind, io, material, _http, _connections), do: io.bind.(material)
+
+  defp bind(:rehearsal, io, material, http, connections),
+    do: io.rehearsal_bind.(material, http, connections)
 
   # Each step has one accepted result: no_bind cannot report a listener, and a rehearsal
   # is ready only with one.
@@ -1502,7 +1537,8 @@ defmodule RouteStore.Foreground do
       argv_ok: fn -> argv_ok?(opts) end,
       gate: gate,
       bind: &no_bind/1,
-      rehearsal_bind: fn material, http -> rehearsal_bind(material, http, admission, gate) end,
+      rehearsal_bind: &rehearsal_bind(&1, &2, &3, admission, gate),
+      limits: &limits_of_this_box/0,
       open_serving: fn -> Admission.open(admission) end,
       close_serving: fn -> Admission.close(admission) end,
       loopback_only: fn -> loopback_only(File.read(@net_dev), &interface_flags/1) end,
@@ -1531,6 +1567,8 @@ defmodule RouteStore.Foreground do
       os_pid: &System.pid/0
     }
   end
+
+  defp limits_of_this_box, do: with({:ok, box} <- Sizing.read(), do: Sizing.derive(box))
 
   defp argv_ok?(nil), do: false
 
@@ -1748,12 +1786,13 @@ defmodule RouteStore.Foreground do
 
   @doc false
   # The v2 and v3 bind step (io.rehearsal_bind): the one-shot listener on 127.0.0.1 over exactly
-  # the HTTP options that the composition built, served only while admission is open, with
+  # the HTTP options that the composition built, for at most that many client connections,
+  # served only while admission is open, with
   # gate as the final check that runs in the listen callback. Public for tests, whose VM is
   # not the artifact and cannot pass the full gate; real_io/4 passes io.gate itself.
-  def rehearsal_bind(material, %HTTP.Opts{} = http, admission, gate) do
+  def rehearsal_bind(material, %HTTP.Opts{} = http, connections, admission, gate) do
     plug = {&Admission.call/2, {admission, http}}
-    Listener.start(material, plug, @rehearsal_port, gate)
+    Listener.start(material, plug, @rehearsal_port, connections, gate)
   end
 
   @doc false

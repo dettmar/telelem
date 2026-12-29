@@ -123,7 +123,7 @@ defmodule Telelem.Serve.PrimaryTest do
     serving = start_supervised!({Store, mode: :serving}, id: :serving_store)
 
     # Exactly at the contract ceilings, then one above each.
-    ceilings = [max_pending: 1_024, max_retained: 32_768, max_event_bytes: 512]
+    ceilings = [max_pending: 65_536, max_retained: 524_288, max_event_bytes: 512]
     full = start_supervised!({Store, [mode: :sandbox] ++ ceilings}, id: :full_store)
     assert {:ok, %{store: ^full}} = Primary.config(Keyword.put(good, :store, full))
 

@@ -3,8 +3,8 @@ for f <- ~w(store_lock boot_check foreground),
 
 defmodule RouteStore.LargeBodiesTest do
   @moduledoc """
-  Request bodies above 1 MiB through the shipped `RouteStore.Foreground.Composition`, end
-  to end over real TLS on loopback:
+  The memory of requests, and bodies above 1 MiB in particular, through the shipped
+  `RouteStore.Foreground.Composition`, end to end over real TLS on loopback:
 
       raw TLS client --> Bandit with the `ListenerSpec` policy --> the composition's own
       HTTP options --> guarded attempt --> scripted TLS upstreams "a" (preferred) and "b"
@@ -27,8 +27,8 @@ defmodule RouteStore.LargeBodiesTest do
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{HTTP, ListenerSpec}
-  alias Telelem.Test.Serve.RawClient
+  alias Telelem.Serve.{HTTP, ListenerSpec, Sizing}
+  alias Telelem.Test.Serve.{Box, RawClient}
   alias Telelem.Test.Wire.Peer
   alias Telelem.Wire.BodyBudget
 
@@ -70,24 +70,42 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
-  test "1 MiB takes no share and keeps both connections, also without a budget", ctx do
+  test "1 MiB is no large body and keeps both connections, whose processes give it back", ctx do
     g = gateway!(ctx)
-    true = :erlang.suspend_process(g.c.bodies)
     sock = connect!(g)
 
     for _ <- 1..3 do
+      script(g, [@head, chunk(event("one")), :hold])
       RawClient.send!(sock, post(body(@mib)))
+      assert_receive {:a, {:holding, n}}, @t
+      # The client's connection and its two TLS processes, the attempt and its two.
+      until!(fn -> length(holders(g)) == 6 end)
+      kept = for pid <- holders(g), pid not in attempts(g), do: pid
+      assert taken(g) == 0
+      share = Sizing.stream_bytes() + BodyBudget.body_cost(@mib)
+      assert %{used: ^share, shares: 1} = BodyBudget.counts(g.c.bodies)
+
+      Peer.tell(conns(), n, [chunk(all("two")), @last])
       r = RawClient.response!(sock)
       assert r.status == 200
       assert RawClient.values(r, "connection") == []
+
+      # The share is back although all five live on, and none of them still has the body.
+      empty!(g)
+      assert length(kept) == 5
+      for pid <- kept, do: assert({pid, true} == {pid, binaries(pid) < div(@mib, 8)})
     end
 
     assert_received {:a, {:conn, 1, _}}
     refute_received {:a, {:conn, 2, _}}
-    true = :erlang.resume_process(g.c.bodies)
-    empty!(g)
     once!()
     stopped!(g)
+  end
+
+  # The bytes of all binaries that a process refers to.
+  defp binaries(pid) do
+    {:binary, list} = Process.info(pid, :binary)
+    list |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
   end
 
   test "a kept upstream connection can carry a large body, and is then closed", ctx do
@@ -258,7 +276,7 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
-  test "a budget that is gone or does not answer: 503 for large bodies, others as before", ctx do
+  test "a budget that is gone or does not answer: 503 for every body, and nothing sent", ctx do
     g = gateway!(ctx)
     script(g, [@head, chunk(event("one")), :hold])
     running = Task.async(fn -> chat!(g, body(2 * @mib)) end)
@@ -266,17 +284,21 @@ defmodule RouteStore.LargeBodiesTest do
     script(g, whole())
 
     true = :erlang.suspend_process(g.c.bodies)
-    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
+
+    for bytes <- [2 * @mib, 100],
+        do: assert(%{status: 503} = g |> announce!(bytes) |> answer!())
+
     Process.exit(g.c.bodies, :kill)
     until!(fn -> not Process.alive?(g.c.bodies) end)
-    assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
-    assert %{status: 200} = parsed(chat!(g, body(@mib)))
+    for bytes <- [2 * @mib, 100], do: assert(%{status: 503} = g |> announce!(bytes) |> answer!())
 
-    # One that has its share goes on to its end.
+    # The foreground ends the gateway for this loss. One that has its share goes on until then.
+    assert C.lost?(g.c)
     Peer.tell(conns(), n, [chunk(all("two")), @last])
     assert %{status: 200} = parsed(Task.await(running, @t))
-    once!()
-    stopped!(g)
+    assert length(arrivals()) == 1
+    :ok = stop_supervised(:listener)
+    assert C.stop(g.c) == :ok
   end
 
   # ── the share comes back after every ending ─────────────────────────────
@@ -360,7 +382,7 @@ defmodule RouteStore.LargeBodiesTest do
     until!(fn -> length(holders(g)) == 6 end)
     # Only the client's three are the same.
     assert [_, _, _] = Enum.filter(first, &Process.alive?/1)
-    assert BodyBudget.counts(g.c.bodies) == %{used: 16 * @mib, shares: 1}
+    assert %{large: 16_777_216, shares: 1} = BodyBudget.counts(g.c.bodies)
     assert %{status: 503} = g |> announce!(2 * @mib) |> answer!()
 
     Peer.tell(conns(:b), n, [chunk(all("two")), @last])
@@ -736,6 +758,202 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
+  # ── every request, whatever its size (D-082) ────────────────────────────
+
+  test "a box with memory for 8 streams: 8 are served, the next gets a 503 before its body, with nothing sent; each end makes room for one",
+       ctx do
+    g = gateway!(ctx, box: Box.small(8))
+    script(g, [@head, chunk(event("one")), :hold])
+    held = for _ <- 1..8, do: held!(g, body(100))
+    assert %{shares: 8, used: used} = BodyBudget.counts(g.c.bodies)
+    assert used == 8 * Sizing.stream_bytes()
+
+    # Only the head is sent, so the answer did not wait for a body. It is at once, too.
+    for bytes <- [100, 0, @mib] do
+      {us, r} = :timer.tc(fn -> g |> announce!(bytes) |> answer!() end)
+      assert r.status == 503 and r.body == ~s({"error":"unavailable"})
+      assert us < 1_000_000
+      assert RawClient.values(r, "connection") == ["close"]
+      # Nothing was sent and there is no receipt.
+      for name <- ["x-should-retry", "x-telelem-rid"], do: assert(RawClient.values(r, name) == [])
+    end
+
+    assert length(arrivals()) == 8
+    assert BodyBudget.counts(g.c.bodies).used == used
+
+    # A body above 16 KiB needs more than the one share that is free now.
+    [{sock, n} | others] = held
+    finish!(sock, n)
+    until!(fn -> BodyBudget.counts(g.c.bodies).shares == 7 end)
+    assert %{status: 503} = g |> announce!(div(@mib, 2)) |> answer!()
+    last = held!(g, body(16_384))
+    assert %{status: 503} = g |> announce!(1) |> answer!()
+
+    for {sock, n} <- [last | others], do: finish!(sock, n)
+    once!()
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "the last share, used by one kept connection again and again: never a needless 503", ctx do
+    g = gateway!(ctx, box: Box.small(8))
+    script(g, [@head, chunk(event("one")), :hold])
+    held = for _ <- 1..7, do: held!(g, body(100))
+    script(g, whole())
+    sock = connect!(g)
+
+    for i <- 1..100 do
+      RawClient.send!(sock, post(body(100)))
+      assert {i, 200} == {i, RawClient.response!(sock).status}
+    end
+
+    for {sock, n} <- held, do: finish!(sock, n)
+    empty!(g)
+    once!()
+    stopped!(g)
+  end
+
+  for {name, bytes} <- [{"100 bytes", 100}, {"300 KB", 300_000}] do
+    test "#{name}: the share comes back after every ending, at once unless a connection lives on",
+         ctx do
+      g = gateway!(ctx, box: Box.small(8), body_ms: 300)
+      bytes = unquote(bytes)
+      full = Sizing.stream_bytes() + BodyBudget.body_cost(bytes)
+
+      # What the upstreams do, and what the client gets.
+      for {steps, status} <- [
+            {whole(), 200},
+            {["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502},
+            {[@limited], 429},
+            {[@head, chunk(event("one")), :close], :cut},
+            {["nonsense\r\n\r\n", :close], 502}
+          ] do
+        script(g, steps)
+        assert {steps, status(chat!(g, body(bytes)))} == {steps, status}
+        empty!(g)
+      end
+
+      # On a connection that is kept.
+      script(g, whole())
+      sock = connect!(g)
+      RawClient.send!(sock, post(body(bytes)))
+      assert RawClient.response!(sock).status == 200
+      empty!(g)
+
+      # A body that never comes, or only in part, and a client that leaves meanwhile.
+      assert %{status: 408} = g |> announce!(bytes) |> answer!()
+      empty!(g)
+      sock = announce!(g, bytes)
+      :ok = :ssl.send(sock, "part")
+      until!(fn -> BodyBudget.counts(g.c.bodies).used == full end)
+      :ssl.close(sock)
+      empty!(g)
+
+      # During the answer: the client leaves, or a process is killed.
+      script(g, [@head, chunk(event("one")), :hold])
+
+      for ending <- [:leaves, :connection, :attempt] do
+        {sock, n} = held!(g, body(bytes))
+        assert %{used: ^full, large: 0, shares: 1} = BodyBudget.counts(g.c.bodies)
+
+        if ending == :leaves do
+          :ssl.close(sock)
+          # It is noticed at one of the next writes. The upstream's connection can end at any
+          # of them, so nothing waits for its answer, as Peer.tell/3 would.
+          upstream = conns()[n]
+          more = [chunk(event(String.duplicate("x", 9_000)))]
+
+          until!(fn ->
+            send(upstream, {:steps, self(), make_ref(), more})
+            BodyBudget.counts(g.c.bodies).shares == 0
+          end)
+        else
+          Process.exit(process!(g, ending), :kill)
+        end
+
+        empty!(g)
+      end
+
+      stopped!(g)
+    end
+  end
+
+  test "after a refused connect, one share serves both attempts and comes back", ctx do
+    g = gateway!(ctx, a: :refusing, box: Box.small(8))
+    script(g, [@head, chunk(event("one")), :hold])
+    {sock, n} = held!(g, body(100), :b)
+    assert BodyBudget.counts(g.c.bodies).used == Sizing.stream_bytes()
+    finish!(sock, n, :b)
+    empty!(g)
+    stopped!(g)
+  end
+
+  test "a small box, 40 clients with bodies of all sizes and killed processes: never more than fits, and all of it back at the end",
+       ctx do
+    box = Box.small(8)
+    g = gateway!(ctx, box: box)
+    faults = [whole(), whole(), [@limited], [@head, chunk(event("x")), :close]]
+
+    for lane <- [:a, :b],
+        do: script(g, fn -> Process.sleep(:rand.uniform(20)) && Enum.random(faults) end, lane)
+
+    killer =
+      spawn_link(fn ->
+        Stream.repeatedly(fn ->
+          Process.sleep(40)
+          with [_ | _] = pids <- attempts(g), do: Process.exit(Enum.random(pids), :kill)
+        end)
+        |> Stream.run()
+      end)
+
+    sizes = [100, 20_000, 100_000, 900_000, @mib + 1]
+
+    # Each client looks at the budget once after its request, while others run.
+    {statuses, used} =
+      1..400
+      |> Task.async_stream(
+        fn i ->
+          status = status(quiet_chat(g, body(Enum.at(sizes, rem(i, 5)))))
+          {status, BodyBudget.counts(g.c.bodies).used}
+        end,
+        max_concurrency: 40,
+        timeout: 60_000
+      )
+      |> Enum.map(fn {:ok, seen} -> seen end)
+      |> Enum.unzip()
+
+    Process.unlink(killer)
+    Process.exit(killer, :kill)
+    empty!(g)
+    assert Enum.max(used) in div(box.requests, 2)..box.requests
+    statuses = Enum.frequencies(statuses)
+    assert Map.get(statuses, 200, 0) > 0 and Map.get(statuses, 503, 0) > 0, inspect(statuses)
+
+    # As many as at the start.
+    script(g, [@head, chunk(event("one")), :hold])
+    held = for _ <- 1..8, do: held!(g, body(100))
+    assert %{status: 503} = g |> announce!(100) |> answer!()
+    for {sock, n} <- held, do: finish!(sock, n)
+    empty!(g)
+    stopped!(g)
+  end
+
+  # A request whose answer has started and waits. Its client's socket, and the upstream's
+  # connection that has it.
+  defp held!(g, body, lane \\ :a) do
+    sock = connect!(g)
+    RawClient.send!(sock, post(body, @close))
+    assert_receive {^lane, {:holding, n}}, @t
+    one!(sock)
+    {sock, n}
+  end
+
+  defp finish!(sock, n, lane \\ :a) do
+    Peer.tell(conns(lane), n, [chunk(all("two")), @last])
+    assert RawClient.until_closed!(sock) =~ "[DONE]"
+    :ssl.close(sock)
+  end
+
   # ── requests ────────────────────────────────────────────────────────────
 
   defp connect!(g), do: RawClient.connect!(g.port, [g.ca])
@@ -819,10 +1037,15 @@ defmodule RouteStore.LargeBodiesTest do
 
   # ── the gateway's processes ─────────────────────────────────────────────
 
-  defp taken(g), do: BodyBudget.counts(g.c.bodies).used
+  # The body bytes of large bodies. A refusal must not take anything else either.
+  defp taken(g) do
+    counts = BodyBudget.counts(g.c.bodies)
+    if counts.shares == 0, do: assert(counts == %{used: 0, large: 0, shares: 0})
+    counts.large
+  end
 
   defp empty!(g) do
-    until!(fn -> BodyBudget.counts(g.c.bodies) == %{used: 0, shares: 0} end)
+    until!(fn -> BodyBudget.counts(g.c.bodies) == %{used: 0, large: 0, shares: 0} end)
     assert %{monitors: m} = :sys.get_state(g.c.bodies)
     assert m == %{}
   end
@@ -941,7 +1164,8 @@ defmodule RouteStore.LargeBodiesTest do
 
   defp whole, do: [@head, chunk(all("answer")), @last]
 
-  # Options: `deadline_ms`, `body_ms`, `limit` of the budget, `new` (the one deployment whose
+  # Options: `deadline_ms`, `body_ms`, `box` (its limits), `limit` (body bytes of all large
+  # bodies together, in place of the box's), `new` (the one deployment whose
   # target does not allow reuse), and for a lane `:refusing`, `:deaf`, `{:reads_all, bytes}` or `{:answers_unread, bytes}`.
   defp gateway!(%{tmp_dir: dir}, opts \\ []) do
     dir = Path.join(dir, "#{System.unique_integer([:positive])}")
@@ -1019,13 +1243,10 @@ defmodule RouteStore.LargeBodiesTest do
 
     auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-
-    starters =
-      if limit = opts[:limit],
-        do: %{C.starters() | bodies: fn [] -> BodyBudget.start_link(limit: limit) end},
-        else: C.starters()
-
-    {:ok, c} = C.start(spec, starters)
+    limits = opts[:box] || Box.limits()
+    # `:limit` is the body bytes of all large bodies together.
+    limits = if limit = opts[:limit], do: %{limits | large: limit}, else: limits
+    {:ok, c} = C.start(Map.put(spec, :limits, limits))
     on_exit(fn -> C.stop(c) end)
     c = if ms = opts[:body_ms], do: put_in(c.http.primary.ingress.body_ms, ms), else: c
     %{c: c, ca: pki.ca, does: does, port: listen!(pki, c.http)}
@@ -1035,7 +1256,7 @@ defmodule RouteStore.LargeBodiesTest do
   # this VM with a failed test.
   defp listen!(pki, http) do
     options =
-      ListenerSpec.options()
+      ListenerSpec.options(512)
       |> Keyword.update!(:thousand_island_options, fn policy ->
         Keyword.put(policy, :transport_options, Keyword.take(pki.server, [:cert, :key]))
       end)

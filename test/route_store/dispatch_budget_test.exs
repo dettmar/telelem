@@ -295,7 +295,8 @@ defmodule RouteStore.DispatchBudgetTest do
       tenant: @tenant,
       route: @route,
       bindings: bindings,
-      auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
+      auth: {:bearer_sha256, :crypto.hash(:sha256, @token)},
+      limits: Telelem.Test.Serve.Box.limits()
     }
 
     changed = Map.new(change, fn {k, f} -> {k, &C.starters()[k].(f.(&1))} end)

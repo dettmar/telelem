@@ -182,8 +182,9 @@ defmodule Telelem.Serve.Primary do
       connections". Without it, or with nil, every attempt opens and closes its
       own connection.
     * `:bodies` (optional): the pid of a live local `Telelem.Wire.BodyBudget`, for the
-      body reader (`Telelem.Serve.HTTP`). Never replaced: once it exits, and without
-      it or with nil, no body above `BodyBudget.free_bytes/0` is accepted.
+      body reader (`Telelem.Serve.HTTP`). Never replaced: once it exits, every request
+      is refused. Without it or with nil, requests are not counted and no body above
+      `BodyBudget.free_bytes/0` is accepted.
     * `:units` (`1..2^31-1`), `:limits` (a `Telelem.Wire.Limits`, validated
       in full per request by the payload preflight), `:coordinator_ms`,
       `:grace_ms` and `:activation_ms` (each `1..60_000`).

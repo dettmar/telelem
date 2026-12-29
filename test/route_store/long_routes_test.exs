@@ -550,7 +550,7 @@ defmodule RouteStore.LongRoutesTest do
     {:ok, bindings} = Bootstrap.from_map(doc, fixture_root: fx, sandbox_root: sb)
     auth = {:bearer_sha256, :crypto.hash(:sha256, @token)}
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
-    {:ok, c} = C.start(spec)
+    {:ok, c} = C.start(Map.put(spec, :limits, Telelem.Test.Serve.Box.limits()))
     on_exit(fn -> C.stop(c) end)
 
     c = update_in(c.http.primary.limits, &struct!(&1, limits))
@@ -580,7 +580,7 @@ defmodule RouteStore.LongRoutesTest do
   # this VM with a failed test.
   defp listen!(pki, http, id) do
     options =
-      ListenerSpec.options()
+      ListenerSpec.options(512)
       |> Keyword.update!(:thousand_island_options, fn policy ->
         Keyword.put(policy, :transport_options, Keyword.take(pki.server, [:cert, :key]))
       end)

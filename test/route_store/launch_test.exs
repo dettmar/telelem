@@ -114,6 +114,12 @@ defmodule RouteStore.LaunchTest do
     end
 
     refused(d, a, "TELELEM_IMAGE is not used by boot-artifact", [{"TELELEM_IMAGE", "x"}])
+
+    for bad <- ~w(0 0m 512 512k 512M 1.5g -1g 05m 12345678m max m),
+        do: refused(d, a ++ ["--memory", bad], "--memory must be whole MiB or GiB")
+
+    for bad <- ~w(0 0.0 0.00 -1 1.234 .5 1. 01 two 10000),
+        do: refused(d, a ++ ["--cpus", bad], "--cpus must be a number above 0")
   end
 
   # Host directories outside the checkout (the launcher refuses any overlap with it).
@@ -218,7 +224,7 @@ defmodule RouteStore.LaunchTest do
           "--network none",
           "--cap-drop ALL",
           "--security-opt no-new-privileges",
-          "--memory 6g --memory-swap 6g",
+          ~s|--memory "$memory" --memory-swap "$memory" ${cpus:+--cpus "$cpus"}|,
           "--workdir /",
           "--entrypoint /usr/bin/env"
         ],

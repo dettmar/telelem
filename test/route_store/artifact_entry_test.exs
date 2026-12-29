@@ -176,6 +176,27 @@ defmodule RouteStore.ArtifactEntryTest do
     assert length(String.split(text, "exec 2>")) == 1
   end
 
+  test "artifact_entry.sh: the soft limit of open files becomes the hard one, at most 65536" do
+    text = File.read!(@artifact_entry_sh)
+    [raise_files] = Regex.run(~r/^files=\$\(ulimit -H -n\).*?\|\| :\n$/ms, text)
+    # After every check of the artifact, and before the sinks.
+    assert [_, rest] = String.split(text, raise_files)
+    assert rest =~ "rs_stdout_sink"
+
+    for {soft, hard, want} <- [{64, 512, "512"}, {512, 512, "512"}, {64, nil, nil}] do
+      limit = if hard, do: "ulimit -H -n #{hard}; ", else: ""
+      script = "ulimit -S -n #{soft}; #{limit}#{raise_files}ulimit -S -n; ulimit -H -n"
+      assert {out, 0} = System.cmd("/bin/sh", ["-eu", "-c", script], stderr_to_stdout: true)
+      [now, most] = String.split(out)
+
+      # Without a limit of its own: this container's, whatever that is.
+      want =
+        want || if(most == "unlimited", do: 65_536, else: min(String.to_integer(most), 65_536))
+
+      assert now == to_string(want)
+    end
+  end
+
   # The entry's own refusal function, taken from artifact_entry.sh.
   defp entry_boot_refuse do
     [line] = Regex.run(~r/^boot_refuse\(\) \{ [^\n]* \}$/m, File.read!(@artifact_entry_sh))

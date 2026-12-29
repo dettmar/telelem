@@ -439,6 +439,31 @@ defmodule RouteStore.UpSandboxTest do
     assert kinds(t) == [:provision]
   end
 
+  test "--memory and --cpus limit the gateway's container, for this run only", t do
+    # The value after a flag of docker's, before the image; nil without the flag.
+    after_flag = fn argv, flag ->
+      case Enum.drop_while(argv, &(&1 != flag)) do
+        [_, value | _] -> value
+        [] -> nil
+      end
+    end
+
+    limits = fn ->
+      %{argv: argv} = t |> containers() |> List.last()
+      for flag <- ~w(--memory --memory-swap --cpus), do: after_flag.(argv, flag)
+    end
+
+    assert {0, _} = up(t, args(t, t.dir) ++ ["--memory", "512m", "--cpus", "0.5"])
+    assert limits.() == ["512m", "512m", "0.5"]
+
+    # Without them: what this host has available, with no swap either, and all its CPUs.
+    assert {0, _} = up(t, args(t, t.dir))
+    assert [memory, memory, nil] = limits.()
+    assert {kib, "k"} = Integer.parse(memory)
+    [_, total] = Regex.run(~r/^MemTotal: +(\d+) kB$/m, File.read!("/proc/meminfo"))
+    assert kib in 1..String.to_integer(total)
+  end
+
   test "bad arguments are refused before any docker call and create nothing", t do
     good = args(t, t.dir)
     inside = Path.join(t.checkout, "sandbox")
@@ -451,6 +476,11 @@ defmodule RouteStore.UpSandboxTest do
           {good ++ ["--dir", "/x"], "--dir given twice"},
           {good ++ ["--dir"], "--dir needs a value"},
           {good ++ ["--publish"], "unknown argument"},
+          {good ++ ["--memory", "512"], "--memory must be whole MiB or GiB"},
+          {good ++ ["--memory", "0g"], "--memory must be whole MiB or GiB"},
+          {good ++ ["--memory", "1g", "--memory", "2g"], "--memory given twice"},
+          {good ++ ["--cpus", "0"], "--cpus must be a number above 0"},
+          {good ++ ["--cpus", "a[$(id)]"], "--cpus must be a number above 0"},
           {Enum.take(good, 6), "are required"},
           {List.replace_at(good, 7, "abc"), "must be 64 lowercase hex"},
           {args(t, "relative"), "must be absolute paths"},

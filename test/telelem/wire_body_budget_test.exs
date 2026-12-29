@@ -16,26 +16,173 @@ defmodule Telelem.WireBodyBudgetTest do
 
   @t 5_000
   @mib 1_048_576
+  # Of large bodies.
+  @unit 2 * @mib
 
-  test "the declared sizes, and no larger ones" do
+  test "all three limits are required, and nothing else" do
     assert B.free_bytes() == @mib
-    assert B.limit() == 512 * @mib
-    assert :sys.get_state(budget!([])).limit == 512 * @mib
+    assert B.large?(@mib + 1) and not B.large?(@mib)
+    good = [limit: 1, large: 1, stream: 1]
+    assert {:ok, _} = B.start_link(good)
 
-    for opts <- [[limit: 512 * @mib + 1], [limit: 0], [limit: 1.0], [size: 1]],
-        do: assert_raise(ArgumentError, fn -> B.start_link(opts) end)
+    for bad <- [
+          [],
+          Keyword.delete(good, :stream),
+          Keyword.put(good, :limit, 0),
+          Keyword.put(good, :large, 1.0),
+          [{:size, 1} | good],
+          [{:limit, 2} | good]
+        ],
+        do: assert_raise(ArgumentError, fn -> B.start_link(bad) end)
   end
+
+  # ── every request ───────────────────────────────────────────────────────
+
+  test "a request costs a stream and its body above 16 KiB; both limits hold exactly" do
+    {:ok, b} = B.start_link(limit: 10_000_000, large: 1_500_000, stream: 1_000_000)
+    ask = fn bytes -> B.take(b, bytes, sock(idle!(), idle!())) end
+    one = holder!(b, 0)
+    two = holder!(b, 16_384)
+    assert B.counts(b) == %{used: 2_000_000, large: 0, shares: 2}
+
+    # 1 MiB and one byte: 1,000,000 + 4.5 x 1,032,193.
+    large = holder!(b, @mib + 1)
+    assert B.counts(b) == %{used: 2_000_000 + 5_644_869, large: @mib + 1, shares: 3}
+
+    # Enough memory, but not for another large body.
+    gone!(two)
+    until!(fn -> B.counts(b).shares == 2 end)
+    assert ask.(@mib + 1) == :full
+
+    # The rest is 3,355,131: a stream and 523,362 bytes above 16 KiB, and not one more.
+    assert ask.(16_384 + 523_363) == :full
+    rest = holder!(b, 16_384 + 523_362)
+    assert B.counts(b).used == 9_999_998
+    assert ask.(0) == :full
+    for h <- [one, large, rest], do: gone!(h)
+    until!(fn -> B.counts(b) == %{used: 0, large: 0, shares: 0} end)
+  end
+
+  test "a kept connection lets go of its share, once; after a large part of a body only when each of its processes has collected" do
+    {:ok, b} = B.start_link(limit: 1_000, large: 1, stream: 1_000)
+
+    for bytes <- [0, 16_384] do
+      h = holder!(b, bytes)
+      run(h.pids.caller, fn -> B.kept(h.share, h.sock, bytes, [self()]) end)
+      # The message came before this one.
+      assert B.counts(b).shares == 0
+      # Whatever still comes for it changes nothing.
+      run(h.pids.caller, fn -> B.kept(h.share, h.sock, bytes, [self()]) end)
+      next = holder!(b, 0)
+      gone!(h)
+      assert B.counts(b).shares == 1
+      gone!(next)
+      until!(fn -> B.counts(b).shares == 0 end)
+    end
+
+    # Above 64 KiB: what the process has left of the body is gone once the share is back.
+    {:ok, b} = B.start_link(limit: 1_000_000, large: 1, stream: 1)
+    h = holder!(b, 100_000)
+
+    run(h.pids.caller, fn ->
+      Process.put(:body, :binary.copy("x", 100_000))
+      Process.delete(:body)
+      B.kept(h.share, h.sock, 100_000, [self()])
+    end)
+
+    until!(fn -> B.counts(b).shares == 0 end)
+    assert {:binary, []} = Process.info(h.pids.caller, :binary)
+    assert Enum.all?(Map.values(h.pids), &Process.alive?/1)
+  end
+
+  test "an attempt that lives on keeps the share of a client connection that let go" do
+    {:ok, b} = B.start_link(limit: 1_000, large: 1, stream: 1_000)
+    h = holder!(b, 0)
+    a = attempt!(h, nil, 0)
+    run(h.pids.caller, fn -> B.kept(h.share, h.sock, 0, [self()]) end)
+    assert B.counts(b).shares == 1
+    # The upstream's connection goes to the holder; then the attempt ends.
+    run(a.pids.attempt, fn -> B.kept(h.share, a.sock, 0) end)
+    assert B.counts(b).shares == 1
+    kill!(a.pids.attempt)
+    until!(fn -> B.counts(b).shares == 0 end)
+    assert Enum.all?([a.pids.up, a.pids.up_sender, h.pids.tls], &Process.alive?/1)
+  end
+
+  test "without a connection only the caller is named, and never for a large body" do
+    {:ok, b} = B.start_link(limit: 100_000_000, large: 100_000_000, stream: 1)
+    assert B.take(b, @mib + 1, :none) == :error
+    {caller, mon} = spawn_monitor(fn -> exit({:got, B.take(b, 10, :none)}) end)
+    assert_receive {:DOWN, ^mon, :process, ^caller, {:got, {:ok, _}}}, @t
+    until!(fn -> B.counts(b).shares == 0 end)
+  end
+
+  property "the sum of the living shares, never above a limit, whatever the order of events" do
+    check all(
+            steps <-
+              list_of(
+                one_of([
+                  tuple({constant(:take), member_of([0, 20_000, 70_000, @mib, @mib + 1])}),
+                  tuple({member_of([:kept, :killed]), integer(0..20)})
+                ]),
+                length: 1..40
+              ),
+            max_runs: 60
+          ) do
+      limits = [limit: 12_000_000, large: 2_500_000, stream: 1_000_000]
+      {:ok, b} = B.start_link(limits)
+
+      left =
+        Enum.reduce(steps, [], fn
+          {:take, bytes}, live ->
+            used = live |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+            large = live |> Enum.map(&elem(&1, 2)) |> Enum.sum()
+            # Written out here: 4.5 bytes for each above 16 KiB.
+            cost = 1_000_000 + ceil(max(bytes - 16_384, 0) * 4.5)
+            this = if bytes > @mib, do: bytes, else: 0
+
+            if used + cost <= 12_000_000 and large + this <= 2_500_000 do
+              [{holder!(b, bytes), cost, this, bytes} | live]
+            else
+              assert B.take(b, bytes, sock(idle!(), idle!())) == :full
+              live
+            end
+
+          {how, i}, live when live != [] ->
+            {{h, _, large, bytes}, live} = List.pop_at(live, rem(i, length(live)))
+
+            # After a large body the connection always ends.
+            if how == :kept and large == 0,
+              do: run(h.pids.caller, fn -> B.kept(h.share, h.sock, bytes, [self()]) end),
+              else: gone!(h)
+
+            used = live |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+            until!(fn -> B.counts(b).used == used end)
+            live
+
+          _, [] ->
+            []
+        end)
+
+      assert B.counts(b).shares == length(left)
+      for {h, _, _, _} <- left, do: gone!(h)
+      until!(fn -> B.counts(b) == %{used: 0, large: 0, shares: 0} end)
+      assert :sys.get_state(b).monitors == %{}
+    end
+  end
+
+  # ── large bodies: from here on sizes are in units of 2 MiB ──────────────
 
   test "exactly full is not too full, one byte more is, and a refusal takes nothing" do
     b = budget!(limit: 10)
-    one = holder!(b, 6)
+    one = units!(b, 6)
     assert take(b, 5) == :full
-    two = holder!(b, 4)
+    two = units!(b, 4)
     assert take(b, 1) == :full
-    assert B.counts(b) == %{used: 10, shares: 2}
+    assert counts(b) == %{used: 10, shares: 2}
     gone!(one)
     until!(b, 4)
-    three = holder!(b, 6)
+    three = units!(b, 6)
     for h <- [two, three], do: gone!(h)
     until!(b, 0)
   end
@@ -47,7 +194,7 @@ defmodule Telelem.WireBodyBudgetTest do
             max_runs: 60
           ) do
       b = budget!(limit: 100)
-      h = holder!(b, 70)
+      h = units!(b, 70)
       attempt = attempt!(h)
       all = Map.merge(h.pids, attempt.pids)
       order = Enum.sort_by(order, &:erlang.phash2({&1, seed}))
@@ -55,7 +202,7 @@ defmodule Telelem.WireBodyBudgetTest do
 
       for who <- before do
         kill!(all[who])
-        assert B.counts(b) == %{used: 70, shares: 1}
+        assert counts(b) == %{used: 70, shares: 1}
         assert take(b, 31) == :full
       end
 
@@ -74,7 +221,7 @@ defmodule Telelem.WireBodyBudgetTest do
 
       {caller, mon} =
         spawn_monitor(fn ->
-          {:ok, share} = B.take(b, 60, sock)
+          {:ok, share} = B.take(b, 60 * @unit, sock)
           for i <- [2, 3], do: Process.exit(elem(sock, i), :kill)
           send(test, {:share, share})
           B.hand_over(share, next)
@@ -82,7 +229,7 @@ defmodule Telelem.WireBodyBudgetTest do
         end)
 
       assert_receive {:DOWN, ^mon, :process, ^caller, :killed}, @t
-      assert B.counts(b).used == 60
+      assert counts(b).used == 60
       kill!(next)
       until!(b, 0)
     end
@@ -103,13 +250,13 @@ defmodule Telelem.WireBodyBudgetTest do
         ],
         do: assert(B.take(b, 1, bad) == :error)
 
-    assert B.counts(b) == %{used: 0, shares: 0}
+    assert counts(b) == %{used: 0, shares: 0}
 
     true = :erlang.suspend_process(b)
-    {caller, mon} = spawn_monitor(fn -> exit({:got, B.take(b, 50, good)}) end)
+    {caller, mon} = spawn_monitor(fn -> exit({:got, B.take(b, 50 * @unit, good)}) end)
     assert_receive {:DOWN, ^mon, :process, ^caller, {:got, :error}}, @t
     true = :erlang.resume_process(b)
-    assert B.counts(b).used == 50
+    assert counts(b).used == 50
     for i <- [2, 3], do: kill!(elem(good, i))
     until!(b, 0)
 
@@ -121,24 +268,27 @@ defmodule Telelem.WireBodyBudgetTest do
 
   test "nothing is sent uncounted, or on a port that could stay: another form, or a closed socket" do
     b = budget!(limit: 100)
-    assert B.sending({b, make_ref()}, {:other, 1, 2, 3}) == :error
-    assert B.sending({b, make_ref()}, sock(idle!(), idle!())) == :error
-    assert B.sending(nil, {:other, 1, 2, 3}) == :ok
+    assert B.sending({b, make_ref()}, {:other, 1, 2, 3}, 0) == :error
+    assert B.sending({b, make_ref()}, {:other, 1, 2, 3}, @unit) == :error
+    assert B.sending({b, make_ref()}, sock(idle!(), idle!()), @unit) == :error
+    assert B.sending(nil, {:other, 1, 2, 3}, @unit) == :ok
   end
 
   test "requests that are not in the budget cannot change it" do
     b = budget!(limit: 100)
     B.hand_over({b, make_ref()}, self())
+    for bytes <- [0, @mib], do: B.kept({b, make_ref()}, :none, bytes, [self()])
     send(b, {:look, make_ref()})
+    send(b, {:garbage_collect, {make_ref(), self()}, true})
     send(b, {:DOWN, make_ref(), :process, self(), :normal})
-    assert B.counts(b) == %{used: 0, shares: 0}
+    assert counts(b) == %{used: 0, shares: 0}
   end
 
   # ── the upstream's port ─────────────────────────────────────────────────
 
   test "an attempt that is killed takes its port with it, with everything still queued" do
     b = budget!(limit: 100)
-    h = holder!(b, 50)
+    h = units!(b, 50)
     a = attempt!(h, stuck_port!())
     assert queued(a.port) > @mib
     kill!(a.pids.attempt)
@@ -153,7 +303,7 @@ defmodule Telelem.WireBodyBudgetTest do
 
     left =
       for _ <- 1..5 do
-        h = holder!(b, 100)
+        h = units!(b, 100)
         {port, _, far} = stuck = stuck_port!()
         a = attempt!(h, stuck)
         assert queued(port) > @mib
@@ -174,10 +324,10 @@ defmodule Telelem.WireBodyBudgetTest do
 
   test "a share is never returned while its port exists, whatever keeps the port" do
     b = budget!(limit: 100)
-    h = holder!(b, 50)
+    h = units!(b, 50)
     {port, _, far} = stuck = stuck_port!()
     a = attempt!(h, stuck)
-    # Undoes what sending/2 did, which nothing in the gateway does.
+    # Undoes what sending/3 did, which nothing in the gateway does.
     :ok = :inet.setopts(port, linger: {false, 0})
     true = :erlang.suspend_process(b)
     for {_, pid} <- a.pids, do: kill!(pid)
@@ -185,7 +335,7 @@ defmodule Telelem.WireBodyBudgetTest do
     true = :erlang.resume_process(b)
     Process.sleep(300)
     assert :erlang.port_info(port) != :undefined
-    assert B.counts(b).used == 50
+    assert counts(b).used == 50
     :ok = :gen_tcp.close(far)
     until!(b, 0)
     assert :erlang.port_info(port) == :undefined
@@ -193,7 +343,7 @@ defmodule Telelem.WireBodyBudgetTest do
 
   test "an attempt that is killed never takes another request's port, or its share, with it" do
     b = budget!(limit: 100)
-    {one, two} = {holder!(b, 40), holder!(b, 50)}
+    {one, two} = {units!(b, 40), units!(b, 50)}
     {a1, a2} = {attempt!(one, stuck_port!()), attempt!(two, stuck_port!())}
     kill!(a1.pids.attempt)
     gone_port!(a1.port)
@@ -220,7 +370,7 @@ defmodule Telelem.WireBodyBudgetTest do
       {:ok, far} = :gen_tcp.accept(l)
       :ok = :inet.setopts(far, show)
       sock = sock(idle!(), idle!(), port)
-      assert B.sending({budget!([]), make_ref()}, sock) == :ok
+      assert B.sending({budget!(limit: 1), make_ref()}, sock, @unit) == :ok
       :ok = :gen_tcp.send(port, :binary.copy("x", bytes))
       assert queued(port) > 0 == queued?
       sent = B.sent(sock)
@@ -256,7 +406,7 @@ defmodule Telelem.WireBodyBudgetTest do
         # Traffic before the request, all of it acknowledged: a handshake, or a request.
         :ok = :gen_tcp.send(port, String.duplicate("h", 3_000))
         yes!(sock, B.sent(sock))
-        :ok = B.sending({budget!([]), make_ref()}, sock)
+        :ok = B.sending({budget!(limit: 1), make_ref()}, sock, @unit)
 
         # One byte: the SYN, which the kernel counts too, must not stand in for it.
         :ok = :inet.setopts(far, [{:raw, 6, 12, <<0::32>>}])
@@ -338,7 +488,7 @@ defmodule Telelem.WireBodyBudgetTest do
     {:ok, port} = :gen_tcp.connect({127, 0, 0, 1}, at, active: false, sndbuf: 4 * @mib)
     {:ok, far} = :gen_tcp.accept(l)
     :ok = :inet.setopts(far, show_econnreset: true)
-    :ok = B.sending({budget!([]), make_ref()}, sock(idle!(), idle!(), port))
+    :ok = B.sending({budget!(limit: 1), make_ref()}, sock(idle!(), idle!(), port), @unit)
     :ok = :gen_tcp.send(port, :binary.copy("x", @mib))
     :ok = :gen_tcp.close(port)
     assert {:error, :econnreset} = drained(far)
@@ -397,13 +547,20 @@ defmodule Telelem.WireBodyBudgetTest do
     with {:ok, _} <- :gen_tcp.recv(far, 0, @t), do: drained(far)
   end
 
-  defp budget!(opts) do
-    {:ok, b} = B.start_link(opts)
+  # A budget that only large bodies can fill, of so many units.
+  defp budget!(limit: units) do
+    {:ok, b} = B.start_link(limit: 1_000_000 * @mib, large: units * @unit, stream: 1)
     b
   end
 
+  defp counts(b) do
+    %{large: bytes, shares: shares} = B.counts(b)
+    %{used: div(bytes, @unit), shares: shares}
+  end
+
   # From this test process, which holds nothing afterwards if it is refused.
-  defp take(b, bytes), do: B.take(b, bytes, sock(idle!(), idle!()))
+  defp take(b, units), do: B.take(b, units * @unit, sock(idle!(), idle!()))
+  defp units!(b, units), do: holder!(b, units * @unit)
 
   # A connection's process with a share, and its two TLS processes.
   defp holder!(b, bytes) do
@@ -419,11 +576,11 @@ defmodule Telelem.WireBodyBudgetTest do
 
     assert_receive {^caller, {:ok, share}}, @t
     assert B.share?(share)
-    %{share: share, pids: %{caller: caller, tls: tls, sender: sender}}
+    %{share: share, sock: sock, pids: %{caller: caller, tls: tls, sender: sender}}
   end
 
   # An attempt that was handed the body and is sending it.
-  defp attempt!(h, stuck \\ nil) do
+  defp attempt!(h, stuck \\ nil, bytes \\ @unit) do
     test = self()
     {port, owner, _} = stuck || open_port!()
     sender = idle!()
@@ -432,12 +589,12 @@ defmodule Telelem.WireBodyBudgetTest do
     run(h.pids.caller, fn -> B.hand_over(h.share, pid) end)
 
     run(pid, fn ->
-      :ok = B.sending(h.share, sock)
+      :ok = B.sending(h.share, sock, bytes)
       send(test, {:sending, pid})
     end)
 
     assert_receive {:sending, ^pid}, @t
-    %{port: port, pids: %{attempt: pid, up: owner, up_sender: sender}}
+    %{port: port, sock: sock, pids: %{attempt: pid, up: owner, up_sender: sender}}
   end
 
   defp runs do
@@ -528,11 +685,7 @@ defmodule Telelem.WireBodyBudgetTest do
     end
   end
 
-  defp until!(b, used, tries \\ 250) do
-    cond do
-      B.counts(b).used == used -> :ok
-      tries == 0 -> flunk("#{inspect(B.counts(b))}, not #{used}")
-      true -> Process.sleep(20) && until!(b, used, tries - 1)
-    end
-  end
+  defp until!(b, used), do: until!(fn -> counts(b).used == used end)
+
+  defp until!(fun), do: assert(Enum.any?(1..1_000, fn _ -> fun.() or Process.sleep(5) != :ok end))
 end

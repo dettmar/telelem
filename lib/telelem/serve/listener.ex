@@ -3,9 +3,9 @@ defmodule Telelem.Serve.Listener do
   One-shot owner of the TLS listener and its SNI credential holder. Its one production
   caller is the rehearsal bind step of `RouteStore.Foreground`:
 
-      Telelem.Serve.Listener.start(material, plug, port, gate)
+      Telelem.Serve.Listener.start(material, plug, port, connections, gate)
 
-  `gate` is the required final check, with no default. A production caller must pass the
+  `connections` is the most client connections at once (`Telelem.Serve.Sizing`). `gate` is the required final check, with no default. A production caller must pass the
   full G3 gate, the very function that is the foreground's `io.gate`; only tests, whose VM
   is not the artifact, may pass `&Diagnostics.check/0`.
 
@@ -13,7 +13,7 @@ defmodule Telelem.Serve.Listener do
   container loopback; v1 keeps `no_bind/1`. A passing check does not authorize serving.
 
   **Runner-loss fence.** The listener and the holder are unlinked from the runner, so
-  alone they would outlive a runner that dies without halting the VM. `start/4` therefore
+  alone they would outlive a runner that dies without halting the VM. `start/5` therefore
   first spawns one fence process that monitors the calling process. When that process
   exits, for any reason, a normal return included, the fence halts this VM with status 1
   and `flush: false`: no output, no drain, no store close, as if the VM had been killed.
@@ -22,12 +22,12 @@ defmodule Telelem.Serve.Listener do
   halting the VM. The runner monitors the fence as it does the listener, so a lost fence
   makes `lost?/1` true and is a `DOWN` that ends in the runner's teardown.
 
-  `start/4`, in the calling (runner) process:
+  `start/5`, in the calling (runner) process:
 
     1. arms this VM's one launch permit (`OneShotSSL.Permit.arm/1`) with the final check; a
        second start in the same VM is refused here;
     2. spawns the fence, then starts the SNI holder with the certificate and key;
-    3. starts Bandit with `options/2`: `ListenerSpec.options/0` unchanged plus the plug,
+    3. starts Bandit with `options/3`: `ListenerSpec.options/1` unchanged plus the plug,
        `127.0.0.1`, the port, `OneShotSSL` and `tls_options/0`. No credential is in the
        options. `OneShotSSL.listen/2`, in the listener process, claims the permit and runs
        the final check right before the delegated listen;
@@ -35,7 +35,7 @@ defmodule Telelem.Serve.Listener do
        child, not only its supervisor) and reads the bound address back.
 
   The holder and Bandit are started linked with `trap_exit` set only for the duration of
-  `start/4`, then monitored and unlinked at once; the fence is never linked. An exit
+  `start/5`, then monitored and unlinked at once; the fence is never linked. An exit
   therefore reaches the runner only as the `DOWN` of an exact monitor and cannot kill it.
   Any failure stops what was started except the fence, revokes an unclaimed permit and is
   the fixed `:error`; no reason is returned.
@@ -81,26 +81,27 @@ defmodule Telelem.Serve.Listener do
   @holder_stop_ms 250
 
   @doc "Starts the holder and the listener once per VM; see the module doc."
-  @spec start(term(), term(), :inet.port_number(), (-> term())) :: {:ok, t()} | :error
-  def start(%{cert: cert, key: {tag, der} = key}, plug, port, check)
+  @spec start(term(), term(), :inet.port_number(), pos_integer(), (-> term())) ::
+          {:ok, t()} | :error
+  def start(%{cert: cert, key: {tag, der} = key}, plug, port, connections, check)
       when is_binary(cert) and is_atom(tag) and is_binary(der) and port in 0..65_535 and
-             is_function(check, 0) do
+             is_integer(connections) and is_function(check, 0) do
     case Permit.arm(check) do
-      :ok -> armed([%{cert: cert, key: key}], plug, port)
+      :ok -> armed([%{cert: cert, key: key}], fn -> options(plug, port, connections) end)
       _ -> :error
     end
   end
 
-  def start(_material, _plug, _port, _check), do: :error
+  def start(_material, _plug, _port, _connections, _check), do: :error
 
-  defp armed(certs_keys, plug, port) do
+  defp armed(certs_keys, options) do
     fence = fence()
     mons = %{Process.monitor(fence) => fence}
     old = Process.flag(:trap_exit, true)
 
     result =
       case launch(fn -> SNI.start_link(certs_keys) end, mons) do
-        {:ok, holder, mons} -> served(holder, fence, plug, port, mons)
+        {:ok, holder, mons} -> served(holder, fence, options, mons)
         :error -> stopped([], mons)
       end
 
@@ -123,8 +124,8 @@ defmodule Telelem.Serve.Listener do
     end)
   end
 
-  defp served(holder, fence, plug, port, mons) do
-    case launch(fn -> Bandit.start_link(options(plug, port)) end, mons) do
+  defp served(holder, fence, options, mons) do
+    case launch(fn -> Bandit.start_link(options.()) end, mons) do
       {:ok, server, mons} -> bound(server, holder, fence, mons)
       :error -> stopped([{holder, @holder_stop_ms}], mons)
     end
@@ -189,8 +190,8 @@ defmodule Telelem.Serve.Listener do
 
   @doc false
   # The Bandit options; the plug is `{module, init_opts}` or `{fun/2, opts}`.
-  def options(plug, port) do
-    ListenerSpec.options()
+  def options(plug, port, connections) do
+    ListenerSpec.options(connections)
     |> Keyword.update!(
       :thousand_island_options,
       &(&1 ++ [transport_module: OneShotSSL, transport_options: tls_options()])
