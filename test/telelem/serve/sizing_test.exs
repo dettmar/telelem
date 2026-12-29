@@ -39,9 +39,10 @@ defmodule Telelem.Serve.SizingTest do
     check all(
             memory <- integer((100 * @mib)..(256 * @gib)),
             in_use <- integer(0..(400 * @mib)),
+            others <- integer(0..@gib),
             files <- integer(1..65_536)
           ) do
-      box = Box.box(memory: memory, in_use: in_use, open_files: files)
+      box = Box.box(memory: memory, in_use: in_use, others: others, open_files: files)
 
       case Sizing.derive(box) do
         {:ok, s} ->
@@ -71,10 +72,12 @@ defmodule Telelem.Serve.SizingTest do
           assert s.kept in 16..16_384
 
         {:error, :memory_too_small, needed} ->
-          assert needed > memory
-          enough = Box.box(memory: needed, in_use: in_use)
+          # A limit that would do, of which others use the same as now.
+          assert needed > memory + others
+          enough = Box.box(memory: needed - others, in_use: in_use)
           assert {:ok, %{slots: 8}} = Sizing.derive(enough)
-          assert {:error, :memory_too_small, _} = Sizing.derive(%{enough | memory: needed - 2})
+          less = %{enough | memory: enough.memory - 2}
+          assert {:error, :memory_too_small, _} = Sizing.derive(less)
 
         {:error, :open_files_too_few, needed} ->
           assert needed > files
@@ -111,6 +114,7 @@ defmodule Telelem.Serve.SizingTest do
     assert s |> Sizing.to_map() |> JSON.encode!() |> JSON.decode!() == %{
              "memory_mib" => 512,
              "memory_from" => "cgroup",
+             "others_mib" => 0,
              "base_mib" => 200,
              "requests_mib" => 235,
              "stream_kib" => 1_664,
@@ -155,56 +159,201 @@ defmodule Telelem.Serve.SizingTest do
     {box.memory, box.memory_from}
   end
 
-  test "without a cgroup limit: what the machine has available" do
-    assert {:ok, box} = read([])
-    assert {box.memory, box.memory_from} == {8_000_000 * @kib, :machine}
-    assert box.in_use == 140_000 * @kib
+  # Mebibytes, for the made-up cgroups below. This process has 150: 125 private and 25 shared.
+  @own 150
+  @rollup "Pss:  160000 kB\nPss_Anon:  #{125 * @kib} kB\nPss_Shmem:  #{25 * @kib} kB\n"
+  @machine {8_000_000 * @kib + @own * @mib, :machine}
+
+  # The files of a cgroup in version 2. `used` is all that is charged to it, cache included.
+  defp v2(dir, over) do
+    c = Map.merge(%{max: nil, high: nil, used: @own, alone: false, below: 0}, Map.new(over))
+    bytes = fn n -> if n, do: "#{n * @mib}\n", else: "max\n" end
+    pids = if c.alone, do: "#{System.pid()}\n", else: "1\n#{System.pid()}\n"
+
+    %{
+      (dir <> "memory.max") => bytes.(c.max),
+      (dir <> "memory.high") => bytes.(c.high),
+      (dir <> "memory.current") => bytes.(c.used),
+      (dir <> "memory.stat") => stat(c, "", "file_dirty", "file_writeback"),
+      (dir <> "cgroup.procs") => pids,
+      (dir <> "cgroup.stat") => "nr_descendants #{c.below}\nnr_dying_descendants 3\n"
+    }
+  end
+
+  # The same in version 1, whose own figures leave out the cgroups below.
+  defp v1(dir, over) do
+    c = Map.merge(%{max: nil, used: @own}, Map.new(over))
+    limit = if c.max, do: c.max * @mib, else: 9_223_372_036_854_771_712
+    wrong = "inactive_file 1\nactive_file 1\ndirty 1\nwriteback 1\nshmem 1\n"
+    text = wrong <> "hierarchical_memory_limit #{limit}\n"
+
+    %{
+      (dir <> "memory.usage_in_bytes") => "#{c.used * @mib}\n",
+      (dir <> "memory.stat") => text <> stat(c, "total_", "dirty", "writeback")
+    }
+  end
+
+  defp stat(c, prefix, dirty, writeback) do
+    names = [
+      inactive: "inactive_file",
+      active: "active_file",
+      dirty: dirty,
+      writeback: writeback,
+      shared: "shmem"
+    ]
+
+    Enum.map_join(names, fn {k, name} -> "#{prefix}#{name} #{Map.get(c, k, 0) * @mib}\n" end)
+  end
+
+  # What this process can have, in MiB, and how much of it others use, for these files.
+  defp mib(files) do
+    files = Enum.reduce(files, %{"/proc/self/smaps_rollup" => @rollup}, &Map.merge(&2, &1))
+    {:ok, box} = read(files)
+    assert {0, 0} = {rem(box.memory, @mib), rem(box.others, @mib)}
+    {div(box.memory, @mib), box.memory_from, div(box.others, @mib)}
+  end
+
+  @top "/sys/fs/cgroup/"
+
+  test "without a cgroup limit: what the machine has available and what this process has" do
+    assert {:ok, box} = read(%{"/proc/self/smaps_rollup" => @rollup})
+    assert {box.memory, box.memory_from} == @machine
+    assert {box.in_use, box.others} == {@own * @mib, 0}
     assert box.open_files == 1_024
     assert box.cpus == :erlang.system_info(:schedulers_online)
 
-    unlimited = {8_000_000 * @kib, :machine}
-    assert memory([{"/sys/fs/cgroup/memory.max", "max\n"}]) == unlimited
-    # A limit above what the machine has is none.
-    assert memory([{"/sys/fs/cgroup/memory.max", "#{20 * @gib}\n"}]) == unlimited
-    assert memory([{"/proc/self/cgroup", {:error, :enoent}}]) == unlimited
+    own = %{"/proc/self/smaps_rollup" => @rollup}
+    assert memory(Map.merge(own, v2(@top, []))) == @machine
+    assert memory(Map.merge(own, %{"/proc/self/cgroup" => {:error, :enoent}})) == @machine
+
+    # Without smaps_rollup, or an old one without the parts, its private memory.
+    for old <- [%{}, %{"/proc/self/smaps_rollup" => "Pss:  160000 kB\n"}],
+        do: assert(memory(old) == {8_140_000 * @kib, :machine})
   end
 
-  test "version 2: the lowest limit of its own cgroup and of every one above it" do
-    own = "/sys/fs/cgroup/a/b.scope/"
-    path = {"/proc/self/cgroup", "0::/a/b.scope\n"}
+  test "a cgroup that others use: only what they leave, in both versions" do
+    path = %{"/proc/self/cgroup" => "4:memory:/\n"}
 
-    assert memory([{"/sys/fs/cgroup/memory.max", "#{512 * @mib}\n"}]) == {512 * @mib, :cgroup}
+    # The case of the review: 512 MiB, of which others use 300.
+    shared = [max: 512, used: 300 + @own]
+    assert mib([v2(@top, shared)]) == {212, :cgroup, 300}
+    assert mib([path, v1("/sys/fs/cgroup/memory/", shared)]) == {212, :cgroup, 300}
 
-    for {files, mib} <- [
-          {%{(own <> "memory.max") => 900}, 900},
-          {%{(own <> "memory.max") => 900, (own <> "memory.high") => 800}, 800},
-          {%{(own <> "memory.max") => 900, "/sys/fs/cgroup/a/memory.max" => 700}, 700},
-          {%{(own <> "memory.max") => 900, "/sys/fs/cgroup/memory.high" => 600}, 600}
+    # That is too small. The refusal says which limit would do, with the 300 in it.
+    files = Map.merge(v2(@top, shared), %{"/proc/self/smaps_rollup" => @rollup})
+    {:ok, box} = read(files)
+    assert {:error, :memory_too_small, needed} = Sizing.derive(box)
+    assert_in_delta needed / @mib, 300 + 250.6, 0.1
+    {:ok, box} = files |> Map.put(@top <> "memory.max", "#{needed}\n") |> read()
+    assert {:ok, %{slots: 8}} = Sizing.derive(box)
+
+    # With twice the limit: 85 % of 724 MiB less 200, and not of 1,024.
+    {:ok, box} = read(Map.merge(files, v2(@top, max: 1_024, used: 300 + @own)))
+    assert {:ok, %{slots: 255, others: others}} = Sizing.derive(box)
+    assert others == 300 * @mib
+
+    # Others can have more than all of it (memory.high does not stop them).
+    assert mib([v2(@top, high: 200, used: 300 + @own)]) == {-100, :cgroup, 300}
+  end
+
+  test "file cache that can be dropped is free, in both versions; dirty cache and tmpfs are not" do
+    path = %{"/proc/self/cgroup" => "4:memory:/\n"}
+
+    for {used, stat, others} <- [
+          {500, [inactive: 200, active: 150], 0},
+          {500, [inactive: 200], 150},
+          {500, [inactive: 200, active: 150, dirty: 40, writeback: 10], 50},
+          # Files in a tmpfs count as shared memory, which is in neither of the two.
+          {500, [inactive: 200, shared: 175], 150},
+          # The figures are not of one moment.
+          {100, [inactive: 150], 0},
+          {@own, [dirty: 40], 0}
         ] do
-      files = for {file, mib} <- files, do: {file, "#{mib * @mib}\n"}
-      assert memory([path | files]) == {mib * @mib, :cgroup}
+      over = [max: 1_024, used: used] ++ stat
+      want = {1_024 - others, :cgroup, others}
+      assert {stat, mib([v2(@top, over)])} == {stat, want}
+      assert {stat, mib([path, v1("/sys/fs/cgroup/memory/", over)])} == {stat, want}
     end
+  end
+
+  test "a lower MemAvailable of the machine wins over the room in the cgroup" do
+    low = %{"/proc/meminfo" => "MemTotal: 16000000 kB\nMemAvailable:    #{400 * @kib} kB\n"}
+    # What this process has is not in MemAvailable, and must not be subtracted again.
+    assert mib([low, v2(@top, max: 512)]) == {512, :cgroup, 0}
+    assert mib([low, v2(@top, max: 600)]) == {550, :machine, 0}
+    assert mib([low, v2(@top, max: 600, used: @own + 100)]) == {500, :cgroup, 100}
+    # A limit far above what is free, as an operator can give.
+    assert mib([low, v2(@top, max: 65_536)]) == {550, :machine, 0}
+    v1 = v1("/sys/fs/cgroup/memory/", max: 600)
+    assert mib([low, %{"/proc/self/cgroup" => "4:memory:/\n"}, v1]) == {550, :machine, 0}
+  end
+
+  test "alone in its cgroup: all that is charged there is its own, but files in a tmpfs" do
+    kernel = 12
+    used = @own + kernel
+    # Not alone, nobody knows whose the kernel's memory is.
+    assert mib([v2(@top, max: 512, used: used)]) == {512 - kernel, :cgroup, kernel}
+    assert mib([v2(@top, max: 512, used: used, alone: true)]) == {512, :cgroup, 0}
+    # Processes in a cgroup below do not show in cgroup.procs.
+    below = [max: 512, used: used, alone: true, below: 1]
+    assert mib([v2(@top, below)]) == {512 - kernel, :cgroup, kernel}
+
+    # 25 of the shared memory are this process's, the other 40 are not.
+    tmpfs = [max: 512, used: used + 40, shared: 65, alone: true]
+    assert mib([v2(@top, tmpfs)]) == {472, :cgroup, 40}
+
+    # `in_use` has the kernel's part too, and it is in `base` once.
+    rollup = %{"/proc/self/smaps_rollup" => @rollup}
+    {:ok, box} = read(Map.merge(rollup, v2(@top, max: 512, used: 180, alone: true)))
+    assert box.in_use == 180 * @mib
+    {:ok, s} = Sizing.derive(box)
+    assert s.base == 212 * @mib and s.requests == div(512 * @mib * 85, 100) - 212 * @mib
+  end
+
+  test "every cgroup above that can be seen: the one that leaves the least" do
+    path = %{"/proc/self/cgroup" => "0::/a/b.scope\n"}
+    a = @top <> "a/"
+    b = a <> "b.scope/"
+    own = v2(b, max: 900, alone: true)
+
+    for {above, want} <- [
+          {[], {900, :cgroup, 0}},
+          {[v2(b, max: 900, high: 800, alone: true)], {800, :cgroup, 0}},
+          {[v2(a, max: 700)], {700, :cgroup, 0}},
+          # A higher limit that others have used more of.
+          {[v2(a, max: 2_000, used: @own + 1_500)], {500, :cgroup, 1_500}},
+          {[v2(a, max: 2_000, used: @own + 1_500, inactive: 900)], {900, :cgroup, 0}},
+          {[v2(a, max: 1_000, used: @own + 200), v2(@top, high: 1_000, used: @own + 700)],
+           {300, :cgroup, 700}}
+        ],
+        do: assert(mib([path, own | above]) == want)
+
+    # Alone below, so what the kernel has for it is its own above, too.
+    alone = v2(b, used: @own + 12, alone: true)
+    assert mib([path, alone, v2(a, max: 700, used: @own + 12)]) == {700, :cgroup, 0}
 
     # The path of the host's own tree, or one outside this container's: the mount remains.
     for elsewhere <- ["0::/docker/abc\n", "0::/../abc\n"] do
-      files = [{"/proc/self/cgroup", elsewhere}, {"/sys/fs/cgroup/memory.max", "#{@gib}\n"}]
-      assert memory(files) == {@gib, :cgroup}
+      files = [%{"/proc/self/cgroup" => elsewhere}, v2(@top, max: 1_024, used: @own + 24)]
+      assert mib(files) == {1_000, :cgroup, 24}
     end
   end
 
-  test "version 1: the hierarchical limit of the memory controller" do
-    stat = &"cache 0\nhierarchical_memory_limit #{&1}\ntotal_cache 0\n"
-    path = {"/proc/self/cgroup", "5:cpu,cpuacct:/x\n4:memory:/docker/abc\n1:name=systemd:/x\n"}
+  test "version 1: the same for the memory controller, whose limit holds those above" do
+    path = %{
+      "/proc/self/cgroup" => "5:cpu,cpuacct:/x\n4:memory:/docker/abc\n1:name=systemd:/x\n"
+    }
 
-    assert memory([path, {"/sys/fs/cgroup/memory/memory.stat", stat.(700 * @mib)}]) ==
-             {700 * @mib, :cgroup}
+    top = "/sys/fs/cgroup/memory/"
+    below = v1(top <> "docker/abc/", max: 300)
+    assert mib([path, v1(top, max: 700)]) == {700, :cgroup, 0}
+    assert mib([path, below, v1(top, max: 700)]) == {300, :cgroup, 0}
 
-    below = {"/sys/fs/cgroup/memory/docker/abc/memory.stat", stat.(300 * @mib)}
-    above = {"/sys/fs/cgroup/memory/memory.stat", stat.(700 * @mib)}
-    assert memory([path, below, above]) == {300 * @mib, :cgroup}
+    assert mib([path, below, v1(top <> "docker/", max: 700, used: @own + 500)]) ==
+             {200, :cgroup, 500}
 
-    none = {"/sys/fs/cgroup/memory/memory.stat", stat.(9_223_372_036_854_771_712)}
-    assert memory([path, none]) == {8_000_000 * @kib, :machine}
+    rollup = %{"/proc/self/smaps_rollup" => @rollup}
+    assert memory(path |> Map.merge(rollup) |> Map.merge(v1(top, []))) == @machine
   end
 
   test "what cannot be read or understood is an error, never a guess" do
@@ -215,9 +364,19 @@ defmodule Telelem.Serve.SizingTest do
           %{"/proc/self/cgroup" => {:error, :eacces}},
           %{"/sys/fs/cgroup/memory.max" => {:error, :eacces}},
           %{"/sys/fs/cgroup/memory.max" => "512m\n"},
-          %{"/sys/fs/cgroup/memory.high" => ""}
+          %{"/sys/fs/cgroup/memory.high" => ""},
+          # A limit, but not what is used of it.
+          %{"/sys/fs/cgroup/memory.max" => "536870912\n"},
+          Map.delete(v2(@top, max: 512), @top <> "memory.current"),
+          Map.delete(v2(@top, max: 512), @top <> "memory.stat"),
+          Map.put(v2(@top, max: 512), @top <> "memory.stat", "active_file 0\n"),
+          Map.put(v2(@top, max: 512), @top <> "memory.current", {:error, :eacces})
         ],
         do: assert({files, read(files)} == {files, {:error, :memory_unknown}})
+
+    # Without a limit nobody needs to know what is used.
+    unlimited = Map.delete(v2(@top, []), @top <> "memory.current")
+    assert {_, :machine} = memory(unlimited)
   end
 
   test "open files: the soft limit, or the VM's own limit of ports" do

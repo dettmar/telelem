@@ -124,7 +124,7 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 
 | Read | From |
 | --- | --- |
-| Memory | The lowest cgroup limit that the process can see. Without one below what the machine has: the memory that the machine has available at that moment |
+| Memory | The most that the gateway can have at that moment, with what it has already. That is the lowest of: for each cgroup limit that it can see, its own and those above, the limit less what others use there; and what the machine has available besides |
 | Open files | The soft limit. The entry script first raises it to the hard one, at most 65,536 |
 | CPUs | Reported only. Too little CPU makes streams slower; it refuses none |
 
@@ -137,6 +137,8 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | All bodies above 1 MiB together | Half of the memory for requests, at 4.5 times their size |
 | The largest body on a long route | 16 MiB, or what that half allows if it is less |
 
+For a container with nothing else in it, on a machine that has that much available:
+
 | Memory of the container | Slots | Largest body |
 | --- | --- | --- |
 | 256 MiB | 10 | about 2 MiB |
@@ -144,10 +146,13 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | 1 GiB | 412 | 16 MiB |
 | 2 GiB | 948 | 16 MiB |
 
+- *What others use* is all that is charged to a cgroup, less the file cache that the kernel can drop at once, less what the gateway has itself. Files in a tmpfs, and cache that is not written yet, count as used. With 512 MiB of which others use 300, the gateway does not start, and with 1 GiB it has 255 slots.
+- *`--memory` is the most that the container may have, not a promise.* The same rule applies to it: if the machine has less available, the gateway sizes itself by that and says `memory_from` `machine`.
+
 - *1,664 KiB is the worst case that was measured*, a client that stops reading while the upstream sends events of 16 KB, not the ordinary one: a stream whose client reads takes about 0.65 MiB. It was measured with 128 streams at once, and the table is calculated from it. A full load at each size, events above 16 KB and streams of hours are not measured. The 15 % that are left out are for those.
-- *The `ready` event has all of them* in `limits`, with `slots_set_by` `memory` or `open_files`. They do not change while the gateway runs.
+- *The `ready` event has all of them* in `limits`, with `slots_set_by` `memory` or `open_files`. `memory_mib` is what the gateway can have, not the limit; with `memory_from` `cgroup` the limit is that and `others_mib` together. They do not change while the gateway runs.
 - *Too small.* With fewer than 8 slots the gateway does not start: exit 6, `memory_too_small` or `open_files_too_few`, with what would be enough in `needs_mib` or `needs_open_files`. If a limit is there but cannot be read, it does not start either (`memory_unknown`, `open_files_unknown`).
-- *Known limits.* A limit on a cgroup around the container cannot be seen from inside it. Without a limit of its own the gateway takes what is available at the start, and other programs can take that memory later. `scripts/telelem up` always sets one.
+- *Known limits.* A limit on a cgroup around the container cannot be seen from inside it, nor what others use of it. What others use is read once, at the start: they can take more later, in a shared cgroup or on the machine, and then the kernel may end the gateway. In a cgroup that it shares, and always with version 1, the kernel's memory for the gateway, about 4 MiB, counts as used by others, so there it has a few slots fewer.
 
 **Memory for each request (ordinary composition, D-062, D-065, D-082).** Every inference request takes its share of the memory for requests before any of its body is read: 1,664 KiB, and 4.5 bytes for each byte of its body above 16 KiB. This is the *budget*. A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route, if the machine allows that (above).
 

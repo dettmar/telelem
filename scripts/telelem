@@ -32,8 +32,9 @@ help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
   --out              the artifact directory that scripts/runtime/build made
   --artifact-sha256  the artifact identity that the build printed
   --memory           the most memory of the gateway container, in whole MiB or GiB, as 512m
-                     or 4g. How many requests it serves at once follows from this. What the
-                     host has available if not given. It is for this run only
+                     or 4g. How many requests it serves at once follows from this, or from
+                     what the host has available if that is less or this is not given. It is
+                     for this run only
   --cpus             the most CPUs of the gateway container, as 1 or 0.5. No limit if not
                      given. It is for this run only
   --deadline-ms      first run only: the most time one request may take, 1 to 3900000

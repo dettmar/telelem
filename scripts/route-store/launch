@@ -12,7 +12,9 @@
 # --memory and --cpus are the container's limits, which the gateway sizes itself by
 # (Telelem.Serve.Sizing). SIZE is a whole number of MiB or GiB, as 512m or 4g. Without
 # --memory it is what this host has available now (MemAvailable), so that the host always
-# has a limit to protect it. Without --cpus there is none.
+# has a limit to protect it. A --memory above that is accepted, since it is only the most that
+# the container may have: the gateway sizes itself by the lower of the two. Without --cpus
+# there is none.
 #
 # Each runs one foreground `docker run --rm` of the runner image. The lock
 # wrapper runs INSIDE that container as the writer's entry point, on the store

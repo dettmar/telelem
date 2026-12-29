@@ -85,7 +85,7 @@ defmodule Telelem.Integration.FaultNode do
       )
 
     # A made-up box whose open files allow 128 slots.
-    box = %{memory: 6 * 1024 ** 3, memory_from: :cgroup, in_use: 0, cpus: 1}
+    box = %{memory: 6 * 1024 ** 3, memory_from: :cgroup, others: 0, in_use: 0, cpus: 1}
     {:ok, limits} = Sizing.derive(Map.put(box, :open_files, Sizing.files(128)))
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
     {:ok, comp} = Composition.start(Map.put(spec, :limits, limits))

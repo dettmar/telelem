@@ -9,17 +9,33 @@ defmodule Telelem.Serve.Sizing do
 
   ## What is read
 
-    * **Memory:** the lowest limit of the cgroups that this process can see itself in
-      (version 2: `memory.max` and `memory.high`; version 1: `hierarchical_memory_limit`).
-      Without one, or if it is above what the machine has, the memory that the machine has
-      available now. A limit that the container cannot see, for example of a group around
-      it, is not known here.
-    * **In use:** this process's own memory (`RssAnon`) before anything is served.
+    * **Memory:** the most that this process can have, with what it has already. That is the
+      lowest of these, so a limit is never taken for free memory:
+        * for each cgroup with a limit that it can see itself in, its own and every one above:
+          the limit less what others use there;
+        * what the machine has available (`MemAvailable`) and what this process has already.
+    * **In use:** what this process has already, before anything is served.
+    * **Used by others** in a cgroup: all that is charged to it, less the file cache that the
+      kernel can drop at once, less what this process has. The limits are `memory.max` and
+      `memory.high` (version 2) or `hierarchical_memory_limit` (version 1).
     * **Open files:** the soft limit, or the VM's limit of ports if that is lower.
     * **CPUs:** the schedulers that are online, which Erlang sets from the CPU set and quota.
       They limit nothing here (D-081): too little CPU makes streams slower and ends none.
 
   What cannot be read is an error, never a guess.
+
+  **This process's own memory** counts once, in `base`, and must not count as used by others
+  too. If it is alone in a cgroup of version 2, as in its container, all that is charged
+  there is its own, the kernel's memory for it included; only files in a tmpfs are not.
+  Otherwise its own is what `smaps_rollup` says is its own: private memory, and the JIT's code,
+  which is shared memory that `RssAnon` leaves out. Its share of the kernel's memory, about
+  4 MiB, then counts as used by others, which gives a few slots less and never more.
+
+  Cache that is dirty or being written cannot be dropped at once and counts as used. So does
+  the kernel's own reclaimable memory.
+
+  **What this does not know:** a limit that cannot be seen from inside the container, on a
+  group around it, and what others will use later. It is read once.
 
   ## What follows
 
@@ -57,7 +73,7 @@ defmodule Telelem.Serve.Sizing do
       the figure. A larger one costs 4.5 bytes for each byte above 16 KiB
       (`Telelem.Wire.BodyBudget.body_cost/1`): 4.17 was measured with bodies of 1 to 297 KB,
       up to 4.42 at the end of the interval, and 4.0 to 4.3 with 1 to 16 MiB.
-    * **`base`.** 132 to 144 MiB were in use without a request.
+    * **`base`.** 132 to 164 MiB were in use without a request.
 
   **The 15 % that are left** are for what was not measured: events larger than 16 KB, long
   routes, a stopped client together with a large body, a second attempt while the first
@@ -81,10 +97,13 @@ defmodule Telelem.Serve.Sizing do
   @proc_cgroup "/proc/self/cgroup"
   @v2 "/sys/fs/cgroup"
   @v1 "/sys/fs/cgroup/memory"
+  # Version 1 has no word for "no limit", only a number near the largest one.
+  @no_limit 2 ** 62
 
   @enforce_keys [
     :memory,
     :memory_from,
+    :others,
     :base,
     :cpus,
     :open_files,
@@ -104,6 +123,7 @@ defmodule Telelem.Serve.Sizing do
   @type t :: %__MODULE__{
           memory: pos_integer(),
           memory_from: :cgroup | :machine,
+          others: non_neg_integer(),
           base: pos_integer(),
           cpus: pos_integer(),
           open_files: pos_integer(),
@@ -119,10 +139,15 @@ defmodule Telelem.Serve.Sizing do
           retained: pos_integer()
         }
 
-  @typedoc "What the box has: bytes, and counts."
+  @typedoc """
+  What the box has: bytes, and counts. `memory` includes `in_use`. It is not above 0 if others
+  use the whole limit. `memory` and `others` together are the limit, if `memory_from` is
+  `:cgroup`; else `others` is 0.
+  """
   @type box :: %{
-          memory: pos_integer(),
+          memory: integer(),
           memory_from: :cgroup | :machine,
+          others: non_neg_integer(),
           in_use: non_neg_integer(),
           cpus: pos_integer(),
           open_files: pos_integer()
@@ -146,24 +171,53 @@ defmodule Telelem.Serve.Sizing do
   @spec read((Path.t() -> {:ok, binary()} | {:error, term()})) ::
           {:ok, box()} | {:error, :memory_unknown | :open_files_unknown}
   def read(read \\ &File.read/1) do
-    with {:ok, meminfo} <- memory_file(read, "/proc/meminfo"),
-         {:ok, total} <- kib(meminfo, "MemTotal"),
+    # This process's own memory first: what it takes meanwhile then counts as used by others,
+    # and never the other way round.
+    with {:ok, process} <- process(read),
+         {:ok, cgroups} <- cgroups(read),
+         {:ok, meminfo} <- memory_file(read, "/proc/meminfo"),
          {:ok, available} <- kib(meminfo, "MemAvailable"),
-         {:ok, status} <- memory_file(read, "/proc/self/status"),
-         {:ok, in_use} <- kib(status, "RssAnon"),
-         {:ok, limits} <- cgroup_limits(read),
          {:ok, files} <- open_files(read) do
-      limit = Enum.min(limits, fn -> total end)
-      {memory, from} = if limit < total, do: {limit, :cgroup}, else: {available, :machine}
+      own = own(cgroups, process)
+      machine = %{memory: available + own, memory_from: :machine, others: 0}
+
+      limited =
+        for %{limit: limit, used: used} <- cgroups, limit != nil do
+          others = max(used - own, 0)
+          %{memory: limit - others, memory_from: :cgroup, others: others}
+        end
 
       {:ok,
-       %{
-         memory: memory,
-         memory_from: from,
-         in_use: in_use,
+       Map.merge(Enum.min_by(limited ++ [machine], & &1.memory), %{
+         in_use: own,
          cpus: :erlang.system_info(:schedulers_online),
          open_files: min(files, :erlang.system_info(:port_limit))
-       }}
+       })}
+    end
+  end
+
+  # What is surely this process's own, and how much of that is shared memory (the JIT's code,
+  # mapped twice, which `Pss` counts once). Without `smaps_rollup`, or an older one without
+  # these lines, only the private memory is known.
+  defp process(read) do
+    with {:ok, text} <- read.("/proc/self/smaps_rollup"),
+         {:ok, anon} <- kib(text, "Pss_Anon"),
+         {:ok, shared} <- kib(text, "Pss_Shmem") do
+      {:ok, %{memory: anon + shared, shared: shared}}
+    else
+      _ ->
+        with {:ok, status} <- memory_file(read, "/proc/self/status"),
+             {:ok, anon} <- kib(status, "RssAnon"),
+             do: {:ok, %{memory: anon, shared: 0}}
+    end
+  end
+
+  # In a cgroup of its own, all but shared memory that is not this process's, such as files
+  # in a tmpfs.
+  defp own(cgroups, process) do
+    case Enum.find(cgroups, & &1.alone) do
+      nil -> process.memory
+      cgroup -> max(cgroup.used - max(cgroup.shared - process.shared, 0), 0)
     end
   end
 
@@ -179,26 +233,38 @@ defmodule Telelem.Serve.Sizing do
     end
   end
 
-  # Every limit from this process's own cgroup up to the top of what is mounted here. No
-  # cgroup and no limit are both []. A limit file that is there but unreadable, or that says
-  # something else than a number or "max", is an error: the box may be smaller than it looks.
-  defp cgroup_limits(read) do
+  # Every cgroup that says what it uses, from this process's own up to the top of what is
+  # mounted here, its own first. No cgroup is [].
+  # A limit that is there but unreadable, or that says something else than a number or "max",
+  # is an error, and so is a limit without a readable usage: the box may be smaller than it
+  # looks.
+  defp cgroups(read) do
     case read.(@proc_cgroup) do
-      {:ok, text} -> text |> String.split("\n") |> Enum.flat_map(&limit_files/1) |> all(read)
+      {:ok, text} -> text |> String.split("\n") |> Enum.flat_map(&dirs/1) |> cgroups(read)
       {:error, :enoent} -> {:ok, []}
       {:error, _} -> {:error, :memory_unknown}
     end
   end
 
+  defp cgroups(dirs, read) do
+    Enum.reduce_while(dirs, {:ok, []}, fn dir, {:ok, cgroups} ->
+      case cgroup(dir, read) do
+        {:ok, cgroup} -> {:cont, {:ok, cgroups ++ [cgroup]}}
+        :none -> {:cont, {:ok, cgroups}}
+        :error -> {:halt, {:error, :memory_unknown}}
+      end
+    end)
+  end
+
   # "0::/a/b" is version 2, "4:memory:/a/b" is the memory controller of version 1.
-  defp limit_files(line) do
+  defp dirs(line) do
     case String.split(line, ":", parts: 3) do
       ["0", "", path] ->
-        for dir <- dirs(@v2, path), name <- ["memory.max", "memory.high"], do: {:v2, dir <> name}
+        for dir <- dirs(@v2, path), do: {:v2, dir}
 
       [_, controllers, path] ->
         if "memory" in String.split(controllers, ","),
-          do: for(dir <- dirs(@v1, path), do: {:v1, dir <> "memory.stat"}),
+          do: for(dir <- dirs(@v1, path), do: {:v1, dir}),
           else: []
 
       _ ->
@@ -206,30 +272,90 @@ defmodule Telelem.Serve.Sizing do
     end
   end
 
-  # The mount itself and every directory below it down to `path`. In a container the path can
-  # be the host's, which is not there: those are skipped, and the mount is the container's own.
+  # Every directory from `path` up to the mount itself. In a container the path can be the
+  # host's, which is not there: those are skipped, and the mount is the container's own.
   defp dirs(mount, path) do
     names = String.split(path, "/", trim: true)
     names = if ".." in names, do: [], else: names
-    Enum.scan([mount <> "/" | names], &(&2 <> &1 <> "/"))
+    [mount <> "/" | names] |> Enum.scan(&(&2 <> &1 <> "/")) |> Enum.reverse()
   end
 
-  defp all(files, read) do
-    Enum.reduce_while(files, {:ok, []}, fn {version, path}, {:ok, limits} ->
-      case limit(version, read.(path)) do
-        {:ok, n} -> {:cont, {:ok, [n | limits]}}
-        :none -> {:cont, {:ok, limits}}
-        :error -> {:halt, {:error, :memory_unknown}}
+  defp cgroup({version, dir}, read) do
+    with {:ok, limit} <- limit(version, dir, read) do
+      case usage(version, dir, read) do
+        {:ok, used, shared} ->
+          {:ok, %{limit: limit, used: used, shared: shared, alone: alone?(version, dir, read)}}
+
+        :error ->
+          if limit == nil, do: :none, else: :error
       end
-    end)
+    end
   end
 
-  defp limit(_version, {:error, reason}), do: if(reason == :enoent, do: :none, else: :error)
-  defp limit(:v2, {:ok, "max\n"}), do: :none
-  defp limit(:v2, {:ok, text}), do: number(Regex.run(~r/\A(\d+)\n\z/, text))
+  defp limit(:v2, dir, read) do
+    # nil, for no limit, is more than any number.
+    with {:ok, max} <- max_or_number(read.(dir <> "memory.max")),
+         {:ok, high} <- max_or_number(read.(dir <> "memory.high")),
+         do: {:ok, min(max, high)}
+  end
 
-  defp limit(:v1, {:ok, text}),
-    do: number(Regex.run(~r/^hierarchical_memory_limit (\d+)$/m, text))
+  defp limit(:v1, dir, read) do
+    case read.(dir <> "memory.stat") do
+      {:ok, text} ->
+        with {:ok, n} <- stat(text, "hierarchical_memory_limit"),
+             do: {:ok, if(n < @no_limit, do: n)}
+
+      {:error, :enoent} ->
+        {:ok, nil}
+
+      {:error, _} ->
+        :error
+    end
+  end
+
+  defp max_or_number({:ok, "max\n"}), do: {:ok, nil}
+  defp max_or_number({:ok, text}), do: number(Regex.run(~r/\A(\d+)\n\z/, text))
+  defp max_or_number({:error, :enoent}), do: {:ok, nil}
+  defp max_or_number({:error, _}), do: :error
+
+  # What is charged to a cgroup and those below it, less the file cache that can be dropped
+  # at once, and the shared memory in it (tmpfs too, which cannot be dropped).
+  defp usage(version, dir, read) do
+    {usage, prefix, dirty, writeback} =
+      case version do
+        :v2 -> {"memory.current", "", "file_dirty", "file_writeback"}
+        :v1 -> {"memory.usage_in_bytes", "total_", "dirty", "writeback"}
+      end
+
+    with {:ok, text} <- read.(dir <> "memory.stat"),
+         {:ok, inactive} <- stat(text, prefix <> "inactive_file"),
+         {:ok, active} <- stat(text, prefix <> "active_file"),
+         {:ok, dirty} <- stat(text, prefix <> dirty),
+         {:ok, writeback} <- stat(text, prefix <> writeback),
+         {:ok, shared} <- stat(text, prefix <> "shmem"),
+         {:ok, usage} <- read.(dir <> usage),
+         {:ok, charged} <- number(Regex.run(~r/\A(\d+)\n\z/, usage)) do
+      cache = max(inactive + active - dirty - writeback, 0)
+      {:ok, max(charged - cache, 0), shared}
+    else
+      _ -> :error
+    end
+  end
+
+  # Whether this process is the only one in this cgroup and those below it. Version 1 does
+  # not say whether there are any below.
+  defp alone?(:v1, _dir, _read), do: false
+
+  defp alone?(:v2, dir, read) do
+    with {:ok, pids} <- read.(dir <> "cgroup.procs"),
+         {:ok, below} <- read.(dir <> "cgroup.stat") do
+      pids == System.pid() <> "\n" and stat(below, "nr_descendants") == {:ok, 0}
+    else
+      _ -> false
+    end
+  end
+
+  defp stat(text, name), do: number(Regex.run(~r/^#{name} (\d+)$/m, text))
 
   defp number([_, n]), do: {:ok, String.to_integer(n)}
   defp number(nil), do: :error
@@ -247,7 +373,8 @@ defmodule Telelem.Serve.Sizing do
 
   @doc """
   The limits for this box. For one that is too small: which resource, and how much of it
-  would do (bytes of memory, or open files).
+  would do (bytes of memory, with what others use in the cgroup whose limit it is, or open
+  files).
   """
   @spec derive(box()) ::
           {:ok, t()} | {:error, :memory_too_small | :open_files_too_few, pos_integer()}
@@ -259,7 +386,9 @@ defmodule Telelem.Serve.Sizing do
 
     cond do
       by_memory < @min_slots ->
-        {:error, :memory_too_small, div((base + @min_slots * @stream) * 100, @usable_percent) + 1}
+        # As a limit it must hold what others use, too.
+        enough = div((base + @min_slots * @stream) * 100, @usable_percent) + 1
+        {:error, :memory_too_small, enough + box.others}
 
       by_files < @min_slots ->
         {:error, :open_files_too_few, files(@min_slots)}
@@ -272,6 +401,7 @@ defmodule Telelem.Serve.Sizing do
          %__MODULE__{
            memory: memory,
            memory_from: box.memory_from,
+           others: box.others,
            base: base,
            cpus: box.cpus,
            open_files: files,
@@ -309,6 +439,7 @@ defmodule Telelem.Serve.Sizing do
     %{
       memory_mib: div(s.memory, @mib),
       memory_from: s.memory_from,
+      others_mib: div(s.others, @mib),
       base_mib: div(s.base, @mib),
       requests_mib: div(s.requests, @mib),
       stream_kib: div(s.stream, 1_024),

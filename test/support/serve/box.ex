@@ -31,7 +31,7 @@ defmodule Telelem.Test.Serve.Box do
 
   @doc "What `Sizing.read/1` would give, with `over` in place of some of it."
   def box(over \\ []) do
-    base = %{memory: 512 * @mib, memory_from: :cgroup, in_use: 0, cpus: 1, open_files: 65_536}
-    Map.merge(base, Map.new(over))
+    memory = %{memory: 512 * @mib, memory_from: :cgroup, others: 0, in_use: 0}
+    memory |> Map.merge(%{cpus: 1, open_files: 65_536}) |> Map.merge(Map.new(over))
   end
 end
