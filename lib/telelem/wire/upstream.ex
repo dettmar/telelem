@@ -1077,10 +1077,10 @@ defmodule Telelem.Wire.Upstream do
   end
 
   @doc """
-  Makes OTP `ssl` stop after `Limits.tls_reads/0` network reads that nobody asked for,
-  instead of 100. The attempt's own `active: n` only limits what `ssl` hands over, so
-  without this a stream whose client has stopped holds up to 100 reads (`Limits`, "Read
-  ahead by TLS").
+  Makes OTP `ssl` look after every `Limits.tls_reads/0` network reads whether anyone wants
+  more, instead of every 100. The attempt's own `active: n` only limits what `ssl` hands
+  over, so without this a stream whose client has stopped can hold about 100 reads. It
+  makes that less and is not a bound in bytes (`Limits`, "Read ahead by TLS").
 
   It is for the whole VM and both directions, and each connection takes it up when it
   starts: call it before the first one. `internal_active_n` is an undocumented setting

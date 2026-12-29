@@ -49,24 +49,28 @@ defmodule Telelem.Wire.Limits do
   These two are not all that a stream holds. OTP `ssl` reads ahead of the attempt (next
   section), and that is on top. So are kernel socket buffers, and memory that the
   stream's processes have finished with and not yet collected: a process that waits
-  does not collect. Neither of the last two has a bound here.
+  does not collect. None of the three has a bound here.
 
   ## Read ahead by TLS
 
   The attempt's `active: n` limits what `ssl` hands over, not what it reads. `ssl` takes
   data from the network in rounds of a fixed number of reads, and looks only between two
   rounds whether anyone wants more. So once the attempt has stopped asking, as it does for
-  a client that has stopped reading, the upstream's TLS process still takes up to one
-  round and keeps it decrypted:
+  a client that has stopped reading, the upstream's TLS process normally still takes the
+  rest of its round and keeps it decrypted. A round is `tls_reads/0` reads, 16, for every
+  TLS connection of the VM (`Telelem.Wire.Upstream.limit_read_ahead/0`); OTP's own number
+  is 100.
 
-    * at most `tls_reads/0` reads, 16. `Telelem.Wire.Upstream.limit_read_ahead/0` sets
-      that, for every TLS connection of the VM; OTP's own number is 100;
-    * a read is what the kernel has at that moment, so no more than `R`. That makes at
-      most 512 KiB for each stream. Most reads we saw were of 16 KiB or less, the
-      largest of 24 KiB, so expect 256 KiB or less. With 100 reads the same sums are
-      3.1 and 1.6 MiB, and 1.16 MiB were measured.
+  **There is no bound in bytes, only an estimate: 256 to 512 KiB for each stream,** 16
+  reads of 16 KiB or of `R`. With 100 reads the same sums are 1.6 and 3.1 MiB, and
+  1.16 MiB were measured. Two things can make it more:
 
-  How much of it a stopped stream really holds depends on where in its round it stopped.
+    * `ssl` starts another round if it has nothing to hand over yet, for example only
+      part of a TLS record;
+    * the receive buffer is not a hard limit for one read. The largest we saw was 24 KiB.
+
+  How much a stopped stream really holds also depends on where in its round it stopped.
+  Leave room above the estimate when memory is reserved for a stream.
 
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).
@@ -96,8 +100,8 @@ defmodule Telelem.Wire.Limits do
   `upstream_read_buffer` bounds nothing while a stream runs. It is the inet driver's own
   `buffer`, the most that one read can return, and it holds only until the connection is
   up: Mint then raises `buffer` to the largest of itself, the socket's receive buffer and
-  its send buffer, which the kernel often makes megabytes. What limits a read in practice
-  is `upstream_recbuf`.
+  its send buffer, which the kernel often makes megabytes. What keeps a read small in
+  practice is `upstream_recbuf`, which is no hard limit either.
   """
 
   @enforce_keys []

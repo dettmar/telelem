@@ -13,11 +13,22 @@ defmodule RouteStore.StoppedClientTest do
   Two settings are checked by their effect on the real sockets, because both can be
   ignored without an error: `ssl`'s undocumented `internal_active_n`
   (`Telelem.Wire.Upstream.limit_read_ahead/0`) and the send buffer that accepted
-  connections inherit from the listen socket.
+  connections inherit from the listen socket. The control test does the same without them
+  and must see the difference.
 
-  The read count is the kernel socket's own (`recv_cnt`), so it includes what `ssl` read
-  and nobody asked for. If this test fails after an OTP update, `ssl` probably reads
-  ahead 100 times again: see `Telelem.Wire.Limits`, "Read ahead by TLS".
+  Neither check depends on the host's socket limits or on how TCP cuts the stream:
+
+    * **The read-ahead.** The upstream sends one small event at a time, and the next one
+      only once the gateway's socket has read it. After each, the test asks the socket how
+      many reads are left in `ssl`'s round, and the attempt whether it wants more. So it
+      gets the length of a round, and the number of reads after the attempt stopped
+      asking. How much the buffers take before that does not matter.
+    * **The send buffer.** Compared with a socket of our own that got the same value on
+      this host, whatever the kernel made of it. The kernel also says whether the size was
+      set or is its own to change (`SO_BUF_LOCK`, Linux 5.14).
+
+  If the first test fails after an OTP update, `ssl` probably reads ahead 100 times again:
+  see `Telelem.Wire.Limits`, "Read ahead by TLS".
 
   Not covered: how much memory that is, the cost of the shorter rounds, and the one line
   that the listener owner passes its options through (`https_loopback_test.exs`).
@@ -33,7 +44,7 @@ defmodule RouteStore.StoppedClientTest do
   alias Telelem.Serve.{HTTP, Listener, ListenerSpec}
   alias Telelem.Test.Serve.RawClient
   alias Telelem.Test.Wire.Peer
-  alias Telelem.Wire.Limits
+  alias Telelem.Wire.{Limits, Upstream}
 
   @moduletag :tmp_dir
   @t 10_000
@@ -43,95 +54,191 @@ defmodule RouteStore.StoppedClientTest do
   @head "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
   @last "0\r\n\r\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
+  @attempt {:initial_call, {Upstream, :guarded, 1}}
 
-  # 6 MB: far more than the gateway and the sockets take, with either number of reads.
-  @events 400
-  @text String.duplicate(" w", 7_500)
-  # `ssl` always reads in whole rounds, so with its own 100 the count is at least that.
-  @most_reads 80
+  # Small enough for one TCP segment. The attempt stops asking only after `high_water`
+  # and `window`, so after more than 100 of them.
+  @text String.duplicate(" w", 400)
+  @most_events 20_000
+  # An event that is not read within this time is taken as left in the kernel.
+  @unread_ms 500
+  # SOL_SOCKET, SO_BUF_LOCK. Bit 0: the send buffer's size was set.
+  @buf_lock {:raw, 1, 72, 4}
 
-  test "a stopped client: few reads from the upstream, a pinned send buffer; it can read on to the end",
-       ctx do
+  setup do
     # Whatever ran before in this VM: the composition itself must set it.
     Application.delete_env(:ssl, :internal_active_n)
-    g = gateway!(ctx)
-    sock = RawClient.connect!(g.port, [g.ca])
-    auth = "Bearer " <> @token
-    RawClient.send!(sock, RawClient.post("/v1/chat/completions", auth, body()))
-    # The head, and then nothing more is read.
-    {:ok, first} = :ssl.recv(sock, 0, @t)
-    assert String.starts_with?(first, "HTTP/1.1 200")
+    on_exit(&Upstream.limit_read_ahead/0)
+  end
 
-    {:ok, {_, client}} = :ssl.sockname(sock)
-    # Linux doubles the value it is given.
-    assert :inet.getopts(port_to!(client), [:sndbuf]) ==
-             {:ok, [sndbuf: 2 * %Limits{}.downstream_sndbuf]}
-
-    reads = stopped!(port_to!(g.upstream))
-    # The stream has not ended: the upstream still has events to send and cannot.
-    refute_received {:holding, 1}
-    assert reads <= @most_reads, "#{reads} reads from the upstream for a stopped client"
+  test "a stopped client: short read-ahead rounds, a pinned send buffer; it can read on to the end",
+       ctx do
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
+    s = stopped!(g)
+    assert s.round in 1..Limits.tls_reads()
+    assert s.unasked in 1..Limits.tls_reads()
+    assert send_buffer(s.client_port) == {reference_buffer(), :set}
 
     # Reading less ahead loses nothing.
-    assert_receive {:conn, 1, peer}
-    rest = Task.async(fn -> receive(do: (:go -> RawClient.response!(sock, first))) end)
-    :ok = :ssl.controlling_process(sock, rest.pid)
+    rest = Task.async(fn -> receive(do: (:go -> RawClient.response!(s.sock, s.first))) end)
+    :ok = :ssl.controlling_process(s.sock, rest.pid)
     send(rest.pid, :go)
-    assert_receive {:holding, 1}, @t
-    Peer.tell(%{1 => peer}, 1, [chunk(finish()), @last])
+    Peer.tell(s.peer, 1, [chunk(finish()), @last])
     response = Task.await(rest, @t)
     assert response.status == 200
-    assert response.body == String.duplicate(event(), @events) <> finish()
+    assert response.body == String.duplicate(event(), s.events) <> finish()
 
-    :ssl.close(sock)
+    :ssl.close(s.sock)
     :ok = stop_supervised(:listener)
     assert C.stop(g.c) == :ok
   end
 
+  test "control: without the two settings, both checks see it", ctx do
+    g = gateway!(ctx, [])
+    Application.delete_env(:ssl, :internal_active_n)
+    s = stopped!(g)
+    assert s.round > Limits.tls_reads()
+    assert {_, :not_set} = send_buffer(s.client_port)
+    :ssl.close(s.sock)
+  end
+
+  # ── a client that stops ─────────────────────────────────────────────────
+
+  # Reads the head and the first event at most, then nothing. Returns once the upstream's
+  # next event stays unread.
+  defp stopped!(g) do
+    sock = RawClient.connect!(g.port, [g.ca])
+    auth = "Bearer " <> @token
+    RawClient.send!(sock, RawClient.post("/v1/chat/completions", auth, body()))
+    {:ok, first} = :ssl.recv(sock, 0, @t)
+    assert String.starts_with?(first, "HTTP/1.1 200")
+    assert_receive {:conn, 1, peer}, @t
+    assert_receive {:holding, 1}, @t
+
+    # The gateway's ends of its two connections.
+    {:ok, {_, client}} = :ssl.sockname(sock)
+    up = port!(nil, g.upstream)
+    {:ok, {_, near}} = :inet.sockname(up)
+    # So that each event leaves at once.
+    :ok = :inet.setopts(port!(g.upstream, near), nodelay: true)
+
+    [attempt] = for p <- Process.list(), Process.info(p, :initial_call) == @attempt, do: p
+
+    fed =
+      feed(%{
+        up: up,
+        attempt: attempt,
+        peer: %{1 => peer},
+        events: 1,
+        round: 0,
+        arms: nil,
+        asked: 0
+      })
+
+    Map.merge(fed, %{
+      sock: sock,
+      first: first,
+      client_port: port!(g.port, client),
+      unasked: reads(up) - fed.asked
+    })
+  end
+
+  # `round`: the most reads that were left in a round of `ssl`. `asked`: the socket's read
+  # count when the attempt last wanted more.
+  defp feed(%{events: n}) when n > @most_events, do: flunk("the stream does not stop")
+
+  defp feed(s) do
+    before = reads(s.up)
+    Peer.tell(s.peer, 1, [chunk(event())])
+    s = %{s | events: s.events + 1}
+
+    if read?(s.up, before, now() + @unread_ms) do
+      s = %{s | round: max(s.round, left(s.up))}
+      %{paused: paused, stats: %{arms: arms}} = snapshot!(s.attempt)
+      if paused and arms == s.arms, do: feed(s), else: feed(%{s | arms: arms, asked: reads(s.up)})
+    else
+      # The attempt has not asked since, and `ssl` has let the socket go passive.
+      assert %{paused: true, stats: %{arms: arms}} = snapshot!(s.attempt)
+      assert arms == s.arms
+      assert left(s.up) == 0
+      s
+    end
+  end
+
+  defp read?(port, before, until) do
+    cond do
+      reads(port) > before ->
+        true
+
+      now() >= until ->
+        false
+
+      true ->
+        receive do
+        after
+          1 -> read?(port, before, until)
+        end
+    end
+  end
+
+  defp snapshot!(attempt) do
+    ref = make_ref()
+    send(attempt, {:telelem_wire_probe, self(), ref})
+    assert_receive {^ref, snapshot}, @t
+    snapshot
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
   # ── sockets ─────────────────────────────────────────────────────────────
 
-  # The gateway's end of its one TCP connection to this port.
-  defp port_to!(peer) do
+  # The TCP port in this VM with these two ends; nil is any.
+  defp port!(near, far) do
     ports =
       for p <- Port.list(),
           Port.info(p, :name) == {:name, ~c"tcp_inet"},
-          {:ok, {{127, 0, 0, 1}, ^peer}} <- [:inet.peername(p)],
+          {:ok, {_, ^far}} <- [:inet.peername(p)],
+          {:ok, {_, own}} <- [:inet.sockname(p)],
+          near in [nil, own],
           do: p
 
     assert [port] = ports
     port
   end
 
-  # The number of reads, once `ssl` has let the socket go passive and has left it so for
-  # half a second. While anyone wants data it is passive only for a moment.
-  defp stopped!(port, last \\ nil, since \\ now(), until \\ now() + @t) do
-    {:ok, [active: active]} = :inet.getopts(port, [:active])
-    {:ok, [recv_cnt: reads]} = :inet.getstat(port, [:recv_cnt])
-    now = now()
+  defp reads(port) do
+    {:ok, [recv_cnt: n]} = :inet.getstat(port, [:recv_cnt])
+    n
+  end
 
-    cond do
-      now > until -> flunk("still reading from the upstream after #{reads} reads")
-      active != false or reads != last -> again(port, reads, now, until)
-      now - since >= 500 -> reads
-      true -> again(port, last, since, until)
+  # Of `{active, n}`: the reads left before the socket goes passive.
+  defp left(port) do
+    case :inet.getopts(port, [:active]) do
+      {:ok, [active: n]} when is_integer(n) -> n
+      {:ok, [active: false]} -> 0
     end
   end
 
-  defp again(port, last, since, until) do
-    receive do
-    after
-      10 -> stopped!(port, last, since, until)
-    end
+  defp send_buffer(port) do
+    {:ok, [{:sndbuf, size}, {:raw, _, _, <<lock::native-32>>}]} =
+      :inet.getopts(port, [:sndbuf, @buf_lock])
+
+    {size, if(Bitwise.band(lock, 1) == 1, do: :set, else: :not_set)}
   end
 
-  defp now, do: System.monotonic_time(:millisecond)
+  # What this host makes of the declared size.
+  defp reference_buffer do
+    {:ok, l} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, sndbuf: %Limits{}.downstream_sndbuf)
+    {size, :set} = send_buffer(l)
+    :ok = :gen_tcp.close(l)
+    size
+  end
 
   # ── gateway ─────────────────────────────────────────────────────────────
 
-  defp gateway!(%{tmp_dir: dir}) do
+  defp gateway!(%{tmp_dir: dir}, tls) do
     pki = pki()
-    stream = [@head] ++ List.duplicate(chunk(event()), @events) ++ [:hold]
-    peer = Peer.start(pki, fn {1, 1} -> stream end)
+    peer = Peer.start(pki, fn {1, 1} -> [@head, chunk(event()), :hold] end)
     sb = Path.join(dir, "sbx")
     store_dir = Path.join(sb, "store")
     fx = Path.join(dir, "fx")
@@ -181,15 +288,12 @@ defmodule RouteStore.StoppedClientTest do
     spec = %{store: store, tenant: @tenant, route: @route, bindings: bindings, auth: auth}
     {:ok, c} = C.start(spec)
     on_exit(fn -> C.stop(c) end)
-    %{c: c, ca: pki.ca, upstream: peer.port, port: listen!(pki, c.http)}
+    %{c: c, ca: pki.ca, upstream: peer.port, port: listen!(pki, c.http, tls)}
   end
 
-  # The gateway's own policy and TLS options; only the certificate comes from here and not
-  # from the SNI callback. `Telelem.Serve.Listener` is not started: its fence would halt
+  # The gateway's own policy; the certificate comes from here and not from the SNI callback. `Telelem.Serve.Listener` is not started: its fence would halt
   # this VM with a failed test.
-  defp listen!(pki, http) do
-    tls = Keyword.delete(Listener.tls_options(), :sni_fun)
-
+  defp listen!(pki, http, tls) do
     options =
       ListenerSpec.options()
       |> Keyword.update!(:thousand_island_options, fn policy ->
