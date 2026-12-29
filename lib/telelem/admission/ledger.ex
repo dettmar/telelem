@@ -148,6 +148,8 @@ defmodule Telelem.Admission.Ledger do
   @type t :: %__MODULE__{}
   @type result :: {:ok | :duplicate, grant_id(), t()} | {:error, term(), t()}
   @type fence :: %{released: [grant_id()], held: [grant_id()]}
+  @type row_key :: grant_id() | {:finished, pos_integer()}
+  @type row :: {grant_id(), grant()} | {{:finished, pos_integer()}, grant_id()}
 
   @live [:reserved, :dispatched]
 
@@ -366,7 +368,89 @@ defmodule Telelem.Admission.Ledger do
       closed_consistent?(l, gs)
   end
 
+  # -- rows ------------------------------------------------------------------
+
+  @doc """
+  What to write so that stored rows of `old` become rows of `new`, where `moved` lists the
+  grants that changed, in the order they did: one after an ordinary transition, all of
+  `released` after `next_incarnation/1`. The cost depends on `moved`, not on the ledger.
+
+  Returns `{totals, rows, removed}`:
+
+    * `totals`: the ledger without its grants, of constant size
+    * `rows`: `{grant_id, grant}`, and with a bounded `keep_closed` also
+      `{{:finished, n}, grant_id}` for the `n`-th grant that finished
+    * `removed`: keys of rows that `new` no longer needs
+
+  Store `totals` and `rows` in one atomic write, then delete `removed`. A writer that dies
+  before or during the deletion does no harm: `from_rows/2` ignores what is left.
+  """
+  @spec to_rows(t(), t(), [grant_id()]) :: {t(), [row()], [row_key()]}
+  def to_rows(%__MODULE__{} = old, %__MODULE__{} = new, moved) do
+    grants =
+      for gid <- moved do
+        # Only a fenced reservation can finish and be removed in the same change.
+        {gid, grant(new, gid) || %{grant(old, gid) | state: :released}}
+      end
+
+    totals = %{new | grants: %{}, ops: %{}, closed: :queue.new()}
+
+    if new.keep_closed == :infinity do
+      {totals, grants, []}
+    else
+      finished = for {gid, g} <- grants, not live?(g), live?(grant(old, gid)), do: gid
+      # Every grant ever issued is live or has finished.
+      order =
+        Enum.with_index(finished, fn gid, i ->
+          {{:finished, old.seq - old.active + 1 + i}, gid}
+        end)
+
+      from = folded_count(old)
+      count = folded_count(new) - from
+      gone = oldest(old.closed, finished, count)
+      places = Enum.with_index(gone, fn _, i -> {:finished, from + 1 + i} end)
+      {totals, grants ++ order, places ++ gone}
+    end
+  end
+
+  @doc """
+  The ledger that `to_rows/3` stored, and the keys of rows that are left over from a writer
+  that died before it deleted them.
+  """
+  @spec from_rows(t(), [row()]) :: {t(), [row_key()]}
+  def from_rows(%__MODULE__{} = totals, rows) do
+    folded = folded_count(totals)
+    {order, grants} = Enum.split_with(rows, &match?({{:finished, _}, _}, &1))
+    {order, old_places} = Enum.split_with(order, fn {{:finished, n}, _} -> n > folded end)
+    closed = order |> Enum.sort() |> Enum.map(&elem(&1, 1))
+    in_order = MapSet.new(closed)
+
+    {kept, removed} =
+      Enum.split_with(grants, fn {gid, g} ->
+        totals.keep_closed == :infinity or live?(g) or MapSet.member?(in_order, gid)
+      end)
+
+    {%{
+       totals
+       | grants: Map.new(kept),
+         ops: Map.new(kept, fn {gid, g} -> {g.op_id, gid} end),
+         closed: :queue.from_list(closed)
+     }, for({key, _} <- old_places ++ removed, do: key)}
+  end
+
   # -- internals -------------------------------------------------------------
+
+  defp folded_count(%{folded: f}), do: f.released + f.unresolved + f.settled
+
+  # The `count` grants that finished first, of those in the queue and then those in `later`.
+  defp oldest(_closed, _later, 0), do: []
+
+  defp oldest(closed, later, count) do
+    case :queue.out(closed) do
+      {{:value, gid}, closed} -> [gid | oldest(closed, later, count - 1)]
+      {:empty, _} -> Enum.take(later, count)
+    end
+  end
 
   defp closed_consistent?(%{keep_closed: :infinity} = l, _gs), do: :queue.is_empty(l.closed)
 
