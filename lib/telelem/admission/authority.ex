@@ -229,12 +229,14 @@ defmodule Telelem.Admission.Authority do
 
     keep_closed = Map.get(meta, :keep_closed, :infinity)
 
-    {ledger, fence} =
-      (Directory.ledger(table) || Ledger.new(meta.limits, meta.instance_id, keep_closed))
-      |> Ledger.next_incarnation()
+    committed =
+      Directory.recover_ledger(table) ||
+        Ledger.new(meta.limits, meta.instance_id, keep_closed)
+
+    {ledger, fence} = Ledger.next_incarnation(committed)
 
     # Commit the new incarnation (and the fence) before anything can observe it.
-    Directory.put_ledger(table, ledger)
+    Directory.put_ledger(table, committed, ledger, fence.released)
 
     state = %{
       table: table,
@@ -276,7 +278,7 @@ defmodule Telelem.Admission.Authority do
   def handle_call({:reserve, op_id, owner, units}, _from, s) do
     case Ledger.reserve(s.ledger, op_id, owner, units) do
       {:ok, gid, l} ->
-        s = s |> commit(l) |> track(owner, gid)
+        s = s |> commit(l, gid) |> track(owner, gid)
         arm_ttl(s, gid)
         {:reply, {:ok, gid}, s}
 
@@ -359,7 +361,7 @@ defmodule Telelem.Admission.Authority do
   defp run(fun, args, s) do
     case apply(fun, [s.ledger | args]) do
       {:ok, gid, l} ->
-        s = commit(s, l)
+        s = commit(s, l, gid)
         g = Ledger.grant(l, gid)
         s = if Ledger.live?(g), do: s, else: untrack(s, g.owner, gid)
         if g.state == :settled, do: receipt(s, g)
@@ -379,8 +381,9 @@ defmodule Telelem.Admission.Authority do
   defp reply({:duplicate, gid, _}, s), do: {:reply, {:duplicate, gid}, s}
   defp reply({:error, reason, _}, s), do: {:reply, {:error, reason}, s}
 
-  defp commit(s, l) do
-    Directory.put_ledger(s.table, l)
+  # Writes the totals and the grant that moved, not the whole ledger.
+  defp commit(s, l, gid) do
+    Directory.put_ledger(s.table, s.ledger, l, [gid])
     %{s | ledger: l}
   end
 
