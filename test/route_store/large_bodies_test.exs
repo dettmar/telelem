@@ -858,8 +858,15 @@ defmodule RouteStore.LargeBodiesTest do
 
         if ending == :leaves do
           :ssl.close(sock)
-          # It is noticed at the next writes.
-          for _ <- 1..3, do: Peer.tell(conns(), n, [chunk(event(String.duplicate("x", 9_000)))])
+          # It is noticed at one of the next writes. The upstream's connection can end at any
+          # of them, so nothing waits for its answer, as Peer.tell/3 would.
+          upstream = conns()[n]
+          more = [chunk(event(String.duplicate("x", 9_000)))]
+
+          until!(fn ->
+            send(upstream, {:steps, self(), make_ref(), more})
+            BodyBudget.counts(g.c.bodies).shares == 0
+          end)
         else
           Process.exit(process!(g, ending), :kill)
         end
