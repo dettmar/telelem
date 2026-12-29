@@ -25,10 +25,10 @@ end
 
 defmodule RouteStore.DispatchBudgetTest do
   @moduledoc """
-  A dispatch budget of `RouteStore.Foreground.Composition`, spent in full by serial
-  requests: complete streams, then clean refusals. The composition is the real one but
-  for the instance's limits: 70 units and one slot in place of the shipped 1,000,000 and
-  128. 70 is a few more than the 64 finished grants that the ledger keeps.
+  A dispatch budget that exists in this test only, spent in full by serial requests:
+  complete streams, then clean refusals. The shipped gateway has none:
+  see the last test. The composition is the real one but for the instance's limits:
+  70 units and one slot in place of unlimited units and 128 slots. 70 is a few more than the 64 finished grants that the ledger keeps.
 
   Each request runs `Telelem.Serve.HTTP.call/2` in its own process on Plug's test
   adapter (no client socket, no listener). Its attempt is the real guarded
@@ -49,6 +49,12 @@ defmodule RouteStore.DispatchBudgetTest do
     * Past the budget: the fixed 503, an unchanged ledger, no upstream request. The
       composition lost nothing, still answers a receipt read and stops `:ok`.
 
+  The last test has the shipped units, which are counted and limit nothing. After
+  1,000,000 dispatched units, where the gateway used to stop, it still serves. Once the
+  kept grants and receipts are full, 80 more requests leave every table, monitor and child
+  process count of the composition as it was. It has one slot and keeps 200 receipt events
+  instead of 32,768, so that they fill up soon.
+
       scripts/mix test test/route_store/dispatch_budget_test.exs
   """
   use ExUnit.Case, async: false
@@ -62,6 +68,7 @@ defmodule RouteStore.DispatchBudgetTest do
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
   alias Telelem.Serve.HTTP
+  alias Telelem.Wire.Holder
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -82,7 +89,12 @@ defmodule RouteStore.DispatchBudgetTest do
     events = [sse(%{"content" => "synthetic"}, nil), sse(%{}, "stop"), @marker]
     stream = Enum.join(events)
     pki = pki()
-    c = composition!(dir, serving_port!(pki, {arrivals, events}), pki.ca_pem)
+
+    c =
+      composition!(dir, serving_port!(pki, {arrivals, events}), pki.ca_pem, %{
+        instance: &Keyword.replace!(&1, :limits, %{slots: 1, units: @budget})
+      })
+
     :ok = Instance.subscribe(c.http.primary.authority)
     authority = Instance.authority(c.http.primary.authority)
 
@@ -141,6 +153,72 @@ defmodule RouteStore.DispatchBudgetTest do
     assert C.stop(c) == :ok
   end
 
+  test "with the shipped units it serves on after 1,000,000 dispatches, and nothing grows",
+       %{tmp_dir: dir} do
+    arrivals = :counters.new(1, [])
+    events = [sse(%{"content" => "synthetic"}, nil), sse(%{}, "stop"), @marker]
+    pki = pki()
+
+    c =
+      composition!(dir, serving_port!(pki, {arrivals, events}), pki.ca_pem, %{
+        instance: &Keyword.update!(&1, :limits, fn shipped -> %{shipped | slots: 1} end),
+        receipts: &Keyword.replace!(&1, :max_retained, 200)
+      })
+
+    :ok = Instance.subscribe(c.http.primary.authority)
+    authority = Instance.authority(c.http.primary.authority)
+
+    past = spawn(fn -> receive do: (:never -> :ok) end)
+    {:ok, gid} = Authority.reserve(authority, "past", past, 1_000_000)
+    {:ok, ^gid} = Authority.authorize(authority, gid)
+    Process.exit(past, :kill)
+    assert_receive {:telelem_admission, _, {:owner_down, ^past, [{^gid, {:ok, ^gid}}]}}, @io
+
+    [before, later] =
+      for _ <- 1..2 do
+        for _ <- 1..80 do
+          assert chat(c.http).status == 200
+          assert_receive {:telelem_admission, _, {:owner_down, _, [{_, {:ok, _}}]}}, @io
+        end
+
+        held(c, authority)
+      end
+
+    assert later == before
+    assert %{retained: 200, overflow: 0} = Store.stats(c.receipts)
+    snap = Authority.snapshot(authority)
+    assert %{limits: %{units: :infinity}, available_units: :infinity, active: 0} = snap
+    assert %{encumbered_units: 1_000_160} = snap
+    assert map_size(snap.grants) == @kept_grants
+    assert :counters.get(arrivals, 1) == 160
+    refute C.lost?(c)
+    assert C.stop(c) == :ok
+  end
+
+  # What the composition's processes hold, once the last request has let go of everything:
+  # rows of each table, monitors, links and children.
+  defp held(c, authority, tries \\ 200) do
+    # Takes in the pending receipt events.
+    _ = Store.stats(c.receipts)
+    branches = [c.tree.coordinators, c.tree.guards]
+    pids = [c.instance, authority, c.receipts, c.switch, c.bodies, c.holder, c.tree.root]
+    pids = [Holder.current(c.holder) | pids ++ branches]
+    children = Enum.map(branches, &DynamicSupervisor.count_children(&1).active)
+
+    if children != [0, 0] and tries > 0 do
+      Process.sleep(10)
+      held(c, authority, tries - 1)
+    else
+      assert children == [0, 0]
+      tables = for t <- :ets.all(), :ets.info(t, :owner) in pids, do: {t, :ets.info(t, :size)}
+
+      counts =
+        for p <- pids, i <- [:monitors, :links], do: {p, i, length(elem(Process.info(p, i), 1))}
+
+      {Enum.sort(tables), counts, map_size(Authority.snapshot(authority).grants)}
+    end
+  end
+
   # ── requests ────────────────────────────────────────────────────────────
 
   # In its own process, as a server runs it: what a request leaves queued goes with it.
@@ -165,7 +243,8 @@ defmodule RouteStore.DispatchBudgetTest do
 
   # ── composition ─────────────────────────────────────────────────────────
 
-  defp composition!(dir, port, ca_pem) do
+  # `change`: a function for the options of each starter to replace.
+  defp composition!(dir, port, ca_pem, change) do
     sb = Path.join(dir, "sbx")
     store_dir = Path.join(sb, "store")
     fx = Path.join(dir, "fx")
@@ -219,9 +298,8 @@ defmodule RouteStore.DispatchBudgetTest do
       auth: {:bearer_sha256, :crypto.hash(:sha256, @token)}
     }
 
-    %{instance: start} = starters = C.starters()
-    small = &start.(Keyword.replace!(&1, :limits, %{slots: 1, units: @budget}))
-    {:ok, c} = C.start(spec, %{starters | instance: small})
+    changed = Map.new(change, fn {k, f} -> {k, &C.starters()[k].(f.(&1))} end)
+    {:ok, c} = C.start(spec, Map.merge(C.starters(), changed))
     c
   end
 

@@ -101,7 +101,8 @@ defmodule RouteStore.RequestLimitsTest do
     * L6 the same unforced: 16 requests race for 4 slots with a refusing primary. Each is
       sent once and completes, or is not sent and gets 503.
 
-  `dispatch_budget_test.exs` spends a whole budget. Not covered: a client socket, the
+  Units are limited in L2 to L6 only; the shipped gateway counts them and limits none
+  (`dispatch_budget_test.exs`). Not covered: a client socket, the
   listener, the built artifact, speed and memory.
 
       scripts/mix test test/route_store/request_limits_test.exs
@@ -126,7 +127,6 @@ defmodule RouteStore.RequestLimitsTest do
   @token "synthetic-rehearsal-token-0001"
   # Written out here rather than read from the composition.
   @slots 128
-  @units 1_000_000
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
   test "L1: 128 streams at once all complete, each its own; request 129 is refused and not sent",
@@ -140,7 +140,7 @@ defmodule RouteStore.RequestLimitsTest do
 
     # All are open now: every one has its first event, and none can have its last.
     snap = snapshot(c)
-    assert %{limits: %{slots: @slots, units: @units}} = snap
+    assert %{limits: %{slots: @slots, units: :infinity}, available_units: :infinity} = snap
     assert %{active: @slots, available_slots: 0, encumbered_units: @slots} = snap
     assert Enum.count(snap.grants, fn {_, g} -> g.state == :dispatched end) == @slots
 
