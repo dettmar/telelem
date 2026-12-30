@@ -349,8 +349,12 @@ defmodule Telelem.Wire.Upstream do
   times out or breaks off before the attempt has read it:
 
     * A new connection is armed before the request, so what its TLS process has is delivered
-      also if the write fails. After the close, the attempt looks for the status in what was
-      delivered and not read yet. That status decides like any other. What a kept connection
+      also if the write fails.
+    * **A time limit, a failed write or a break is retried only if nothing is left to
+      interpret.** After the close, the attempt looks whether anything was delivered and not
+      read yet. If so there is no retry, whatever it says, a 429 or 500 too: to say what it is
+      would take a second reader of answers. Nor is there one if the attempt has read a part of
+      a final head and no failing status, or something that is no HTTP. What a kept connection
       had before the request is still no answer to it ("Kept connections").
     * If the connection breaks while a part of the request is still queued in this VM, OTP can
       throw away an answer that the kernel already had, and nobody can tell. So without a
@@ -367,10 +371,10 @@ defmodule Telelem.Wire.Upstream do
   answer over a size limit could be treated in the same way; it is not retried as a
   precaution, because so much unread data is most likely output.
 
-  This is what the switch counts as a failure of the deployment, but for four ends that it
+  This is what the switch counts as a failure of the deployment, but for five ends that it
   counts and that are not retried: a size limit, a long route's time limits, a rest that
-  fails after one of the other statuses, and a connection that broke with a part of the
-  request still queued.
+  fails after one of the other statuses, a connection that broke with a part of the
+  request still queued, and an answer that was not read or not understood by then.
 
   ## Long routes (`long: true`, D-062)
 
@@ -835,8 +839,10 @@ defmodule Telelem.Wire.Upstream do
       phase: :awaiting_status,
       # {:pending, first_bytes} until a status line's 12-byte start is seen,
       # {:interim, last_bytes} inside the head of a 1xx, then, for the final
-      # response, {:http, {major, minor}, status} or :unparsed.
+      # response, {:http, {major, minor}} or :unparsed.
       wire: {:pending, ""},
+      # Whether something from the upstream was left unread at the end ("Other failures").
+      unread: false,
       framing: nil,
       role: :candidate,
       err_body: "",
@@ -1805,16 +1811,11 @@ defmodule Telelem.Wire.Upstream do
   defp status_line(<<"HTTP/1.", _, " 1", b, c, rest::binary>>) when {b, c} != {?0, ?1},
     do: skip_head(rest)
 
-  defp status_line(<<"HTTP/", ma, ".", mi, " ", code::binary-size(3), _::binary>>)
-       when ma in ?0..?9 and mi in ?0..?9 do
-    status = if code =~ ~r/\A[1-9][0-9]{2}\z/, do: String.to_integer(code)
-    {:http, {ma - ?0, mi - ?0}, status}
-  end
+  defp status_line(<<"HTTP/", ma, ".", mi, " ", _::binary>>)
+       when ma in ?0..?9 and mi in ?0..?9,
+       do: {:http, {ma - ?0, mi - ?0}}
 
   defp status_line(_), do: :unparsed
-
-  defp final_status({:http, _version, status}), do: status
-  defp final_status(_), do: nil
 
   # The empty line may straddle two deliveries: keep the last two bytes.
   defp skip_head(buf) do
@@ -1835,16 +1836,13 @@ defmodule Telelem.Wire.Upstream do
       |> Enum.reject(&(&1 == ""))
 
     cond do
-      version(wire) != {:http, {1, 1}} -> {:http_version, version(wire)}
+      wire != {:http, {1, 1}} -> {:http_version, wire}
       Enum.any?(hs, &match?({"content-length", _}, &1)) -> :content_length
       te == ["chunked"] -> :chunked
       te == [] -> :close_delimited
       true -> {:transfer_encoding, te}
     end
   end
-
-  defp version({:http, version, _status}), do: {:http, version}
-  defp version(wire), do: wire
 
   @max_retry_after 3600
 
@@ -1930,7 +1928,7 @@ defmodule Telelem.Wire.Upstream do
     failure = failure(reason, s)
     if s.conn && not given_back?(s, reason), do: close(s, failure != nil)
     # After the close, which the TLS process answers behind all that it delivered.
-    failure = failure && failure(reason, unread(s, reason))
+    failure = failure && failure(reason, %{s | unread: unread?(s)})
 
     ack =
       if failure,
@@ -1958,15 +1956,12 @@ defmodule Telelem.Wire.Upstream do
     exit(:normal)
   end
 
-  # The state with the final status of what was delivered and not read yet. On a kept
-  # connection found touched before the request, that is no answer to it.
-  defp unread(s, {:dispatch_error, :kept_connection}), do: s
-
-  defp unread(%{sock: sock} = s, reason) do
+  # Whether anything was delivered and not read.
+  defp unread?(%{sock: sock}) do
     receive do
-      {:ssl, ^sock, data} -> s |> sniff_version(data) |> unread(reason)
+      {:ssl, ^sock, _data} -> true
     after
-      0 -> if code = final_status(s.wire), do: %{s | status: code}, else: s
+      0 -> false
     end
   end
 
@@ -1984,7 +1979,7 @@ defmodule Telelem.Wire.Upstream do
   @doc false
   # The class of `Handoff.failed/3` for this end of an attempt, or nil if it is none ("A
   # refusal", "Other failures"). Of the state: `output`, `status`, `phase`, `no_retry`,
-  # `long` and `queued`.
+  # `long`, `queued`, `wire` and `unread`.
   def failure(_reason, %{output: true}), do: nil
 
   # The status is known, and it is about the request. How the rest of that answer ends
@@ -2007,6 +2002,19 @@ defmodule Telelem.Wire.Upstream do
   # request still queued, an answer can have come that nobody will ever see.
   def failure({:upstream_broken, _why, _held}, %{queued: true, status: code})
       when code == nil or is_interim(code),
+      do: nil
+
+  # Nothing was sent, and what this connection had by then is no answer to the request.
+  def failure({:dispatch_error, :kept_connection}, _s), do: :attempt_failed
+
+  # An end that the answer itself did not decide: no guess at what is left of that answer.
+  def failure(reason, %{unread: true})
+      when elem(reason, 0) in [:dispatch_error, :upstream_timeout, :upstream_broken],
+      do: nil
+
+  def failure(reason, %{phase: :awaiting_status, wire: wire, status: code})
+      when elem(reason, 0) in [:dispatch_error, :upstream_timeout, :upstream_broken] and
+             wire != {:pending, ""} and not is_failed_status(code),
       do: nil
 
   def failure({:upstream_timeout, _ms}, %{long: true}), do: nil

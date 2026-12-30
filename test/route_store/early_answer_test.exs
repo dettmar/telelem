@@ -3,9 +3,9 @@ for f <- ~w(store_lock boot_check foreground),
 
 defmodule RouteStore.EarlyAnswerTest do
   @moduledoc """
-  On a route with `retry_failures`: an upstream that answers 400, 404, 413 or 422 before it has
-  the whole request never leads to a send to the backup, also if the send then fails or times
-  out, or the connection breaks, before the gateway has read that answer. Through the shipped
+  On a route with `retry_failures`: when a send fails or times out, or its connection breaks,
+  and an answer of any kind is there that the gateway has not read, the request is never sent to
+  the backup. Without one it is, but for a break with a part of the request still queued. Through the shipped
   `RouteStore.Foreground.Composition`, over real TLS on loopback.
 
   The test itself plays the preferred deployment "a", so that it decides what has arrived when.
@@ -37,8 +37,10 @@ defmodule RouteStore.EarlyAnswerTest do
   @stream "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
   @san {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost", iPAddress: <<127, 0, 0, 1>>]}
 
-  # Never retried, whatever becomes of the request or of the rest of the answer.
-  @never [400, 404, 413, 422]
+  # Never retried, also once they were read; and a 200 that is no stream.
+  @never [200, 400, 404, 413, 422]
+  # These are, but only if the gateway has read them.
+  @failing [401, 429, 500, 503]
 
   # The writes fail: the answer and the end of the connection are there before the first one.
   # The coordinator is held until then, so the attempt cannot be faster.
@@ -47,22 +49,23 @@ defmodule RouteStore.EarlyAnswerTest do
     @how how
     @bytes bytes
     @long long
-    test "answered before the request is written, then #{how}, #{bytes} bytes: the write fails, and the status still decides",
+    test "answered before the request is written, then #{how}, #{bytes} bytes: the write fails, and nothing is sent again",
          ctx do
       g = gateway!(ctx, long: @long)
 
-      for status <- @never ++ [500] do
+      for status <- [nil | @never ++ @failing] do
         home!(g)
         {client, t} = accepted!(g, body(@bytes))
         [{_, coordinator, _, _}] = DynamicSupervisor.which_children(g.c.tree.coordinators)
         :ok = :sys.suspend(coordinator)
         up = handshake!(t)
-        answer!(up, status)
+        if status, do: answer!(up, status)
         ends!(up, @how)
         # The gateway's end has read all of it and is closed, or knows of the end.
         until!(fn -> :erlang.port_info(up.near) == :undefined end)
         :ok = :sys.resume(coordinator)
-        want = if status == 500, do: {200, [@bytes]}, else: {502, []}
+        # The control: no answer, so the backup.
+        want = if status == nil, do: {200, [@bytes]}, else: {502, []}
         assert {status, result(client)} == {status, want}
       end
 
@@ -118,11 +121,15 @@ defmodule RouteStore.EarlyAnswerTest do
 
   # An interim answer and the final one wait in the attempt's mailbox when the time to send is
   # over: it reads the first, then looks at the clock.
-  test "a send that times out with the answer delivered and not read yet: the status decides",
+  test "a send that times out with something delivered and not read yet: nothing is sent again",
        ctx do
     g = gateway!(ctx, limits: %{send_timeout_ms: 300})
 
-    for status <- @never ++ [500] do
+    sse = "content-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+
+    for bytes <-
+          Enum.map(@never ++ @failing, &answer/1) ++
+            ["H", "busy", "HTTP/1.1 413 No\r\n", "HTTP/1.1 200 OK\r\n" <> sse, nil] do
       home!(g)
       {client, t} = accepted!(g, body(900_000))
       up = handshake!(t)
@@ -131,13 +138,14 @@ defmodule RouteStore.EarlyAnswerTest do
       true = :erlang.suspend_process(attempt)
       :ok = :ssl.send(up.s, "HTTP/1.1 103 Early\r\n\r\n")
       until!(fn -> delivered(attempt) == 1 end)
-      answer!(up, status)
-      until!(fn -> delivered(attempt) == 2 end)
+      if bytes, do: :ok = :ssl.send(up.s, bytes)
+      until!(fn -> delivered(attempt) == if(bytes, do: 2, else: 1) end)
       Process.sleep(400)
       assert pend(up.near) > 0
       true = :erlang.resume_process(attempt)
-      want = if status == 500, do: {200, [900_000]}, else: {504, []}
-      assert {status, result(client)} == {status, want}
+      # The control: only the interim answer, so the backup.
+      want = if bytes, do: {504, []}, else: {200, [900_000]}
+      assert {bytes, result(client)} == {bytes, want}
       ends!(up, :reset)
     end
 
@@ -164,8 +172,10 @@ defmodule RouteStore.EarlyAnswerTest do
     %{s: s, port: port, near: near}
   end
 
-  defp answer!(up, status),
-    do: :ok = :ssl.send(up.s, "HTTP/1.1 #{status} No\r\ncontent-length: 2\r\n\r\n{}")
+  defp answer!(up, status), do: :ok = :ssl.send(up.s, answer(status))
+
+  defp answer(status),
+    do: "HTTP/1.1 #{status} No\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
 
   defp ends!(up, :reset) do
     :ok = :inet.setopts(up.port, linger: {true, 0})
