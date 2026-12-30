@@ -293,8 +293,9 @@ defmodule RouteStore.RefusalRetryTest do
   end
 
   # The one list of what is retried, against what the switch counts as a failure.
-  test "what is retried is what the switch counts as a failure of the deployment, but for three listed ends" do
-    state = %{output: false, no_retry: false, long: false, status: nil, phase: :awaiting_status}
+  test "what is retried is what the switch counts as a failure of the deployment, but for four listed ends" do
+    state = %{output: false, no_retry: false, long: false, queued: false}
+    state = Map.merge(state, %{status: nil, phase: :awaiting_status})
 
     counted? = fn reason ->
       upstream = Requester.owner_end({:ended, Upstream.public_reason(reason), %{}})
@@ -343,6 +344,14 @@ defmodule RouteStore.RefusalRetryTest do
           assert(
             Upstream.failure(hd(others), %{state | status: 200, phase: phase}) == :attempt_failed
           )
+
+    # A break with a part of the request still queued, unless the final status is known.
+    broken = {:upstream_broken, :closed, %{done_held: false}}
+
+    for {status, want} <- [{nil, nil}, {103, nil}, {400, nil}, {500, :attempt_failed}] do
+      assert {status, Upstream.failure(broken, %{state | queued: true, status: status})} ==
+               {status, want}
+    end
 
     # The size limits.
     for kind <- [:max_event, :hard_cap] do

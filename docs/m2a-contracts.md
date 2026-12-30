@@ -72,10 +72,11 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | A complete 503 with `x-should-retry: false` | No | Backup |
 | Any other complete 5xx, a 408 or a 401, whatever its headers | No | Backup |
 | A broken connection, an answer that breaks off, a kept connection that turns out to be dead | No | Backup |
+| A connection that breaks while a part of the request has not left the gateway yet, and no status was read | No | No. An answer such as a 413 can be lost with it |
 | An error event, or a stream that the gateway cannot use | No | Backup |
 | A timeout | No | Backup, but not on a long route |
 | A failed connect other than a refusal: a timeout, TLS | No | Backup, on a long route too. Nothing was sent to the first |
-| Any other status, such as 400, 404, 413 or 422, or a 200 that is no event stream, **also if the rest of that answer breaks off or times out** | No | No. The request is the problem |
+| Any other status, such as 400, 404, 413 or 422, or a 200 that is no event stream, **also if the rest of that answer breaks off or times out, or if it came before the whole request was sent** | No | No. The request is the problem |
 | An event or a held start of a stream above the size limits | No | No, as a precaution (below) |
 | The request's deadline, a client that is gone, a lost authority, no slot for the first attempt | No | No |
 

@@ -332,7 +332,8 @@ defmodule Telelem.Wire.Upstream do
       one of them**: that header keeps it from being a refusal, and so from the default. The
       owner of a route with `retry_failures` has accepted a second execution, and the header
       is about asking this upstream again;
-    * a connection that broke, also a kept one that was dead after the permission;
+    * a connection that broke, also a kept one that was dead after the permission, but not
+      while a part of the request was still queued here (below);
     * a stream without a whole output event that ends, has an error event or breaks a rule;
     * a time limit, but not on a long route.
 
@@ -344,6 +345,21 @@ defmodule Telelem.Wire.Upstream do
   that then happens to the rest of the answer (a cut, a reset, a time limit, bad framing) makes
   the end one of the ways above.
 
+  **An answer can come before the upstream has the whole request**, and the send then fails,
+  times out or breaks off before the attempt has read it:
+
+    * A new connection is armed before the request, so what its TLS process has is delivered
+      also if the write fails. After the close, the attempt looks for the status in what was
+      delivered and not read yet. That status decides like any other. What a kept connection
+      had before the request is still no answer to it ("Kept connections").
+    * If the connection breaks while a part of the request is still queued in this VM, OTP can
+      throw away an answer that the kernel already had, and nobody can tell. So without a
+      final status that end is not retried. The attempt looks at the queue every 20 ms until it is
+      empty, so for up to that long after the last byte has left it still counts as queued.
+
+  Not seen: an answer that nobody asked for on a new connection, if a reset follows and the
+  write fails before the TLS process has read it. Nothing of the request has left then.
+
   **No output reached the client, but the upstream may have written and billed some.** Only a
   whole `:semantic` event is known to be output, and it rules out a second send, whether or not
   it was forwarded or even kept. An event that is cut short, if only by its blank line, or that
@@ -351,9 +367,10 @@ defmodule Telelem.Wire.Upstream do
   answer over a size limit could be treated in the same way; it is not retried as a
   precaution, because so much unread data is most likely output.
 
-  This is what the switch counts as a failure of the deployment, but for three ends that it
-  counts and that are not retried: a size limit, a long route's time limits, and a rest that
-  fails after one of the other statuses.
+  This is what the switch counts as a failure of the deployment, but for four ends that it
+  counts and that are not retried: a size limit, a long route's time limits, a rest that
+  fails after one of the other statuses, and a connection that broke with a part of the
+  request still queued.
 
   ## Long routes (`long: true`, D-062)
 
@@ -793,6 +810,8 @@ defmodule Telelem.Wire.Upstream do
       # before a success, or nil if that is not asked. `arrived`: whether it once had.
       sent: nil,
       arrived: false,
+      # Whether a part of the request may still be queued in this VM ("Other failures").
+      queued: false,
       # When the wait for a byte began, if a look at that queue interrupted it, else nil.
       idle_from: nil,
       since_ms: nil,
@@ -816,7 +835,7 @@ defmodule Telelem.Wire.Upstream do
       phase: :awaiting_status,
       # {:pending, first_bytes} until a status line's 12-byte start is seen,
       # {:interim, last_bytes} inside the head of a 1xx, then, for the final
-      # response, {:http, {major, minor}} or :unparsed.
+      # response, {:http, {major, minor}, status} or :unparsed.
       wire: {:pending, ""},
       framing: nil,
       role: :candidate,
@@ -1033,7 +1052,10 @@ defmodule Telelem.Wire.Upstream do
       case Mint.HTTP.connect(:https, t.host, t.port, opts) do
         {:ok, conn} ->
           opened = System.monotonic_time(:millisecond)
-          connected(%{s | conn: conn, sock: Mint.HTTP.get_socket(conn), opened_ms: opened})
+          s = %{s | conn: conn, sock: Mint.HTTP.get_socket(conn), opened_ms: opened}
+          # Armed before the request: an answer that comes before it, or during it, is then
+          # delivered also if the write fails ("Other failures").
+          s |> maybe_arm() |> connected()
 
         {:error, %Mint.TransportError{reason: reason}} ->
           connect_failed(s, reason)
@@ -1216,7 +1238,8 @@ defmodule Telelem.Wire.Upstream do
         sending? = s.gate != nil and unsent?(s)
         by = if sending?, do: s.since_ms + s.limits.send_timeout_ms
         ask? = s.share != nil and BodyBudget.large?(bytes)
-        if ask?, do: Process.send_after(self(), @look, @look_ms)
+        s = queued(%{s | queued: s.gate != nil})
+        if ask? or s.queued, do: Process.send_after(self(), @look, @look_ms)
         loop(%{s | send_by: by, sent: if(ask?, do: BodyBudget.sent(s.sock))})
 
       {:error, conn, reason} ->
@@ -1294,8 +1317,9 @@ defmodule Telelem.Wire.Upstream do
         loop(s)
 
       @look ->
-        s = arrived(s)
-        unless s.arrived, do: Process.send_after(self(), @look, @look_ms)
+        s = s |> arrived() |> queued()
+        again? = s.queued or (s.sent != nil and not s.arrived)
+        if again?, do: Process.send_after(self(), @look, @look_ms)
         # The wait for a byte goes on.
         loop(%{s | idle_from: idle_from})
     after
@@ -1354,6 +1378,10 @@ defmodule Telelem.Wire.Upstream do
       _ -> false
     end
   end
+
+  # Only an empty queue is a no: a closed port cannot say what it still had.
+  defp queued(%{queued: false} = s), do: s
+  defp queued(s), do: %{s | queued: :ssl.getstat(s.sock, [:send_pend]) != {:ok, [send_pend: 0]}}
 
   # See "An answer that is too early" in the moduledoc.
   defp arrived(%{sent: nil} = s), do: s
@@ -1777,11 +1805,16 @@ defmodule Telelem.Wire.Upstream do
   defp status_line(<<"HTTP/1.", _, " 1", b, c, rest::binary>>) when {b, c} != {?0, ?1},
     do: skip_head(rest)
 
-  defp status_line(<<"HTTP/", ma, ".", mi, " ", _::binary>>)
-       when ma in ?0..?9 and mi in ?0..?9,
-       do: {:http, {ma - ?0, mi - ?0}}
+  defp status_line(<<"HTTP/", ma, ".", mi, " ", code::binary-size(3), _::binary>>)
+       when ma in ?0..?9 and mi in ?0..?9 do
+    status = if code =~ ~r/\A[1-9][0-9]{2}\z/, do: String.to_integer(code)
+    {:http, {ma - ?0, mi - ?0}, status}
+  end
 
   defp status_line(_), do: :unparsed
+
+  defp final_status({:http, _version, status}), do: status
+  defp final_status(_), do: nil
 
   # The empty line may straddle two deliveries: keep the last two bytes.
   defp skip_head(buf) do
@@ -1802,13 +1835,16 @@ defmodule Telelem.Wire.Upstream do
       |> Enum.reject(&(&1 == ""))
 
     cond do
-      wire != {:http, {1, 1}} -> {:http_version, wire}
+      version(wire) != {:http, {1, 1}} -> {:http_version, version(wire)}
       Enum.any?(hs, &match?({"content-length", _}, &1)) -> :content_length
       te == ["chunked"] -> :chunked
       te == [] -> :close_delimited
       true -> {:transfer_encoding, te}
     end
   end
+
+  defp version({:http, version, _status}), do: {:http, version}
+  defp version(wire), do: wire
 
   @max_retry_after 3600
 
@@ -1893,6 +1929,8 @@ defmodule Telelem.Wire.Upstream do
     # the backup from then on.
     failure = failure(reason, s)
     if s.conn && not given_back?(s, reason), do: close(s, failure != nil)
+    # After the close, which the TLS process answers behind all that it delivered.
+    failure = failure && failure(reason, unread(s, reason))
 
     ack =
       if failure,
@@ -1920,6 +1958,18 @@ defmodule Telelem.Wire.Upstream do
     exit(:normal)
   end
 
+  # The state with the final status of what was delivered and not read yet. On a kept
+  # connection found touched before the request, that is no answer to it.
+  defp unread(s, {:dispatch_error, :kept_connection}), do: s
+
+  defp unread(%{sock: sock} = s, reason) do
+    receive do
+      {:ssl, ^sock, data} -> s |> sniff_version(data) |> unread(reason)
+    after
+      0 -> if code = final_status(s.wire), do: %{s | status: code}, else: s
+    end
+  end
+
   defp claim(s), do: if(s.dispatched, do: :possible, else: :none)
 
   @failures [
@@ -1933,8 +1983,8 @@ defmodule Telelem.Wire.Upstream do
 
   @doc false
   # The class of `Handoff.failed/3` for this end of an attempt, or nil if it is none ("A
-  # refusal", "Other failures"). Of the state: `output`, `status`, `phase`, `no_retry` and
-  # `long`.
+  # refusal", "Other failures"). Of the state: `output`, `status`, `phase`, `no_retry`,
+  # `long` and `queued`.
   def failure(_reason, %{output: true}), do: nil
 
   # The status is known, and it is about the request. How the rest of that answer ends
@@ -1952,6 +2002,12 @@ defmodule Telelem.Wire.Upstream do
       true -> nil
     end
   end
+
+  # OTP throws away what the kernel has received when a write fails. So with a part of the
+  # request still queued, an answer can have come that nobody will ever see.
+  def failure({:upstream_broken, _why, _held}, %{queued: true, status: code})
+      when code == nil or is_interim(code),
+      do: nil
 
   def failure({:upstream_timeout, _ms}, %{long: true}), do: nil
 
