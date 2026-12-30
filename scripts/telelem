@@ -56,6 +56,9 @@ Throwaway credentials and synthetic data only. The gateway listens on the loopba
 own container, which has no other network and no published port.
 
 stdout: the JSON events of the wrapped steps. Only "ready" means that the gateway is up.
+        "stopped" is the last lifecycle event, but an "at_limit" line (a count of refused
+        requests) that is already waiting for a slow reader may follow it: go by the
+        event, not by the order of the lines.
 stderr: messages, with the paths of the key files, never a key.
 Exit status:
   0   orderly stop

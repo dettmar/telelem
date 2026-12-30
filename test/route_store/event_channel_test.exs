@@ -330,10 +330,12 @@ defmodule RouteStore.EventChannelTest do
 
     assert {out, 0} = child(@sunk, [], @counts <> code)
     lines = for line <- String.split(out, "\n", trim: true), do: JSON.decode!(line)
-    assert {events, [%{"event" => "stopped", "n" => n, "took" => took}]} = Enum.split(lines, -1)
+    # By the event, not by its place: an at_limit that is being written may follow the last one.
+    {events, last} = Enum.split_with(lines, &(&1["event"] == "at_limit"))
+    assert [%{"event" => "stopped", "n" => n, "took" => took}] = last
     # The first at once, then one each 200 ms.
     assert length(events) in 2..(div(took, 200) + 2)
-    assert Enum.all?(events, &(&1["event"] == "at_limit" and &1["refused"]["memory"] > 0))
+    assert Enum.all?(events, &(&1["refused"]["memory"] > 0))
     sum = events |> Enum.map(& &1["refused"]["memory"]) |> Enum.sum()
     assert List.last(events)["refused_total"]["memory"] == sum
     assert sum <= n

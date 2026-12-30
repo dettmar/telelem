@@ -21,7 +21,8 @@ defmodule Telelem.Serve.AtLimit do
   `take/1` gives what was counted since the last `take/1`, and everything since `new/0`, or
   `nil` if nothing was counted since. Each refusal is in exactly one `refused`, whoever takes
   it and however many are counted meanwhile. `RouteStore.Foreground` makes the `at_limit`
-  events from it.
+  events from it. They are counters and say nothing about the gateway's lifecycle: one that is
+  already waiting for a slow reader may come after `stopped`, the last lifecycle event.
   """
 
   # Cell i counts what was not taken yet, cell i + 3 what was.

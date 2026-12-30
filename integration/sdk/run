@@ -35,7 +35,7 @@ MEMORY_MIB = 512  # of the gateway's container: few enough streams that one mach
 MAX_STREAMS = 3  # of the third gateway: far below what its memory has room for
 TRIES = 3  # as in cases.py
 CHECKS = {"cases": 162, "processes": 8, "retry": 11, "max-streams": 5, "lifecycle": 58}  # in a full run; change it together with cases.py and lifecycle.py
-STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
+STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last lifecycle event, store
 
 
 def text(*cmd, **kw):
@@ -146,9 +146,10 @@ def gateway(log, results, flags, sandbox, artifact, identity, out, image, env, o
             up.wait(STOP_S)
         except subprocess.TimeoutExpired:
             print("the gateway did not stop: see \"manual recovery\" in scripts/route-store/launch")
-        last = (events(out / f"{log}.jsonl") or [{}])[-1]
+        # An at_limit line may follow "stopped".
+        last = ([x for x in events(out / f"{log}.jsonl") if x.get("event") != "at_limit"] or [{}])[-1]
         stopped = [up.returncode, last.get("event"), last.get("store")]
-        print(f"==> gateway: exit {stopped[0]}, last event {stopped[1]}, store {stopped[2]}")
+        print(f"==> gateway: exit {stopped[0]}, last lifecycle event {stopped[1]}, store {stopped[2]}")
     return code, stopped
 
 
@@ -165,10 +166,10 @@ def ready_line(process, log, what):
 
 def miscounted(lines, limit):
     """What is wrong with the at_limit events among a gateway's own, or None: requests were refused, by this limit alone, and none
-    is in two events. These events come between "ready" and the last event."""
+    is in two events. These events come after "ready", and one may even follow "stopped"."""
     kinds = [x["event"] for x in lines]
     counts = [x for x in lines if x["event"] == "at_limit"]
-    if kinds != ["provisioned", "ready"] + ["at_limit"] * len(counts) + ["stopped"]:
+    if [x for x in kinds if x != "at_limit"] != ["provisioned", "ready", "stopped"] or "at_limit" in kinds[:2]:
         return f"the events are {kinds}"
     new = {k: sum(x["refused"][k] for x in counts) for k in ("memory", "large_bodies", "slots")}
     if not counts or new != counts[-1]["refused_total"]:

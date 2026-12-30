@@ -261,9 +261,10 @@
 #
 # The last event waits for nothing but room for its own line, and for that at most
 # @last_event_ms (200 ms). Without it, a stop is exit 1, as after any "stopped" that could
-# not be written. The halt waits for no blocked write. The "at_limit" process is killed
-# first, so "stopped" is the last line; only if an "at_limit" was already waiting for room, and
-# the reader makes some in the moment before the halt, can that line still follow.
+# not be written. The halt waits for no blocked write. "stopped" is the last lifecycle event,
+# not always the last line: an "at_limit" that is already waiting for a slow reader may follow
+# it, if that reader makes room before the halt. Killing its process first does not take back
+# such a write. So a consumer must go by the event itself and not by the order of the lines.
 #
 # Limits: a full pipe whose reader is alive but does not read blocks the runner in the write
 # of "ready", with no deadline, and a stop waits with it. (Nothing was written before, and a

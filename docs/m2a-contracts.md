@@ -190,7 +190,8 @@ For a container with nothing else in it, on a machine that has that much availab
 | `slots` | no slot was free: the open files set their number, or `--max-streams` |
 
 - *`refused`* is what is new since the last such event, `refused_total` everything since the start. Each request counts once, for one limit. An SDK that tries again sends a new request, which counts again.
-- *When.* About a second after the first refusal, then at most once a minute while there are more. No refusals, no event. A stop is no exception: what was refused since the last event is then not reported.
+- *When.* About a second after the first refusal, then at most once a minute while there are more. No refusals, no event. A stop is no exception: what was refused since the last `at_limit` is then not reported.
+- *Order.* `stopped` is the last lifecycle event, but not always the last line: an `at_limit` line that is already waiting for a slow reader may follow it. Go by the event itself, not by the order of the lines.
 - *Only numbers.* It does not say which client or which key. A flood of refusals costs the gateway one addition each, no memory, and no receipt, except where the open files set the slots: a request that admission refuses has its ID and its receipt as before, and counts here too.
 - *What it does not count:* a request that gets another answer, for example the first deployment's error when only the backup found no slot; one that is refused while the gateway stops or because the process that keeps the budget did not answer; and clients that wait for a connection.
 - *A reader that stops reading.* These lines can then fill the pipe, after hours. The gateway goes on serving and still stops, in the same time as ever. Its last event needs room for its own line only; without that, an orderly stop is exit 1 without `stopped`.

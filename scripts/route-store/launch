@@ -130,7 +130,8 @@
 # and 2 are the null device, and that fd 3 is a pipe, before it reads key material (else
 # exit 5, stdout reason stdout_unexpected or stderr_unexpected; without a usable fd 3, the
 # exit status only). If the reader of stdout is gone, an event cannot be written: a failed
-# "ready" ends the run with exit 1, and so does a failed "stopped".
+# "ready" ends the run with exit 1, and so does a failed "stopped". "stopped" is the last
+# lifecycle event, but an "at_limit" line already waiting for a slow reader may follow it.
 #
 # boot-artifact readiness and limits:
 #   - The only readiness signal is the JSON "ready" event on stdout. With v1 it means

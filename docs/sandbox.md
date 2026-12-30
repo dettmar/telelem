@@ -289,10 +289,10 @@ Close the browser before you stop the gateway.
 Finish every client first: a request that is still running after one second turns an orderly stop into exit 1, and so can a client that has connected and not yet sent a request. A connection that is only kept open after a complete answer is closed at once.
 
 ```sh
-kill -TERM "$UP"; wait "$UP"; echo "exit $?"; tail -n 1 "$LOG"
+kill -TERM "$UP"; wait "$UP"; echo "exit $?"; jq -c 'select(.event == "stopped")' "$LOG"
 ```
 
-An orderly stop is exit 0 and a last line with `"event":"stopped"` and `"store":"closed"`. Ctrl-C (SIGINT) promises nothing.
+An orderly stop is exit 0 and a line with `"event":"stopped"` and `"store":"closed"`. That is the last lifecycle event, but an `at_limit` line that was already waiting for a slow reader may follow it, so do not look for it by its place. Ctrl-C (SIGINT) promises nothing.
 
 To start again, repeat step 2 with a new `LOG`. The route and keys stay as they were; the certificates, port, container and `RUN` are new. Compare the route that both runs reported:
 
