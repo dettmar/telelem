@@ -1774,6 +1774,14 @@ defmodule RouteStore.ForegroundTest do
     end
   end
 
+  test "the longest stop, the last event included, stays under the 10 s that docker gives it" do
+    # The listener and its holder, the composition with its two optional parts, the store.
+    listener = 1_000 + 250
+    composition = 3 * Composition.stop_timeout_ms() + 2 * 250
+    all = listener + composition + F.store_stop_timeout_ms() + F.last_event_ms()
+    assert all == 9_950
+  end
+
   test "store_stop/1: a fixed 5000 ms bound; a non-pid or a dead pid is :error" do
     assert F.store_stop_timeout_ms() == 5_000
     assert F.store_stop(:telelem_route_store) == :error

@@ -9,7 +9,7 @@ defmodule RouteStore.EventChannelTest do
   #
   # Shown: exact delivery, suppression of everything else the VM prints, a reader that does
   # not read, a reader that is gone, that nothing follows a failed event, and the "at_limit"
-  # events of the event writer (start_writer/4, last_event/3). Not shown: the
+  # events (start_at_limit/4) with the last event after them (last_event/4). Not shown: the
   # artifact container or VM, docker's own pipe, and main/1 and its halt.
   use ExUnit.Case, async: true
 
@@ -272,52 +272,42 @@ defmodule RouteStore.EventChannelTest do
     assert File.read!(rest) == ""
   end
 
-  ## the event writer, after "ready" --------------------------------------------------------
+  ## after "ready": at_limit, and the last event --------------------------------------------
 
+  # `taken` returns once an at_limit event has what was refused, and so is being written.
   @counts ~S"""
   alias Telelem.Serve.AtLimit
   counts = AtLimit.new()
   refuse = fn limit, n -> for _ <- 1..n, do: AtLimit.count(counts, limit) end
+  taken = fn taken -> if :atomics.get(counts, 1) > 0, do: Process.sleep(5) && taken.(taken) end
+  stopped = [{:stdout, %{event: "stopped", reason: "sigterm", store: "closed"}}]
   """
+  @stopped ~s({"reason":"sigterm","store":"closed","event":"stopped"})
 
-  test "at_limit: one soon after the first refusal, the rest directly before the last event" do
+  test "at_limit: one soon after the first refusal, and no other within a minute, not at a stop either" do
     code = ~S"""
-    writer = F.start_writer("/proc/self/fd/3", counts, 60_000, 10)
-    refuse.(:memory, 2)
-    # Taken, so it is being written.
-    wait = fn wait -> if :atomics.get(counts, 1) > 0, do: Process.sleep(5) && wait.(wait) end
-    wait.(wait)
-    refuse.(:slots, 3)
+    at_limit = F.start_at_limit("/proc/self/fd/3", counts, 60_000, 10)
     refuse.(:memory, 1)
-    # Many looks later: not again within the 60 s.
+    taken.(taken)
+    refuse.(:slots, 3)
+    # Many looks later.
     Process.sleep(300)
-    IO.puts(:atomics.get(counts, 3))
-    :ok = F.last_event(writer, [{:stdout, %{event: "stopped"}}])
+    3 = :atomics.get(counts, 3)
+    :ok = F.last_event(at_limit, "/proc/self/fd/3", stopped, 10_000)
     System.halt(0)
     """
 
-    # fd 1 stays on the pipe too, so what the child saw comes in order.
-    assert {out, 0} = child(~S|exec "$@" 3>&1|, [], @counts <> code)
+    assert {out, 0} = child(@sunk, [], @counts <> code)
+    assert [first, @stopped] = String.split(out, "\n", trim: true)
+    refused = %{"memory" => 1, "large_bodies" => 0, "slots" => 0}
 
-    # The first can have been split, between the two refusals.
-    lines = String.split(out, "\n", trim: true)
-    assert List.last(lines) == ~s({"event":"stopped"})
-    {before, [_ | rest]} = Enum.split_while(lines, &(&1 != "3"))
-    assert [%{"event" => "at_limit", "refused" => first}] = Enum.map(before, &JSON.decode!/1)
-    assert %{"large_bodies" => 0, "slots" => 0, "memory" => n} = first
-    assert n in 1..2
-    assert [last, _stopped] = Enum.map(rest, &JSON.decode!/1)
-
-    assert last == %{
-             "event" => "at_limit",
-             "refused" => %{"memory" => 3 - n, "large_bodies" => 0, "slots" => 3},
-             "refused_total" => %{"memory" => 3, "large_bodies" => 0, "slots" => 3}
-           }
+    assert JSON.decode!(first) ==
+             %{"event" => "at_limit", "refused" => refused, "refused_total" => refused}
   end
 
   test "at_limit: during a long flood never more often than allowed, and nothing without refusals" do
     code = ~S"""
-    writer = F.start_writer("/proc/self/fd/3", counts, 200, 5)
+    at_limit = F.start_at_limit("/proc/self/fd/3", counts, 200, 5)
     Process.sleep(300)
     start = System.monotonic_time(:millisecond)
 
@@ -333,48 +323,83 @@ defmodule RouteStore.EventChannelTest do
 
     n = flood.(flood, 0)
     took = System.monotonic_time(:millisecond) - start
-    :ok = F.last_event(writer, [{:stdout, %{event: "stopped", n: n, took: took}}])
+    last = [{:stdout, %{event: "stopped", n: n, took: took}}]
+    :ok = F.last_event(at_limit, "/proc/self/fd/3", last, 10_000)
     System.halt(0)
     """
 
     assert {out, 0} = child(@sunk, [], @counts <> code)
     lines = for line <- String.split(out, "\n", trim: true), do: JSON.decode!(line)
     assert {events, [%{"event" => "stopped", "n" => n, "took" => took}]} = Enum.split(lines, -1)
-    # The first at once, then one each 200 ms, and what is left at the end.
+    # The first at once, then one each 200 ms.
     assert length(events) in 2..(div(took, 200) + 2)
     assert Enum.all?(events, &(&1["event"] == "at_limit" and &1["refused"]["memory"] > 0))
-    assert events |> Enum.map(& &1["refused"]["memory"]) |> Enum.sum() == n
-    assert List.last(events)["refused_total"]["memory"] == n
+    sum = events |> Enum.map(& &1["refused"]["memory"]) |> Enum.sum()
+    assert List.last(events)["refused_total"]["memory"] == sum
+    assert sum <= n
   end
 
-  # What the event writer is for: over hours its events can fill a pipe that nobody reads.
-  test "at_limit: a full pipe holds back neither the runner nor the end of the VM", %{tmp_dir: d} do
-    code = ~S"""
-    {_, 1} =
-      System.cmd(
-        "dd",
-        ["if=/dev/zero", "of=#{pipe}", "bs=4096", "oflag=nonblock", "conv=nocreat,notrunc"],
-        stderr_to_stdout: true
-      )
+  # Over hours these events can fill a pipe that nobody reads. An at_limit then waits for room;
+  # the last event has its own chance, for as long as the runner's stop budget allows.
+  test "a pipe with room for the last event but not for the at_limit that waits: it is written, exit 0",
+       %{tmp_dir: d} do
+    assert {{"ok\n", 0}, @stopped <> "\n"} = nearly_full(d, 64, "10_000")
+  end
 
-    writer = F.start_writer("/proc/self/fd/3", counts, 1, 1)
-    refuse.(:memory, 1)
-    wait = fn wait -> if :atomics.get(counts, 1) > 0, do: Process.sleep(5) && wait.(wait) end
-    wait.(wait)
-    Process.sleep(200)
+  test "a full pipe: the runner gives the last event up in time, and the VM ends with exit 1",
+       %{tmp_dir: d} do
+    assert {{"error\n", 1}, ""} = nearly_full(d, 0, "F.last_event_ms()")
+  end
 
-    {us, written} = :timer.tc(fn -> F.last_event(writer, [{:stdout, %{event: "stopped"}}]) end)
-    IO.puts("#{written} #{us in 900_000..5_000_000}")
-    # A loss of the event writer is the same, at once.
-    :error = F.last_event(spawn(fn -> :ok end), [{:stdout, %{event: "stopped"}}])
-    System.halt(F.exit_status(0, written))
+  # The child fills the pipe but for `free` bytes, has an at_limit wait for room, and then
+  # writes the last event. Its output and exit status, and the events left in the pipe.
+  defp nearly_full(d, free, wait_ms) do
+    code = """
+    free = #{free}
+    wait_ms = #{wait_ms}
     """
+
+    code =
+      code <>
+        ~S"""
+        dd = fn args ->
+          args = ["if=/dev/zero", "of=#{pipe}", "oflag=nonblock", "conv=nocreat,notrunc" | args]
+          System.cmd("dd", args, env: [{"LC_ALL", "C"}], stderr_to_stdout: true)
+        end
+
+        {said, 1} = dd.(["bs=4096"])
+        [_, pages] = Regex.run(~r/^(\d+)\+0 records out$/m, said)
+        full = String.to_integer(pages) * 4096
+
+        # Again from empty, with a last page that has room.
+        if free > 0 do
+          {:ok, reader} = :file.open("/proc/self/fd/4", [:raw, :binary, :read])
+          empty = fn empty, n ->
+            if n > 0 do
+              {:ok, bytes} = :file.read(reader, n)
+              empty.(empty, n - byte_size(bytes))
+            end
+          end
+
+          empty.(empty, full)
+          {_, 0} = dd.(["bs=4096", "count=#{div(full, 4096) - 1}"])
+          {_, 0} = dd.(["bs=#{4096 - free}", "count=1"])
+        end
+
+        at_limit = F.start_at_limit("/proc/self/fd/3", counts, 1, 1)
+        refuse.(:memory, 1)
+        taken.(taken)
+        Process.sleep(200)
+        {us, written} = :timer.tc(fn -> F.last_event(at_limit, "/proc/self/fd/3", stopped, wait_ms) end)
+        # Late only by what a busy machine adds.
+        true = us < (wait_ms + 2_000) * 1_000
+        IO.puts(written)
+        System.halt(F.exit_status(0, written))
+        """
 
     rest = Path.join(d, "rest")
     got = child(@unread, [Path.join(d, "fifo"), rest], @pipe_fds <> @counts <> code)
-    assert got == {"error true\n", 1}
-    # Neither event was written, in part or whole.
-    assert rest |> File.read!() |> String.trim(<<0>>) == ""
+    {got, rest |> File.read!() |> String.trim_leading(<<0>>)}
   end
 
   ## a reader that is gone -----------------------------------------------------------------
@@ -474,19 +499,19 @@ defmodule RouteStore.EventChannelTest do
   end
 
   # Static: main/1 and real_io/4 run only in the artifact VM.
-  test "the runner opens the channel once and the event writer once; nothing else writes to stdout" do
+  test "the channel is opened by the runner, for at_limit and for the last event; nothing else writes to stdout" do
     src = File.read!(Path.join(@root, "scripts/route-store/foreground.ex"))
     code = Regex.replace(~r/^\s*#.*\n/m, src, "")
 
     assert code =~ ~s|@events_path "/proc/self/fd/3"|
     assert length(String.split(code, "open_events(@events_path)")) == 2
-    # Only after "ready" was published, and from then on every last event is the writer's.
-    assert length(String.split(code, "@events_path")) == 4
+    # The other two, only after "ready" was published.
+    assert length(String.split(code, "@events_path")) == 5
 
     assert code =~
-             ":published -> loop(ctx, io, start_writer(@events_path, ctx.comp.http.at_limit))"
+             ":published -> loop(ctx, io, start_at_limit(@events_path, ctx.comp.http.at_limit))"
 
-    assert code =~ "status |> exit_status(last_event(writer, out)) |> halt()"
+    assert code =~ "status |> exit_status(last_event(at_limit, @events_path, out)) |> halt()"
     assert code =~ "@at_limit_every_ms 60_000\n"
     assert length(String.split(code, ":file.open(")) == 2
     assert code =~ ":file.open(path, [:raw, :binary, :append])"

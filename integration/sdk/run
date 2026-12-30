@@ -34,7 +34,7 @@ READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
 MEMORY_MIB = 512  # of the gateway's container: few enough streams that one machine can also be all of their clients
 MAX_STREAMS = 3  # of the third gateway: far below what its memory has room for
 TRIES = 3  # as in cases.py
-CHECKS = {"cases": 162, "processes": 8, "retry": 11, "max-streams": 5, "lifecycle": 56}  # in a full run; change it together with cases.py and lifecycle.py
+CHECKS = {"cases": 162, "processes": 8, "retry": 11, "max-streams": 5, "lifecycle": 58}  # in a full run; change it together with cases.py and lifecycle.py
 STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last event, store
 
 
@@ -135,6 +135,10 @@ def gateway(log, results, flags, sandbox, artifact, identity, out, image, env, o
     code = 3
     try:
         code = drive(up, log, results, sandbox, out, image, env, options)
+        # The event comes about a second after the refusal, and a stop does not bring it forward.
+        until = time.monotonic() + 5
+        while log == "up-max-streams" and "at_limit" not in (out / f"{log}.jsonl").read_text() and time.monotonic() < until:
+            time.sleep(0.1)
     finally:
         if up.poll() is None:
             up.terminate()
@@ -160,8 +164,8 @@ def ready_line(process, log, what):
 
 
 def miscounted(lines, limit):
-    """What is wrong with the at_limit events among a gateway's own, or None: requests were refused, by this limit alone, and each
-    of them is in exactly one event. These events come between "ready" and the last event."""
+    """What is wrong with the at_limit events among a gateway's own, or None: requests were refused, by this limit alone, and none
+    is in two events. These events come between "ready" and the last event."""
     kinds = [x["event"] for x in lines]
     counts = [x for x in lines if x["event"] == "at_limit"]
     if kinds != ["provisioned", "ready"] + ["at_limit"] * len(counts) + ["stopped"]:

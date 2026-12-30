@@ -470,11 +470,53 @@ telelem: stop it with SIGTERM to this process ({g.client.pid}); exit 75 means th
         rc, out, err = self.provision("after-held", d)
         check("provision once it is released", [0, ["provisioned"], "", 0, ""], [rc, kinds(out), err, holder.returncode, rest])
 
+    def unread(self):
+        """SIGTERM while nobody reads the events and every pipe on their way is full. Docker itself then waits for its reader, so
+        the VM's own process is watched, and its exit status is read once there is one."""
+        r, w = os.pipe()
+        log = self.work / "unread.err"
+        with open(log, "wb") as e:
+            client = subprocess.Popen([ROOT / "scripts/telelem", "up", "--sandbox", "--dir", self.sandbox, "--out", self.out, "--artifact-sha256",
+                                       self.asha], env=self.env, stdin=subprocess.DEVNULL, stdout=w, stderr=e, start_new_session=True)
+        os.close(w)
+        try:
+            with open(r, "rb", buffering=0) as out:
+                first = b""
+                while not first.endswith(b"\n"):
+                    assert (more := out.read(4096)), "it did not get ready"
+                    first += more
+                name = re.search(r"^telelem: container name: +(\S+)$", log.read_text(), re.M)[1]
+                [c] = json.loads(self.docker("container", "inspect", name).stdout)
+                pid = c["State"]["Pid"]
+                # From inside, page by page, until nothing has moved on for a second.
+                fill = """n=0; all=0
+                while [ $n -lt 5 ]; do
+                  k=$(LC_ALL=C dd if=/dev/zero of=/proc/1/fd/3 bs=4096 oflag=nonblock conv=nocreat,notrunc 2>&1 | sed -n 's/+0 records out//p')
+                  all=$((all + k)); n=$((n + 1)); [ "$k" = 0 ] || n=0; sleep 0.2
+                done; echo $all"""
+                pages = int(self.docker("exec", c["Id"], "/bin/bash", "-c", fill).stdout)
+                start = time.monotonic()
+                sent = self.docker("kill", "--signal", "TERM", c["Id"]).returncode
+                while Path(f"/proc/{pid}").exists() and time.monotonic() < start + T:
+                    time.sleep(0.01)
+                took = time.monotonic() - start
+                say(note="SIGTERM with full pipes: pages that nobody read, seconds until the VM was gone", got=[pages, round(took, 2)])
+                check("SIGTERM with full pipes: the VM is gone within 10 s, and nobody holds the store", [0, True, []],
+                      [sent, took < 10, holders(self.sandbox / "store")])
+                rest = b"".join(iter(lambda: out.read(65536), b""))
+            check("and its exit status says that \"stopped\" could not be written", [1, ["ready"], b""],
+                  [client.wait(T), kinds(events(first.decode())), rest.strip(b"\0")])
+            self.seen += [first.decode(), log.read_text()]
+        finally:
+            if client.poll() is None:
+                client.terminate()
+
     def main(self):
         self.work.chmod(0o700)
         self.sandbox = self.work / "sandbox"
         try:
             g = self.life()
+            self.unread()
             self.held_outside(g)
             self.refusals(g)
             self.seen += [f.read_text() for g in self.clients for f in (g.o, g.e)]

@@ -190,10 +190,10 @@ For a container with nothing else in it, on a machine that has that much availab
 | `slots` | no slot was free: the open files set their number, or `--max-streams` |
 
 - *`refused`* is what is new since the last such event, `refused_total` everything since the start. Each request counts once, for one limit. An SDK that tries again sends a new request, which counts again.
-- *When.* About a second after the first refusal, then at most once a minute while there are more, and once directly before the last event if some are left. No refusals, no event.
+- *When.* About a second after the first refusal, then at most once a minute while there are more. No refusals, no event. A stop is no exception: what was refused since the last event is then not reported.
 - *Only numbers.* It does not say which client or which key. A flood of refusals costs the gateway one addition each, no memory, and no receipt, except where the open files set the slots: a request that admission refuses has its ID and its receipt as before, and counts here too.
 - *What it does not count:* a request that gets another answer, for example the first deployment's error when only the backup found no slot; one that is refused while the gateway stops or because the process that keeps the budget did not answer; and clients that wait for a connection.
-- *A reader that stops reading.* These lines can then fill the pipe, after hours. The gateway goes on serving and still stops, but it cannot write its last event, so an orderly stop is then exit 1 without `stopped`. A gateway that is killed does not report its last refusals.
+- *A reader that stops reading.* These lines can then fill the pipe, after hours. The gateway goes on serving and still stops, in the same time as ever. Its last event needs room for its own line only; without that, an orderly stop is exit 1 without `stopped`.
 
 *Memory.* A body takes a little more than four times its size while it is in the gateway. After a 429 or 503, or with `retry_failures` another failure, a second attempt sends it again. The first connection is closed before that, without waiting for the upstream, so its copy should be gone or going by then. The peak with many refused large bodies at once is not measured yet. The launcher gives the container a memory limit and no swap. Reaching it kills the gateway, and its own limits are there to keep it below.
 

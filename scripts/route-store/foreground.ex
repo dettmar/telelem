@@ -104,7 +104,7 @@
 #      read back from the listener), serving "synthetic_rehearsal" (below). That write may
 #      block for any time ("Output", below), so with these two the checks 14a to 14d are
 #      made again, with the same outcomes, and only if all still pass does the admission
-#      open. Then the event writer starts ("Output", below), and the
+#      open. Then the "at_limit" process starts ("Output", below), and the
 #      foreground loop (await/2): a stop -> the teardown -> "stopped"/"closed" -> exit
 #      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
 #      composition stop -> "store_down" -> exit 1; the DOWN of one of the
@@ -203,8 +203,8 @@
 #
 # A listener in the ctx (step 13c; v2 and v3) is stopped before the
 # composition on each of these paths (Listener.stop/1, at most 1000 + 250 ms more, so
-# 9750 ms in all, under a 10 s host stop budget, and up to 1000 ms more only if nobody reads
-# the events and the pipe is full, "Output" below), with the same rule: its failure is
+# 9750 ms in all, and with at most 200 ms for the last event ("Output", below) 9950 ms, under
+# a 10 s host stop budget), with the same rule: its failure is
 # internal, except on store_down. A connection still draining after the 1000 ms (Thousand
 # Island allows 15 s) is such a failure. Its exact monitors count as the composition's do
 # in steps 14c and 15.
@@ -242,27 +242,28 @@
 # VM starts and keeps the container's stdout, a pipe, only as fd 3: the event channel. So
 # what writes to standard output or error stays in the container: IO, Logger,
 # erlang:display, the emulator's own messages, a NIF's printf. "stdout" elsewhere in this
-# file means that channel. It has one writer at a time (write/2): the runner, up to and
-# including "ready"; from then on the event writer (start_writer/2), a process that opens the
-# channel for itself. Each opens it once (open_events/1). Each event is one synchronous raw
+# file means that channel. The runner opens it once (open_events/1) and writes every event up
+# to and including "ready" (write/2). After that the "at_limit" process and the one that writes
+# the last event each open it for themselves. Each event is one synchronous raw
 # :file.write, of one complete line of at
 # most PIPE_BUF bytes including its newline. The kernel puts such a line into the pipe
 # whole or not at all. There is no queued delivery, and no retry after a reported failure.
 # So :ok means that the whole line is in the pipe (not that anyone read it), and an error
-# means that none of it is or will be; the channel is then closed for good, so no later
-# event follows a failed one.
+# means that none of it is or will be; that writer's channel is then closed for good.
 #
 # "at_limit" (v2 and v3) says how many requests were refused because the gateway is full,
 # and by which limit (Telelem.Serve.AtLimit): `refused` since the last such event, and
-# `refused_total` since the start. The event writer looks once a second and writes one if
-# any was refused, but not within @at_limit_every_ms (a minute) of the last one. What is
-# left is written directly before the last event. It is the only repeated event, and the
-# reason for the event writer: over hours these lines can fill the pipe of a reader that no
-# longer reads. That blocks only the event writer. The runner still handles a stop or a
-# loss, and waits for its last event for at most @last_event_ms; without it, a stop is exit 1,
-# as after any "stopped" that could not be written. The halt does not wait for the blocked
-# write. Loss of the event writer ends nothing and is not reported: no "at_limit" comes any
-# more, and the last event is not written either.
+# `refused_total` since the start. Its process looks once a second and writes one if any was
+# refused, but never within @at_limit_every_ms (a minute) of the last one, a stop included:
+# what was refused since then is not reported. It is the only repeated event. Over hours
+# these lines can fill the pipe of a reader that no longer reads. That blocks only their own
+# process, whose loss ends nothing and is not reported.
+#
+# The last event waits for nothing but room for its own line, and for that at most
+# @last_event_ms (200 ms). Without it, a stop is exit 1, as after any "stopped" that could
+# not be written. The halt waits for no blocked write. The "at_limit" process is killed
+# first, so "stopped" is the last line; only if an "at_limit" was already waiting for room, and
+# the reader makes some in the moment before the halt, can that line still follow.
 #
 # Limits: a full pipe whose reader is alive but does not read blocks the runner in the write
 # of "ready", with no deadline, and a stop waits with it. (Nothing was written before, and a
@@ -836,11 +837,11 @@ defmodule RouteStore.Foreground do
   @max_line 4096
   @s_ififo 0o010000
 
-  # The event writer (header, "Output"): the least time between two "at_limit" events, how
-  # often it looks, and how long the runner waits for its last event.
+  # Header, "Output": the least time between two "at_limit" events, how often the counts are
+  # looked at, and how long the runner waits for its last event ("Close and deadline").
   @at_limit_every_ms 60_000
   @at_limit_look_ms 1_000
-  @last_event_ms 1_000
+  @last_event_ms 200
 
   # The output sinks (step 7): this VM's fds 1 and 2 must be the Linux null device, 1:3
   # (st_rdev as the kernel encodes it: minor & 0xff | major << 8), a character device.
@@ -965,7 +966,7 @@ defmodule RouteStore.Foreground do
 
   defp finish({:opened, ctx}, io) do
     case publish(ctx, io) do
-      :published -> loop(ctx, io, start_writer(@events_path, ctx.comp.http.at_limit))
+      :published -> loop(ctx, io, start_at_limit(@events_path, ctx.comp.http.at_limit))
       other -> finish(other, io)
     end
   end
@@ -1010,9 +1011,9 @@ defmodule RouteStore.Foreground do
 
   defp admit(_ctx, _io), do: :published
 
-  defp loop(ctx, io, writer) do
+  defp loop(ctx, io, at_limit) do
     {:exit, status, out} = await(ctx, io)
-    status |> exit_status(last_event(writer, out)) |> halt()
+    status |> exit_status(last_event(at_limit, @events_path, out)) |> halt()
   end
 
   @doc false
@@ -1962,52 +1963,45 @@ defmodule RouteStore.Foreground do
   end
 
   @doc false
-  # The event writer (header, "Output"): the only writer of events after "ready". It opens the
-  # channel itself, since only the process that opened a raw file can use it. Without a
-  # channel, or after a failed event, every write fails at once, the last one too.
-  def start_writer(path, at_limit, every_ms \\ @at_limit_every_ms, look_ms \\ @at_limit_look_ms) do
-    spawn(fn ->
-      events = open_events(path)
-      writer(events, at_limit, {every_ms, look_ms}, now_ms() - every_ms)
-    end)
-  end
+  # The "at_limit" process (header, "Output"): writes these events and no other. It opens the
+  # channel itself, since only the process that opened a raw file can use it. It ends at the
+  # first event that it cannot write.
+  def start_at_limit(path, counts, every_ms \\ @at_limit_every_ms, look_ms \\ @at_limit_look_ms),
+    do: spawn(fn -> path |> open_events() |> at_limit(counts, every_ms, look_ms) end)
 
-  defp writer(events, at_limit, {every_ms, look_ms} = times, last) do
-    receive do
-      {:last, from, ref, out} ->
-        send(from, {ref, write(events, at_limit_event(AtLimit.take(at_limit)) ++ out)})
-    after
-      look_ms ->
-        # Not taken before it may be written: it stays in the counts until then.
-        with true <- now_ms() - last >= every_ms,
-             [_] = out <- at_limit_event(AtLimit.take(at_limit)) do
-          _ = write(events, out)
-          writer(events, at_limit, times, now_ms())
-        else
-          _ -> writer(events, at_limit, times, last)
+  defp at_limit(events, counts, every_ms, look_ms) do
+    Process.sleep(look_ms)
+
+    case AtLimit.take(counts) do
+      nil ->
+        at_limit(events, counts, every_ms, look_ms)
+
+      %{} = refused ->
+        with :ok <- write(events, [{:stdout, Map.put(refused, :event, "at_limit")}]) do
+          Process.sleep(every_ms)
+          at_limit(events, counts, every_ms, look_ms)
         end
     end
   end
 
-  defp at_limit_event(nil), do: []
-  defp at_limit_event(%{} = counts), do: [{:stdout, Map.put(counts, :event, "at_limit")}]
-
-  defp now_ms, do: System.monotonic_time(:millisecond)
-
   @doc false
-  # Has the event writer write what is left to say of refused requests and then the last
-  # outputs. :ok only if all of it was written within wait_ms. The caller halts next.
-  def last_event(writer, out, wait_ms \\ @last_event_ms) do
-    ref = Process.monitor(writer)
-    send(writer, {:last, self(), ref, out})
+  # Writes the last outputs, after "ready", in a process of its own with its own channel: an
+  # "at_limit" that waits for room in the pipe does not hold them back. :ok only if they were
+  # written within wait_ms. The caller halts next.
+  def last_event(at_limit, path, out, wait_ms \\ @last_event_ms) do
+    Process.exit(at_limit, :kill)
+    {_, ref} = spawn_monitor(fn -> exit({:written, path |> open_events() |> write(out)}) end)
 
     receive do
-      {^ref, written} -> written
+      {:DOWN, ^ref, :process, _, {:written, written}} -> written
       {:DOWN, ^ref, :process, _, _} -> :error
     after
       wait_ms -> :error
     end
   end
+
+  @doc false
+  def last_event_ms, do: @last_event_ms
 
   defp event(nil, _line), do: :error
 
