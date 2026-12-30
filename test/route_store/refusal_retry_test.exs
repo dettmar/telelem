@@ -120,7 +120,11 @@ defmodule RouteStore.RefusalRetryTest do
       # A whole answer to a request that did not ask for a stream.
       {"a 200 that is no stream", [answer(200, @json)], :none, 502},
       {"a close and no answer", [:close], :opt_in, 502},
-      {"no HTTP", ["busy\r\n\r\n", :close], :opt_in, 502},
+      # Neither can be told from an answer about the request.
+      {"no HTTP", ["busy\r\n\r\n", :close], :none, 502},
+      {"a part of a status line", ["HTTP/1.1 4", :close], :none, 502},
+      {"a 200 without an end to its head",
+       ["HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n", :close], :none, 502},
       {"a stream with a length", [answer(200, event("x"), "content-type: text/event-stream\r\n")],
        :opt_in, 502},
       # The status is 200 by then: what an upstream says later is no refusal.
@@ -293,8 +297,16 @@ defmodule RouteStore.RefusalRetryTest do
   end
 
   # The one list of what is retried, against what the switch counts as a failure.
-  test "what is retried is what the switch counts as a failure of the deployment, but for three listed ends" do
-    state = %{output: false, no_retry: false, long: false, status: nil, phase: :awaiting_status}
+  test "what is retried is what the switch counts as a failure of the deployment, but for five listed ends" do
+    state = %{output: false, no_retry: false, long: false, queued: false}
+
+    state =
+      Map.merge(state, %{
+        status: nil,
+        phase: :awaiting_status,
+        wire: {:pending, ""},
+        unread: false
+      })
 
     counted? = fn reason ->
       upstream = Requester.owner_end({:ended, Upstream.public_reason(reason), %{}})
@@ -342,6 +354,47 @@ defmodule RouteStore.RefusalRetryTest do
         do:
           assert(
             Upstream.failure(hd(others), %{state | status: 200, phase: phase}) == :attempt_failed
+          )
+
+    # A break with a part of the request still queued, unless the final status is known.
+    broken = {:upstream_broken, :closed, %{done_held: false}}
+
+    for {status, want} <- [{nil, nil}, {103, nil}, {400, nil}, {500, :attempt_failed}] do
+      assert {status, Upstream.failure(broken, %{state | queued: true, status: status})} ==
+               {status, want}
+    end
+
+    # Something unread, or a head that does not say enough.
+    for reason <- [{:dispatch_error, :closed}, {:upstream_timeout, 1}, broken] do
+      for status <- [nil, 103, 200, 429, 500, 503], phase <- [:awaiting_status, :streaming] do
+        s = %{state | unread: true, status: status, phase: phase}
+        assert {reason, s, Upstream.failure(reason, s)} == {reason, s, nil}
+      end
+
+      for {wire, status, want} <- [
+            {{:pending, ""}, nil, :attempt_failed},
+            {{:pending, ""}, 103, :attempt_failed},
+            {{:pending, "HTTP/1.1 4"}, nil, nil},
+            {{:interim, "x"}, 103, nil},
+            {:unparsed, nil, nil},
+            {{:http, {1, 1}}, nil, nil},
+            {{:http, {1, 1}}, 200, nil},
+            {{:http, {1, 1}}, 500, :attempt_failed}
+          ] do
+        s = %{state | wire: wire, status: status}
+        assert {reason, s, Upstream.failure(reason, s)} == {reason, s, want}
+      end
+    end
+
+    # Of a complete answer that was read, only the status counts.
+    for {status, want} <- [
+          {429, :upstream_refused},
+          {503, :upstream_refused},
+          {500, :attempt_failed}
+        ],
+        do:
+          assert(
+            Upstream.failure({:upstream_status, status, ""}, %{state | unread: true}) == want
           )
 
     # The size limits.
