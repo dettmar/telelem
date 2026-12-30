@@ -83,8 +83,8 @@ defmodule Telelem.Receipts.Store do
       Stamps of different sweeps are never compared.
     * The place of a request whose process was found dead before its terminal
       was retained: it was killed, or its terminal was dropped or missed. A
-      sweep takes the slots one after another, so it misses a record published
-      into one that it has passed; the next sweep takes it. So this can also be
+      sweep first lists the slots that have a record, so it can miss one that is
+      published meanwhile; the next sweep takes it. So this can also be
       a request that ended normally.
     * The place of any request that is forgotten in the sweep that missed a
       record of it. The next sweep takes that record in like one of a new
@@ -419,7 +419,7 @@ defmodule Telelem.Receipts.Store do
 
   # Take every occupied slot, then ingest in publication-stamp order (slot
   # order is meaningless). Reads order by sequence, not by this order. A record
-  # published meanwhile into a slot already passed waits for the next sweep.
+  # published meanwhile that `occupied/1` missed waits for the next sweep.
   defp sweep(%{producer: p} = s) do
     if :ets.info(p.table, :size) == 0 do
       s
@@ -428,13 +428,21 @@ defmodule Telelem.Receipts.Store do
       # bounds those messages.
       s = wake(%{s | sweeps: s.sweeps + 1})
 
-      1..p.max_pending
+      occupied(p)
       |> Enum.flat_map(&:ets.take(p.table, &1))
       |> Enum.sort_by(&elem(&1, 1))
       |> Enum.reduce(s, &ingest(&2, &1))
       |> finish_dead()
       |> evict()
     end
+  end
+
+  # The slots that have a record, lowest first. ETS visits what is there, so this does not cost
+  # more in a store with more slots. It finds every record that was there when it began: only
+  # this process takes any out. The match is on any row, as a malformed one must go too.
+  defp occupied(p) do
+    slots = :ets.select(p.table, [{:"$1", [], [{:element, 1, :"$1"}]}])
+    slots |> Enum.filter(&(&1 in 1..p.max_pending)) |> Enum.sort()
   end
 
   defp ingest(s, {_slot, stamp, {_, _} = key, owner, seq, dropped, event} = _row)

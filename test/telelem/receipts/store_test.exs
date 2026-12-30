@@ -239,6 +239,42 @@ defmodule Telelem.Receipts.StoreTest do
       assert pending(p) == 0
     end
 
+    test "a sweep takes the first and the last slot, and only slots" do
+      {store, p} = start(max_pending: 300, sweep_ms: 60_000)
+      {:ok, e} = Telelem.Receipts.Event.new(ev("s", :ingress))
+
+      # Slots 0 and 301 do not exist: nothing publishes there, and nothing is taken from there.
+      for slot <- [300, 0, 1, 301, 150],
+          do: true = :ets.insert_new(p.table, {slot, slot, {"local", "s"}, self(), 1, 0, e})
+
+      assert %{pending: 2, retained: 3, rejected: 0} = Store.stats(store)
+      assert [0, 301] = p.table |> :ets.tab2list() |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+    end
+
+    # Counted in reductions, the VM's own measure of work, and not in time.
+    test "the work of a sweep does not grow with the number of slots" do
+      [small, large] =
+        for max <- [1_024, 65_536] do
+          opts = [mode: :sandbox, max_pending: max, sweep_ms: 60_000]
+          store = start_supervised!({Store, opts}, id: max)
+          p = Store.producer(store)
+
+          work = fn n ->
+            ok(open(p, "w#{n}"), :ingress)
+            {:reductions, before} = Process.info(store, :reductions)
+            assert %{pending: 0, retained: ^n} = Store.stats(store)
+            {:reductions, now} = Process.info(store, :reductions)
+            now - before
+          end
+
+          1..20 |> Enum.map(work) |> Enum.min()
+        end
+
+      assert large < 2 * small
+      # To try every slot once would be more than this.
+      assert large < 65_536
+    end
+
     test "the pending table holds whole records, not messages" do
       # Awake: its first sweep is a minute away.
       {store, p} = start(sweep_ms: 60_000)
@@ -993,7 +1029,7 @@ defmodule Telelem.Receipts.StoreTest do
       assert {:ok, %Receipt{completeness: :complete, gaps: []}} = lookup(store, "held")
     end
 
-    # Review of a8e8004. A sweep takes the slots one after another, so it can miss a record
+    # Review of a8e8004. A sweep first lists the slots that have a record, so it can miss one
     # published meanwhile. Here that is a row put in after the sweep, although its writer has
     # died, or has published its terminal: to the store it is the same.
     test "a missed record brings a forgotten request back, and the guarantees still hold" do
