@@ -156,7 +156,7 @@ def missized(x):
     if x["limit_kib"] is None:
         return "it saw no limit that leaves less than the machine has"
     requests = x["memory_kib"] * 1024 * 85 // 100 - x["base_kib"] * 1024
-    slots = requests // (1664 * 1024)
+    slots = requests // (2112 * 1024)
     facts = {
         "the limit is the container's": [x["limit_kib"], x["memory_from"]] == [MEMORY_MIB * mib, "cgroup"],
         "the memory is the limit less what others use": x["memory_kib"] == x["limit_kib"] - x["others_kib"],
@@ -164,7 +164,7 @@ def missized(x):
         "others use next to nothing": 0 <= x["others_kib"] <= 2 * mib,
         "the base is at least 200 MiB, and no more than its own memory asks for":
             200 * mib <= x["base_kib"] <= max(200 * mib, x["in_use_kib"] + 32 * mib),
-        "the slots follow from that": [x["slots"], x["slots_set_by"], x["stream_kib"]] == [slots, "memory", 1664],
+        "the slots follow from that": [x["slots"], x["slots_set_by"], x["stream_kib"]] == [slots, "memory", 2112],
         "the connections follow from the slots": x["connections"] == (2 * slots + 64 + 3) // 4 * 4,
     }
     return "; ".join(f"not so: {fact}" for fact, ok in facts.items() if not ok) or None

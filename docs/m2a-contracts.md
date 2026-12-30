@@ -131,7 +131,7 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | Limit | Value |
 | --- | --- |
 | Memory for all requests together | 85 % of the memory, less what the gateway itself needs: its private memory at the start plus 32 MiB, at least 200 MiB |
-| Slots: attempts at once | As many as fit into that at 1,664 KiB each, or fewer if the open files allow fewer |
+| Slots: attempts at once | As many as fit into that at 2,112 KiB each, or fewer if the open files allow fewer |
 | Client connections | Two for each slot and 64 more, in four equal groups |
 | Upstream connections kept between requests | One for every four slots, at least 16 |
 | All bodies above 1 MiB together | Half of the memory for requests, at 4.5 times their size |
@@ -141,21 +141,22 @@ For a container with nothing else in it, on a machine that has that much availab
 
 | Memory of the container | Slots | Largest body |
 | --- | --- | --- |
-| 256 MiB | 10 | about 2 MiB |
-| 512 MiB | 144 | 16 MiB |
-| 1 GiB | 412 | 16 MiB |
-| 2 GiB | 948 | 16 MiB |
+| 256 MiB | 8 | about 2 MiB |
+| 512 MiB | 114 | 16 MiB |
+| 1 GiB | 325 | 16 MiB |
+| 2 GiB | 747 | 16 MiB |
+| 4 GiB | 1,591 | 16 MiB |
 
 - *These are the most.* One MiB less can cost a slot, so a start can have one or a few fewer. The number that counts is `slots` in the `ready` event.
-- *What others use* is all that is charged to a cgroup, less the file cache that the kernel can drop at once, less what the gateway has itself. Files in a tmpfs, and cache that is not written yet, count as used. With 512 MiB of which others use 300, the gateway does not start, and with 1 GiB it has 255 slots.
+- *What others use* is all that is charged to a cgroup, less the file cache that the kernel can drop at once, less what the gateway has itself. Files in a tmpfs, and cache that is not written yet, count as used. With 512 MiB of which others use 300, the gateway does not start, and with 1 GiB it has 201 slots.
 - *`--memory` is the most that the container may have, not a promise.* The same rule applies to it: if the machine has less available, the gateway sizes itself by that and says `memory_from` `machine`.
 
-- *1,664 KiB is the worst case that was measured*, a client that stops reading while the upstream sends events of 16 KB, not the ordinary one: a stream whose client reads takes about 0.65 MiB. It was measured with 128 streams at once, and the table is calculated from it. A full load at each size, events above 16 KB and streams of hours are not measured. The 15 % that are left out are for those.
+- *2,112 KiB is the worst case that was measured, with a margin*, not the ordinary one: a stream whose client reads takes about 0.65 MiB. The worst case is a client that stops reading while the upstream sends events of 60 KB. With all clients stopped at once, up to 412 in 1 GiB, each stream took 1,944 KiB, and up to 2,009 at the end of the 99 % interval. An idle client connection (76 KiB) and the receipt events that are kept (19 KiB) for each slot come on top, and the sum is rounded up. The table is calculated from it. A full load with these numbers of slots and streams of hours are not measured. The 15 % that are left out are for that.
 - *The `ready` event has all of them* in `limits`, with `slots_set_by` `memory` or `open_files`. With `memory_from` `cgroup`, `limit_kib` is the limit, `others_kib` what others use of it, and `memory_kib` the rest, which is what the gateway can have. With `machine`, `limit_kib` is `null`. They do not change while the gateway runs.
-- *Too small.* With fewer than 8 slots the gateway does not start: exit 6, `memory_too_small` or `open_files_too_few`, with what would be enough in `needs_mib` or `needs_open_files`. If a limit is there but cannot be read, it does not start either (`memory_unknown`, `open_files_unknown`).
-- *Known limits.* A limit on a cgroup around the container cannot be seen from inside it, nor what others use of it. What others use is read once, at the start: they can take more later, in a shared cgroup or on the machine, and then the kernel may end the gateway. In a cgroup that it shares, and always with version 1, the kernel's memory for the gateway, about 4 MiB, counts as used by others, so there it has a few slots fewer.
+- *Too small.* With fewer than 8 slots the gateway does not start: exit 6, `memory_too_small` or `open_files_too_few`, with what would be enough in `needs_mib` or `needs_open_files`. A container needs at least 255 MiB for them, so 256 MiB are only just enough: not if others use more than about 1 MiB of it, nor if the gateway's private memory at the start is above about 169 MiB. If a limit is there but cannot be read, it does not start either (`memory_unknown`, `open_files_unknown`).
+- *Known limits.* A limit on a cgroup around the container cannot be seen from inside it, nor what others use of it. What others use is read once, at the start: they can take more later, in a shared cgroup or on the machine, and then the kernel may end the gateway. In a cgroup that it shares, and always with version 1, the kernel's memory for the gateway, about 4 MiB, counts as used by others, so there it has a few slots fewer, and with 256 MiB it does not start.
 
-**Memory for each request (ordinary composition, D-062, D-065, D-082).** Every inference request takes its share of the memory for requests before any of its body is read: 1,664 KiB, and 4.5 bytes for each byte of its body above 16 KiB. This is the *budget*. A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route, if the machine allows that (above).
+**Memory for each request (ordinary composition, D-062, D-065, D-082).** Every inference request takes its share of the memory for requests before any of its body is read: 2,112 KiB, and 4.5 bytes for each byte of its body above 16 KiB. This is the *budget*. A body may have up to 1 MiB (1,048,576 bytes), and up to 16 MiB on a long route, if the machine allows that (above).
 
 - *The length* is the one `Content-Length` that every request needs. The gateway reads exactly that many bytes. A chunked body is refused (400), with or without a length.
 - *Before any of the body is read*, but after the key and the route were checked, the share for its whole announced length is taken from the budget. Without room the request gets a 503 at once, with nothing sent upstream. The gateway does not queue it. The answer is `{"error":"unavailable"}`, without a request ID, and there is no receipt; no event counts it. It has no `x-should-retry`, so an SDK may try again by itself.
