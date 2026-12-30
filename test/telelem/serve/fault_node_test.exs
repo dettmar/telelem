@@ -385,14 +385,10 @@ defmodule Telelem.Serve.FaultNodeTest do
     stop_node(node)
   end
 
-  test "128 kept clients at full speed: each answer is its own, needless 503s are rare, every slot returns",
+  test "128 kept clients at full speed: each answer is its own, needless 503s are rare, every slot returns; then 32 share the upstream connections that are kept",
        %{tmp_dir: tmp} do
     node = start_node(tmp)
-
-    results =
-      1..128
-      |> Task.async_stream(&busy_client(node, &1, 20), max_concurrency: 128, timeout: 60_000)
-      |> Enum.flat_map(fn {:ok, results} -> results end)
+    results = busy_clients(node, "storm", 128, 20)
 
     # There are as many slots as clients. The gateway waits for the slot before it ends a
     # stream, but nothing guarantees the order, so a 503 is allowed. Without that wait they
@@ -404,12 +400,31 @@ defmodule Telelem.Serve.FaultNodeTest do
     kept!(node, connect(node), "after")
     counts = ask(node, "holder")["holder"]
     assert counts |> Map.values() |> Enum.sum() <= 32
+
+    # As many clients as the same holder may keep connections, so it has room for each.
+    assert Enum.uniq(busy_clients(node, "calm", 32, 20)) == [:served]
+    settled(node)
     stop_node(node)
-    # A request without a slot reached no upstream. The others shared connections there:
-    # each has one process, and one that nobody wants for 3 s or that breaks is replaced.
+
+    # A request without a slot reached no upstream.
     arrivals = arrivals_with_handler()
-    assert length(arrivals) == served + 1
-    assert arrivals |> Enum.uniq_by(&elem(&1, 2)) |> length() <= div(served, 4)
+    assert length(arrivals) == served + 1 + 32 * 20
+
+    # An upstream's process has one connection. Requests share them, which is what these two
+    # bounds protect: without it each request would open its own.
+    opened = fn phase ->
+      for({_, text, conn} <- arrivals, text =~ phase, do: conn) |> Enum.uniq() |> length()
+    end
+
+    # Among the 32 none is ever in the way of another, so the 32 connections do for all 640
+    # requests, however the clients are scheduled. Twice that leaves room for one that is
+    # replaced, as after 3 s without a request.
+    assert opened.("calm") <= 64
+
+    # With 128 clients it depends on how many end at once, since only 32 connections can wait
+    # for the next request and the rest are closed. At worst all 128 go in step: then each
+    # round after the first opens 96. On 4 CPUs it was 500 to 800 in all.
+    assert opened.("storm") <= 128 + 19 * (128 - 32)
   end
 
   test "with 128 slots the limit is 320 kept connections, one open file each; an orderly stop with all of them idle",
@@ -484,11 +499,21 @@ defmodule Telelem.Serve.FaultNodeTest do
     assert for({_, text} <- arrivals(), do: text) == ~w(first next)
   end
 
+  # `clients` at once, each on a connection of its own. What became of every request.
+  defp busy_clients(node, phase, clients, rounds) do
+    1..clients
+    |> Task.async_stream(&busy_client(node, "#{phase} #{&1}", rounds),
+      max_concurrency: clients,
+      timeout: 60_000
+    )
+    |> Enum.flat_map(fn {:ok, results} -> results end)
+  end
+
   # `rounds` requests, each sent as soon as the answer before it is complete.
-  defp busy_client(node, n, rounds) do
+  defp busy_client(node, name, rounds) do
     {results, _sock} =
       Enum.map_reduce(1..rounds, connect(node), fn round, sock ->
-        text = "client #{n} round #{round}"
+        text = "client #{name} round #{round}"
         RawClient.send!(sock, bytes(node.client, text))
 
         case RawClient.response!(sock) do
