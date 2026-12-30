@@ -43,7 +43,7 @@ defmodule RouteStore.StoppedClientTest do
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
   alias Telelem.Serve.{HTTP, Listener, ListenerSpec}
-  alias Telelem.Test.Serve.RawClient
+  alias Telelem.Test.Serve.{RawClient, StreamProcesses}
   alias Telelem.Test.Wire.Peer
   alias Telelem.Wire.{Limits, Upstream}
 
@@ -121,7 +121,15 @@ defmodule RouteStore.StoppedClientTest do
     :ok = :inet.setopts(port!(g.upstream, near), nodelay: true)
 
     fed = feed(%{up: up, peer: %{1 => peer}, events: 1, round: 0})
-    Map.merge(fed, %{sock: sock, first: first, client_port: port!(g.port, client)})
+    client = port!(g.port, client)
+
+    Map.merge(fed, %{
+      sock: sock,
+      first: first,
+      client_port: client,
+      client_tls: StreamProcesses.tls!(client),
+      up_tls: StreamProcesses.tls!(up)
+    })
   end
 
   # `round`: the most reads that were ever left in a round of `ssl`.
