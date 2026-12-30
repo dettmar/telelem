@@ -100,6 +100,36 @@ defmodule RouteStore.StoppedClientTest do
     :ssl.close(s.sock)
   end
 
+  # `Telelem.Wire.Limits`, "Full collection". The default of this VM is made another one than
+  # its own, so that nothing here depends on it.
+  test "four processes of a stream collect in full each time, and no other", ctx do
+    {:fullsweep_after, default} = :erlang.system_info(:fullsweep_after)
+    :erlang.system_flag(:fullsweep_after, 1_000)
+    on_exit(fn -> :erlang.system_flag(:fullsweep_after, default) end)
+
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
+    s = stopped!(g)
+
+    # All that can hold a copy of the request: the two connections' TLS processes, and two more.
+    %{shares: shares} = :sys.get_state(g.c.bodies)
+    assert [%{holders: holders}] = Map.values(shares)
+    [_, _] = own = Map.values(holders) -- (Map.values(s.client_tls) ++ Map.values(s.up_tls))
+
+    assert Enum.sort(Enum.map(own, &{StreamProcesses.started(&1), sweep(&1)})) ==
+             [{Bandit.DelegatingHandler, 0}, {Upstream, 0}]
+
+    assert [sweep(s.client_tls.receiver), sweep(s.client_tls.sender)] == [1_000, 0]
+    assert [sweep(s.up_tls.receiver), sweep(s.up_tls.sender)] == [0, 1_000]
+    for pid <- [g.c.instance, g.c.receipts, g.c.bodies], do: assert(sweep(pid) == 1_000)
+
+    :ssl.close(s.sock)
+  end
+
+  defp sweep(pid) do
+    {:garbage_collection, gc} = Process.info(pid, :garbage_collection)
+    gc[:fullsweep_after]
+  end
+
   # ── a client that stops ─────────────────────────────────────────────────
 
   # Reads the head and the first event at most, then nothing. Returns once the upstream's

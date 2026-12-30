@@ -72,6 +72,21 @@ defmodule Telelem.Wire.Limits do
   How much a stopped stream really holds also depends on where in its round it stopped.
   Leave room above the estimate when memory is reserved for a stream.
 
+  ## Full collection
+
+  By default a process collects only its young data most of the time, up to 65,535 times in a
+  row, and keeps what became old, garbage or not. A stream's data passes through quickly, and
+  each process that it passes through keeps some. So four processes of each stream collect
+  everything every time (`full_sweep/0`): the attempt, the TLS process that reads from the
+  upstream, the client connection's own process, and the TLS process that writes to the
+  client. What lives in them is small, so it costs little: 4 to 10 % more CPU for each token
+  when measured, for about a third less memory.
+
+  Not the others. The rest of a stream's processes handle little data, and gained nothing.
+  The processes that live as long as the gateway, such as the receipts store, have large
+  heaps, which each collection would have to go through. That is why it is no setting of
+  the whole VM.
+
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).
   Nothing is dropped silently and the stream never resumes.
@@ -137,6 +152,12 @@ defmodule Telelem.Wire.Limits do
   more memory when measured, and every round has a cost of its own for the TLS process.
   """
   def tls_reads, do: 16
+
+  @doc """
+  The spawn options of the processes for which "Full collection" pays. Not a field: they are
+  the same for every request.
+  """
+  def full_sweep, do: [fullsweep_after: 0]
 
   @doc "Validates the relations between limits. Raises on an inconsistent budget."
   @spec new(keyword()) :: t()

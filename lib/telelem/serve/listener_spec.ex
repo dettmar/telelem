@@ -68,6 +68,9 @@ defmodule Telelem.Serve.ListenerSpec do
       exceptions raised from a handler callback (Thousand Island re-raises
       them) or a `:tcp_error`/`:ssl_error` message (the connection stops
       with that reason).
+    * Each connection's process collects in full each time: `genserver_options:
+      [spawn_opt: [fullsweep_after: 0]]` in `thousand_island_options`
+      (`Telelem.Wire.Limits`, "Full collection").
 
   These options do not make the listener silent. The pinned Bandit still has
   log calls no option disables (for example the HTTP/1 request-trailer
@@ -106,7 +109,8 @@ defmodule Telelem.Serve.ListenerSpec do
       num_connections: 0,
       max_connections_retry_count: 1_000_000_000,
       read_timeout: 15_000,
-      silent_terminate_on_error: true
+      silent_terminate_on_error: true,
+      genserver_options: [spawn_opt: Telelem.Wire.Limits.full_sweep()]
     ]
   ]
 

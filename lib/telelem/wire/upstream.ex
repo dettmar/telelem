@@ -1051,7 +1051,8 @@ defmodule Telelem.Wire.Upstream do
               timeout: timeout,
               nodelay: true,
               recbuf: s.limits.upstream_recbuf,
-              buffer: s.limits.upstream_read_buffer
+              buffer: s.limits.upstream_read_buffer,
+              receiver_spawn_opts: Limits.full_sweep()
             ]
       ]
 
