@@ -6,7 +6,7 @@
 #       --deadline-ms N --max-attempts 1|2 [--retry-failures true|false]
 #   scripts/route-store/boot-artifact --store HOST_DIR --boot BOOT_DIR --out OUT \
 #       --image-id sha256:HEX64 --commit HEX40 --artifact-sha256 HEX64 \
-#       --boot-sha256 HEX64 --tenant T --route R [--memory SIZE] [--cpus N]
+#       --boot-sha256 HEX64 --tenant T --route R [--memory SIZE] [--cpus N] [--max-streams N]
 #
 # Optional on both: --container-name NAME (default: unique telelem-route-store-*).
 # --memory and --cpus are the container's limits, which the gateway sizes itself by
@@ -14,7 +14,9 @@
 # --memory it is what this host has available now (MemAvailable), so that the host always
 # has a limit to protect it. A --memory above that is accepted, since it is only the most that
 # the container may have: the gateway sizes itself by the lower of the two. Without --cpus
-# there is none.
+# there is none. --max-streams, 1 to 99999, is an operator's own number of streams at once,
+# in place of the one that follows from the memory and the open files. Without it nothing
+# but those limits it.
 #
 # Each runs one foreground `docker run --rm` of the runner image. The lock
 # wrapper runs INSIDE that container as the writer's entry point, on the store
@@ -118,7 +120,7 @@
 #              /opt/lock/with-route-store-lock; BOOT_DIR -> /sbx/boot
 #   writable   HOST_DIR -> /sbx/store only
 # The container command is `/bin/sh /opt/route-store/artifact_entry.sh TENANT ROUTE
-# BOOT_SHA256 ARTIFACT_SHA256 COMMIT`, which repeats the mount, env, resolver and
+# BOOT_SHA256 ARTIFACT_SHA256 COMMIT [MAX_STREAMS]`, which repeats the mount, env, resolver and
 # artifact checks before erl (refusal: exit 5, "route-store: boot refused: entry_*").
 # Its last step points fds 1 and 2 at /dev/null before it execs the lock wrapper and
 # keeps the container's stdout only as fd 3, to which the VM writes its fixed JSON events
@@ -205,7 +207,7 @@ case $mode in
   *) die "unknown mode '$mode' (provision|boot-artifact)" ;;
 esac
 
-store= name= pass=() boot= image_id= tenant= route= out= commit= asha= bsha= memory= cpus=
+store= name= pass=() boot= image_id= tenant= route= out= commit= asha= bsha= memory= cpus= max_streams=
 idre='^[a-zA-Z0-9_-]{1,64}$'
 if [[ $mode == boot-artifact ]]; then
   # Closed argv: each flag once, every value non-empty, nothing passed through.
@@ -223,10 +225,11 @@ if [[ $mode == boot-artifact ]]; then
       --container-name) v=name ;;
       --memory) v=memory ;;
       --cpus) v=cpus ;;
+      --max-streams) v=max_streams ;;
       --startup-deadline-ms | --startup-deadline-ms=*)
         die "--startup-deadline-ms was removed: there is no automatic startup deadline or cleanup (see manual recovery in scripts/route-store/launch)" ;;
       --manifest-sha256) die "boot-artifact takes separate pins: --artifact-sha256 and --boot-sha256" ;;
-      *) die "boot-artifact takes only --store --boot --out --image-id --commit --artifact-sha256 --boot-sha256 --tenant --route [--container-name] [--memory] [--cpus]" ;;
+      *) die "boot-artifact takes only --store --boot --out --image-id --commit --artifact-sha256 --boot-sha256 --tenant --route [--container-name] [--memory] [--cpus] [--max-streams]" ;;
     esac
     (($# >= 2)) && [[ -n $2 ]] || die "$1 needs a non-empty value"
     [[ -z ${!v} ]] || die "$1 given twice"
@@ -243,10 +246,12 @@ if [[ $mode == boot-artifact ]]; then
   [[ $asha != "$bsha" ]] || die "--artifact-sha256 and --boot-sha256 are separate pins and must differ"
   [[ $tenant =~ $idre && $route =~ $idre && $tenant != -* && $route != -* ]] ||
     die "--tenant and --route must be ids [a-zA-Z0-9_-]{1,64} not starting with '-'"
-  # The same two patterns as in scripts/telelem.
+  # The same three patterns as in scripts/telelem.
   [[ -z $memory || $memory =~ ^[1-9][0-9]{0,6}[mg]$ ]] || die "--memory must be whole MiB or GiB, as 512m or 4g"
   [[ -z $cpus || $cpus =~ ^([1-9][0-9]{0,3}(\.[0-9]{1,2})?|0\.[1-9][0-9]?|0\.0[1-9])$ ]] ||
     die "--cpus must be a number above 0 with at most two decimals, as 1 or 0.5"
+  [[ -z $max_streams || $max_streams =~ ^[1-9][0-9]{0,4}$ ]] ||
+    die "--max-streams must be a whole number from 1 to 99999"
   if [[ -z $memory ]]; then
     memory=$(LC_ALL=C sed -nE 's/^MemAvailable: +([0-9]+) kB$/\1k/p' /proc/meminfo) || memory=
     [[ $memory =~ ^[1-9][0-9]*k$ ]] || die "cannot read this host's available memory; give --memory"
@@ -404,7 +409,8 @@ if [[ $mode == boot-artifact ]]; then
     "$IMAGE" -i
     PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LANG=C.UTF-8
     ERL_INETRC=/opt/route-store/inetrc ERL_CRASH_DUMP_SECONDS=0
-    /bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit")
+    /bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit"
+    ${max_streams:+"$max_streams"})
   exec docker "${drun[@]}"
 fi
 

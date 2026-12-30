@@ -464,6 +464,20 @@ defmodule RouteStore.UpSandboxTest do
     assert kib in 1..String.to_integer(total)
   end
 
+  test "--max-streams is the entry's sixth argument, for this run only; without it there is none",
+       t do
+    entry = fn ->
+      %{argv: argv} = t |> containers() |> List.last()
+      [_ | args] = Enum.drop_while(argv, &(&1 != "/opt/route-store/artifact_entry.sh"))
+      args
+    end
+
+    assert {0, _} = up(t, args(t, t.dir) ++ ["--max-streams", "40"])
+    assert ["local", "chat", _boot, _artifact, _commit, "40"] = entry.()
+    assert {0, _} = up(t, args(t, t.dir))
+    assert ["local", "chat", _boot, _artifact, _commit] = entry.()
+  end
+
   test "bad arguments are refused before any docker call and create nothing", t do
     good = args(t, t.dir)
     inside = Path.join(t.checkout, "sandbox")
@@ -481,6 +495,10 @@ defmodule RouteStore.UpSandboxTest do
           {good ++ ["--memory", "1g", "--memory", "2g"], "--memory given twice"},
           {good ++ ["--cpus", "0"], "--cpus must be a number above 0"},
           {good ++ ["--cpus", "a[$(id)]"], "--cpus must be a number above 0"},
+          {good ++ ["--max-streams", "0"], "--max-streams must be a whole number"},
+          {good ++ ["--max-streams", "100000"], "--max-streams must be a whole number"},
+          {good ++ ["--max-streams", "a[$(id)]"], "--max-streams must be a whole number"},
+          {good ++ ["--max-streams", "8", "--max-streams", "9"], "--max-streams given twice"},
           {Enum.take(good, 6), "are required"},
           {List.replace_at(good, 7, "abc"), "must be 64 lowercase hex"},
           {args(t, "relative"), "must be absolute paths"},

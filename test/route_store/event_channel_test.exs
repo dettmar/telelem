@@ -8,7 +8,8 @@ defmodule RouteStore.EventChannelTest do
   # bounded by `timeout -s KILL`.
   #
   # Shown: exact delivery, suppression of everything else the VM prints, a reader that does
-  # not read, a reader that is gone, and that nothing follows a failed event. Not shown: the
+  # not read, a reader that is gone, that nothing follows a failed event, and the "at_limit"
+  # events of the event writer (start_writer/4, last_event/3). Not shown: the
   # artifact container or VM, docker's own pipe, and main/1 and its halt.
   use ExUnit.Case, async: true
 
@@ -271,6 +272,111 @@ defmodule RouteStore.EventChannelTest do
     assert File.read!(rest) == ""
   end
 
+  ## the event writer, after "ready" --------------------------------------------------------
+
+  @counts ~S"""
+  alias Telelem.Serve.AtLimit
+  counts = AtLimit.new()
+  refuse = fn limit, n -> for _ <- 1..n, do: AtLimit.count(counts, limit) end
+  """
+
+  test "at_limit: one soon after the first refusal, the rest directly before the last event" do
+    code = ~S"""
+    writer = F.start_writer("/proc/self/fd/3", counts, 60_000, 10)
+    refuse.(:memory, 2)
+    # Taken, so it is being written.
+    wait = fn wait -> if :atomics.get(counts, 1) > 0, do: Process.sleep(5) && wait.(wait) end
+    wait.(wait)
+    refuse.(:slots, 3)
+    refuse.(:memory, 1)
+    # Many looks later: not again within the 60 s.
+    Process.sleep(300)
+    IO.puts(:atomics.get(counts, 3))
+    :ok = F.last_event(writer, [{:stdout, %{event: "stopped"}}])
+    System.halt(0)
+    """
+
+    # fd 1 stays on the pipe too, so what the child saw comes in order.
+    assert {out, 0} = child(~S|exec "$@" 3>&1|, [], @counts <> code)
+
+    # The first can have been split, between the two refusals.
+    lines = String.split(out, "\n", trim: true)
+    assert List.last(lines) == ~s({"event":"stopped"})
+    {before, [_ | rest]} = Enum.split_while(lines, &(&1 != "3"))
+    assert [%{"event" => "at_limit", "refused" => first}] = Enum.map(before, &JSON.decode!/1)
+    assert %{"large_bodies" => 0, "slots" => 0, "memory" => n} = first
+    assert n in 1..2
+    assert [last, _stopped] = Enum.map(rest, &JSON.decode!/1)
+
+    assert last == %{
+             "event" => "at_limit",
+             "refused" => %{"memory" => 3 - n, "large_bodies" => 0, "slots" => 3},
+             "refused_total" => %{"memory" => 3, "large_bodies" => 0, "slots" => 3}
+           }
+  end
+
+  test "at_limit: during a long flood never more often than allowed, and nothing without refusals" do
+    code = ~S"""
+    writer = F.start_writer("/proc/self/fd/3", counts, 200, 5)
+    Process.sleep(300)
+    start = System.monotonic_time(:millisecond)
+
+    flood = fn flood, n ->
+      if System.monotonic_time(:millisecond) - start < 1_500 do
+        refuse.(:memory, 100)
+        Process.sleep(1)
+        flood.(flood, n + 100)
+      else
+        n
+      end
+    end
+
+    n = flood.(flood, 0)
+    took = System.monotonic_time(:millisecond) - start
+    :ok = F.last_event(writer, [{:stdout, %{event: "stopped", n: n, took: took}}])
+    System.halt(0)
+    """
+
+    assert {out, 0} = child(@sunk, [], @counts <> code)
+    lines = for line <- String.split(out, "\n", trim: true), do: JSON.decode!(line)
+    assert {events, [%{"event" => "stopped", "n" => n, "took" => took}]} = Enum.split(lines, -1)
+    # The first at once, then one each 200 ms, and what is left at the end.
+    assert length(events) in 2..(div(took, 200) + 2)
+    assert Enum.all?(events, &(&1["event"] == "at_limit" and &1["refused"]["memory"] > 0))
+    assert events |> Enum.map(& &1["refused"]["memory"]) |> Enum.sum() == n
+    assert List.last(events)["refused_total"]["memory"] == n
+  end
+
+  # What the event writer is for: over hours its events can fill a pipe that nobody reads.
+  test "at_limit: a full pipe holds back neither the runner nor the end of the VM", %{tmp_dir: d} do
+    code = ~S"""
+    {_, 1} =
+      System.cmd(
+        "dd",
+        ["if=/dev/zero", "of=#{pipe}", "bs=4096", "oflag=nonblock", "conv=nocreat,notrunc"],
+        stderr_to_stdout: true
+      )
+
+    writer = F.start_writer("/proc/self/fd/3", counts, 1, 1)
+    refuse.(:memory, 1)
+    wait = fn wait -> if :atomics.get(counts, 1) > 0, do: Process.sleep(5) && wait.(wait) end
+    wait.(wait)
+    Process.sleep(200)
+
+    {us, written} = :timer.tc(fn -> F.last_event(writer, [{:stdout, %{event: "stopped"}}]) end)
+    IO.puts("#{written} #{us in 900_000..5_000_000}")
+    # A loss of the event writer is the same, at once.
+    :error = F.last_event(spawn(fn -> :ok end), [{:stdout, %{event: "stopped"}}])
+    System.halt(F.exit_status(0, written))
+    """
+
+    rest = Path.join(d, "rest")
+    got = child(@unread, [Path.join(d, "fifo"), rest], @pipe_fds <> @counts <> code)
+    assert got == {"error true\n", 1}
+    # Neither event was written, in part or whole.
+    assert rest |> File.read!() |> String.trim(<<0>>) == ""
+  end
+
   ## a reader that is gone -----------------------------------------------------------------
 
   # The pipe's only reader closes it. The exit status is the writer's (the child's).
@@ -368,12 +474,20 @@ defmodule RouteStore.EventChannelTest do
   end
 
   # Static: main/1 and real_io/4 run only in the artifact VM.
-  test "the entry opens the channel once, and nothing else in it writes to stdout" do
+  test "the runner opens the channel once and the event writer once; nothing else writes to stdout" do
     src = File.read!(Path.join(@root, "scripts/route-store/foreground.ex"))
     code = Regex.replace(~r/^\s*#.*\n/m, src, "")
 
     assert code =~ ~s|@events_path "/proc/self/fd/3"|
     assert length(String.split(code, "open_events(@events_path)")) == 2
+    # Only after "ready" was published, and from then on every last event is the writer's.
+    assert length(String.split(code, "@events_path")) == 4
+
+    assert code =~
+             ":published -> loop(ctx, io, start_writer(@events_path, ctx.comp.http.at_limit))"
+
+    assert code =~ "status |> exit_status(last_event(writer, out)) |> halt()"
+    assert code =~ "@at_limit_every_ms 60_000\n"
     assert length(String.split(code, ":file.open(")) == 2
     assert code =~ ":file.open(path, [:raw, :binary, :append])"
     assert length(String.split(code, ":file.write(")) == 2

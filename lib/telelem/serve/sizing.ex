@@ -4,7 +4,7 @@ defmodule Telelem.Serve.Sizing do
   in (D-080, D-081, D-082). Nothing here is a fixed cap: a larger box gives higher limits.
 
       read() -> {:ok, box} | {:error, code}       # what the box has
-      derive(box) -> {:ok, %Sizing{}} | {:error, code, needed}   # pure
+      derive(box, max_streams \\\\ nil) -> {:ok, %Sizing{}} | {:error, code, needed}   # pure
       to_map(sizing)                              # for the "ready" event
 
   ## What is read
@@ -58,6 +58,19 @@ defmodule Telelem.Serve.Sizing do
   each slot that 65,536 files allow.
 
   Below `min_slots/0` slots the gateway does not start.
+
+  ## An operator's own number of streams
+
+  `max_streams` (`telelem up --max-streams`) takes the place of the slots worked out above,
+  lower or higher, and all that follows from the slots follows from it. Nothing sets it by
+  default (D-081). What it does not change:
+
+    * **The memory for all requests.** With more slots than have room at `stream_bytes/0`
+      each, a stream is charged less, `requests / max_streams`, so that all of them together
+      still get no more than `requests`. What they really use is then no longer covered: if
+      many clients stop reading at once, the kernel can end the gateway.
+    * **The least box.** One without room for `min_slots/0` streams is refused as before.
+    * **The open files.** Too few for that number is a refusal, not a lower number.
 
   ## Where the figures come from
 
@@ -139,7 +152,7 @@ defmodule Telelem.Serve.Sizing do
           requests: pos_integer(),
           stream: pos_integer(),
           slots: pos_integer(),
-          slots_set_by: :memory | :open_files,
+          slots_set_by: :memory | :open_files | :max_streams,
           connections: pos_integer(),
           kept: pos_integer(),
           large: pos_integer(),
@@ -400,15 +413,17 @@ defmodule Telelem.Serve.Sizing do
   @doc """
   The limits for this box. For one that is too small: which resource, and how much of it
   would do (bytes of memory, with what others use in the cgroup whose limit it is, or open
-  files).
+  files). `max_streams` is an operator's own number of slots, or `nil`.
   """
-  @spec derive(box()) ::
+  @spec derive(box(), pos_integer() | nil) ::
           {:ok, t()} | {:error, :memory_too_small | :open_files_too_few, pos_integer()}
-  def derive(%{memory: memory, in_use: in_use, open_files: files} = box) do
+  def derive(%{memory: memory, in_use: in_use, open_files: files} = box, max_streams \\ nil)
+      when max_streams == nil or (is_integer(max_streams) and max_streams > 0) do
     base = max(box.private + @base_extra, @base_min)
     requests = div(memory * @usable_percent, 100) - base
     by_memory = Integer.floor_div(requests, @stream)
     by_files = by_files(files)
+    least = max_streams || @min_slots
 
     cond do
       by_memory < @min_slots ->
@@ -416,11 +431,11 @@ defmodule Telelem.Serve.Sizing do
         enough = div((base + @min_slots * @stream) * 100, @usable_percent) + 1
         {:error, :memory_too_small, enough + box.others}
 
-      by_files < @min_slots ->
-        {:error, :open_files_too_few, files(@min_slots)}
+      by_files < least ->
+        {:error, :open_files_too_few, files(least)}
 
       true ->
-        slots = min(by_memory, by_files)
+        slots = max_streams || min(by_memory, by_files)
         large = BodyBudget.largest_body(div(requests, 2))
 
         {:ok,
@@ -433,9 +448,10 @@ defmodule Telelem.Serve.Sizing do
            cpus: box.cpus,
            open_files: files,
            requests: requests,
-           stream: @stream,
+           # Less only with more streams than have room at the full charge.
+           stream: min(@stream, max(div(requests, slots), 1)),
            slots: slots,
-           slots_set_by: if(by_memory <= by_files, do: :memory, else: :open_files),
+           slots_set_by: set_by(max_streams, by_memory, by_files),
            connections: connections(slots),
            kept: kept(slots),
            large: large,
@@ -445,6 +461,10 @@ defmodule Telelem.Serve.Sizing do
          }}
     end
   end
+
+  defp set_by(nil, by_memory, by_files) when by_memory <= by_files, do: :memory
+  defp set_by(nil, _by_memory, _by_files), do: :open_files
+  defp set_by(_max_streams, _by_memory, _by_files), do: :max_streams
 
   # The most slots whose files fit: files/1 is at least 131.25 + 3.25 for each slot, so the
   # estimate is never too low, and at most a few too high.

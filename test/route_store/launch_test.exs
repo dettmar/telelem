@@ -120,6 +120,9 @@ defmodule RouteStore.LaunchTest do
 
     for bad <- ~w(0 0.0 0.00 -1 1.234 .5 1. 01 two 10000),
         do: refused(d, a ++ ["--cpus", bad], "--cpus must be a number above 0")
+
+    for bad <- ~w(0 01 -1 +1 1.5 100000 many 1k),
+        do: refused(d, a ++ ["--max-streams", bad], "--max-streams must be a whole number")
   end
 
   # Host directories outside the checkout (the launcher refuses any overlap with it).
@@ -210,7 +213,7 @@ defmodule RouteStore.LaunchTest do
              ~s|bmounts+=(--mount "$opt,bind-recursive=disabled,bind-propagation=private")|
 
     # One argv, exec'd directly.
-    [run] = Regex.run(~r/^  drun=\(run .*?artifact_entry\.sh [^\n]*\)\n/ms, block)
+    [run] = Regex.run(~r/^  drun=\(run .*?artifact_entry\.sh [^\n]*\n[^\n]*\)\n/ms, block)
     assert block =~ ~s|\n  exec docker "${drun[@]}"\nfi|
 
     refute run =~ "--cidfile"
@@ -243,7 +246,8 @@ defmodule RouteStore.LaunchTest do
              ~r/(^|\s)(-e|--env|--env-file|--init|-i|-t|--interactive|--tty|--privileged|--cap-add|--volume|--volumes-from|--ipc|--pid|--network=host)\s/
 
     assert run =~
-             ~s|/bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit"|
+             ~s|/bin/sh /opt/route-store/artifact_entry.sh "$tenant" "$route" "$bsha" "$asha" "$commit"\n| <>
+               ~s|    ${max_streams:+"$max_streams"})\n|
   end
 
   test "boot-artifact passes exactly artifact_entry.sh's pinned environment" do

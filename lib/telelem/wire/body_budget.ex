@@ -3,7 +3,7 @@ defmodule Telelem.Wire.BodyBudget do
   The memory that all requests on the primary route may use together (D-065, D-082).
 
       start_link(limit: bytes, large: bytes, stream: bytes) -> {:ok, pid}
-      take(pid, bytes, client_socket) -> {:ok, share} | :full | :error
+      take(pid, bytes, client_socket) -> {:ok, share} | {:full, limit} | :error
       hand_over(share, pid) -> :ok      # before that process gets the body
       sending(share, upstream_socket, bytes) -> :ok   # by the attempt, before it sends
       sent(upstream_socket) -> bytes           # by the attempt, directly after it sent
@@ -22,6 +22,10 @@ defmodule Telelem.Wire.BodyBudget do
   most `:limit`. Bodies above `free_bytes/0` (1 MiB), the *large* ones, may also have at
   most `:large` body bytes together, so that they cannot take the room of all others.
   `Telelem.Serve.Sizing` works the three out and says where the figures come from.
+
+  With `:shares` there are also never more shares than that, however small. That is for an
+  operator's own number of streams (`--max-streams`): what is above it is then refused here,
+  before its body is read, like what finds no memory.
 
   ## When a share comes back
 
@@ -123,27 +127,32 @@ defmodule Telelem.Wire.BodyBudget do
   def largest_body(cost), do: @covered + div(2 * cost, 9)
 
   @doc """
-  Starts it, linked to the caller. All three are required, positive integers: `:limit`, the
+  Starts it, linked to the caller. Positive integers, the first three required: `:limit`, the
   memory of all shares together; `:large`, the body bytes of all large bodies together;
-  `:stream`, the memory of one stream.
+  `:stream`, the memory of one stream; `:shares`, the most shares at once, any number if not
+  given.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    unless Enum.sort(Keyword.keys(opts)) == [:large, :limit, :stream] and
+    unless Enum.sort(Keyword.keys(opts) -- [:shares]) == [:large, :limit, :stream] and
              Enum.all?(opts, fn {_, v} -> is_integer(v) and v > 0 end),
            do: raise(ArgumentError, "BodyBudget needs :limit, :large and :stream, all positive")
 
-    GenServer.start_link(__MODULE__, Map.new(opts))
+    # Any integer is less than `:infinity`, an atom.
+    GenServer.start_link(__MODULE__, Map.merge(%{shares: :infinity}, Map.new(opts)))
   end
 
   @doc """
   Takes a share for a body of `bytes`, for the calling process and the TLS processes of
-  `sock`, its client's `:ssl` socket. `:full` without room. `:error` without a budget, an
+  `sock`, its client's `:ssl` socket. `{:full, limit}` without room, with the first of these
+  that has none: `:slots` (`:shares`), `:memory` (`:limit`), `:large_bodies` (`:large`).
+  `:error` without a budget, an
   answer or a socket of the known form. `:none` as the socket is for a caller that has no
   connection, as in a test without a server: only the caller is named, and a large body is
   an `:error`.
   """
-  @spec take(pid() | nil, non_neg_integer(), term()) :: {:ok, share()} | :full | :error
+  @spec take(pid() | nil, non_neg_integer(), term()) ::
+          {:ok, share()} | {:full, :slots | :memory | :large_bodies} | :error
   def take(server, bytes, sock) when is_pid(server) and is_integer(bytes) and bytes >= 0 do
     with {:ok, pids, _port} <- client(sock, bytes) do
       ref = make_ref()
@@ -152,7 +161,7 @@ defmodule Telelem.Wire.BodyBudget do
       # connection, like any other.
       case call(server, {:take, ref, bytes, pids}) do
         :ok -> {:ok, {server, ref}}
-        :full -> :full
+        {:full, _limit} = full -> full
         :no_answer -> :error
       end
     end
@@ -291,20 +300,30 @@ defmodule Telelem.Wire.BodyBudget do
   # `shares`: ref => %{cost, large, holders, ports}. `holders` maps a live monitor to its
   # process, `ports` an attempt to the port it sends on. `monitors`: monitor => ref.
   @impl true
-  def init(limits),
-    do: {:ok, Map.merge(limits, %{used: 0, used_large: 0, shares: %{}, monitors: %{}})}
+  def init(%{shares: most} = limits) do
+    state = %{most: most, used: 0, used_large: 0, shares: %{}, monitors: %{}}
+    {:ok, Map.merge(limits, state)}
+  end
 
   @impl true
   def handle_call({:take, ref, bytes, pids}, {caller, _}, s) do
     cost = s.stream + body_cost(bytes)
     large = if large?(bytes), do: bytes, else: 0
 
-    if s.used + cost <= s.limit and s.used_large + large <= s.large do
-      share = %{cost: cost, large: large, holders: %{}, ports: %{}}
-      s = %{s | used: s.used + cost, used_large: s.used_large + large}
-      {:reply, :ok, hold(put_in(s.shares[ref], share), ref, [caller | pids])}
-    else
-      {:reply, :full, s}
+    cond do
+      map_size(s.shares) >= s.most ->
+        {:reply, {:full, :slots}, s}
+
+      s.used + cost > s.limit ->
+        {:reply, {:full, :memory}, s}
+
+      s.used_large + large > s.large ->
+        {:reply, {:full, :large_bodies}, s}
+
+      true ->
+        share = %{cost: cost, large: large, holders: %{}, ports: %{}}
+        s = %{s | used: s.used + cost, used_large: s.used_large + large}
+        {:reply, :ok, hold(put_in(s.shares[ref], share), ref, [caller | pids])}
     end
   end
 

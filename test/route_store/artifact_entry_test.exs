@@ -169,11 +169,32 @@ defmodule RouteStore.ArtifactEntryTest do
                  /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \\
                  -mode embedded -boot_var TELELEM "$A/rt" -noinput \\
                  -boot "$R/telelem" -config "$R/sys.config" \\
-                 -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit"
+                 -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit" ${max_streams:+"$max_streams"}
                """
 
     # No other place in the script touches fd 2 permanently.
     assert length(String.split(text, "exec 2>")) == 1
+  end
+
+  # Run here, the script stops at its first check after the arguments: the mounts, exit 5.
+  test "artifact_entry.sh: five arguments, or a sixth that is a number of streams" do
+    [a, b, c] = for {x, n} <- [{"a", 64}, {"b", 64}, {"c", 40}], do: String.duplicate(x, n)
+    good = ["local", "chat", a, b, c]
+
+    run = fn args ->
+      System.cmd("/bin/sh", [@artifact_entry_sh | args], stderr_to_stdout: true)
+    end
+
+    for more <- [[], ["1"], ["99999"]], do: assert({_, 5} = run.(good ++ more))
+
+    for bad <- ["", "0", "01", "-1", "1.5", "100000", "8 9", "1\n"] do
+      assert {bad, run.(good ++ [bad])} ==
+               {bad, {"route-store: artifact_entry.sh: bad max_streams\n", 2}}
+    end
+
+    for args <- [Enum.take(good, 4), good ++ ["1", "1"]] do
+      assert {"route-store: artifact_entry.sh: usage: " <> _, 2} = run.(args)
+    end
   end
 
   test "artifact_entry.sh: the soft limit of open files becomes the hard one, at most 65536" do

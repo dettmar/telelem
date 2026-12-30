@@ -31,9 +31,29 @@ defmodule Telelem.WireBodyBudgetTest do
           Keyword.put(good, :limit, 0),
           Keyword.put(good, :large, 1.0),
           [{:size, 1} | good],
-          [{:limit, 2} | good]
+          [{:limit, 2} | good],
+          [{:shares, 0} | good],
+          [{:shares, :infinity} | good],
+          [{:shares, 1}, {:shares, 1} | good]
         ],
         do: assert_raise(ArgumentError, fn -> B.start_link(bad) end)
+  end
+
+  test "with :shares there are never more than that, however small, and each that ends makes room" do
+    {:ok, b} = B.start_link(limit: 100_000_000, large: 1_500_000, stream: 1, shares: 2)
+    ask = fn bytes -> B.take(b, bytes, sock(idle!(), idle!())) end
+    [one, two] = for _ <- 1..2, do: holder!(b, 0)
+    # Whatever else has no room either.
+    for bytes <- [0, @mib + 1, 100_000_000], do: assert(ask.(bytes) == {:full, :slots})
+    assert B.counts(b) == %{used: 2, large: 0, shares: 2}
+    gone!(one)
+    until!(fn -> B.counts(b).shares == 1 end)
+    assert ask.(100_000_000) == {:full, :memory}
+    assert ask.(1_500_001) == {:full, :large_bodies}
+    three = holder!(b, 0)
+    assert ask.(0) == {:full, :slots}
+    for h <- [two, three], do: gone!(h)
+    until!(fn -> B.counts(b) == %{used: 0, large: 0, shares: 0} end)
   end
 
   # ── every request ───────────────────────────────────────────────────────
@@ -49,16 +69,16 @@ defmodule Telelem.WireBodyBudgetTest do
     large = holder!(b, @mib + 1)
     assert B.counts(b) == %{used: 2_000_000 + 5_644_869, large: @mib + 1, shares: 3}
 
-    # Enough memory, but not for another large body.
+    # Neither the memory nor the bytes for another large body.
     gone!(two)
     until!(fn -> B.counts(b).shares == 2 end)
-    assert ask.(@mib + 1) == :full
+    assert ask.(@mib + 1) == {:full, :memory}
 
     # The rest is 3,355,131: a stream and 523,362 bytes above 16 KiB, and not one more.
-    assert ask.(16_384 + 523_363) == :full
+    assert ask.(16_384 + 523_363) == {:full, :memory}
     rest = holder!(b, 16_384 + 523_362)
     assert B.counts(b).used == 9_999_998
-    assert ask.(0) == :full
+    assert ask.(0) == {:full, :memory}
     for h <- [one, large, rest], do: gone!(h)
     until!(fn -> B.counts(b) == %{used: 0, large: 0, shares: 0} end)
   end
@@ -144,7 +164,8 @@ defmodule Telelem.WireBodyBudgetTest do
             if used + cost <= 12_000_000 and large + this <= 2_500_000 do
               [{holder!(b, bytes), cost, this, bytes} | live]
             else
-              assert B.take(b, bytes, sock(idle!(), idle!())) == :full
+              limit = if used + cost > 12_000_000, do: :memory, else: :large_bodies
+              assert B.take(b, bytes, sock(idle!(), idle!())) == {:full, limit}
               live
             end
 
@@ -176,9 +197,9 @@ defmodule Telelem.WireBodyBudgetTest do
   test "exactly full is not too full, one byte more is, and a refusal takes nothing" do
     b = budget!(limit: 10)
     one = units!(b, 6)
-    assert take(b, 5) == :full
+    assert take(b, 5) == {:full, :large_bodies}
     two = units!(b, 4)
-    assert take(b, 1) == :full
+    assert take(b, 1) == {:full, :large_bodies}
     assert counts(b) == %{used: 10, shares: 2}
     gone!(one)
     until!(b, 4)
@@ -203,7 +224,7 @@ defmodule Telelem.WireBodyBudgetTest do
       for who <- before do
         kill!(all[who])
         assert counts(b) == %{used: 70, shares: 1}
-        assert take(b, 31) == :full
+        assert take(b, 31) == {:full, :large_bodies}
       end
 
       kill!(all[last])

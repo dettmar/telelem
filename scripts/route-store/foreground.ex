@@ -5,7 +5,8 @@
 #
 #   with-route-store-lock /sbx/store -- erl +sbwt none +sbwtdcpu none +sbwtdio none \
 #     -mode embedded -boot_var TELELEM /opt/artifact/rt -boot .../telelem -config .../sys.config \
-#     -noinput -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA ARTIFACT_SHA COMMIT
+#     -noinput -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA ARTIFACT_SHA COMMIT \
+#     [MAX_STREAMS]
 #
 # init calls main/1 after the boot script; main/1 spawns the runner and returns, so init
 # can finish booting. The runner waits (bounded) for init's {started, started}, swaps
@@ -20,7 +21,8 @@
 # Order (sequence/1). No FileStore call and no route-record access before step 11, and
 # no composition before the fetch (step 12) succeeded; the lock wrapper has already
 # opened the store directory itself, before the VM:
-#   1. closed args (tenant, route, boot-manifest digest, artifact digest, commit)  -> 2
+#   1. closed args (tenant, route, boot-manifest digest, artifact digest, commit,
+#      and, only if the operator gave one, the number of streams)                  -> 2
 #   2. exact beam.smp argv (/proc/self/cmdline) and PID 1                          -> 6
 #   3. G1: Telelem.Serve.RuntimeGate against the artifact's .rel                   -> 6
 #   4. artifact corroboration: manifest digest, every manifested byte, PROVENANCE
@@ -39,7 +41,8 @@
 #      v2 and v3, next: this network namespace is loopback-only (loopback_only/2,
 #      below), else network_not_loopback                                          -> 6
 #      Every version, next: the limits, from what this machine or container has
-#      (Telelem.Serve.Sizing), read here once and never again. A box that is too small or
+#      (Telelem.Serve.Sizing), read here once and never again, with the operator's number
+#      of streams, if there is one, in place of the slots. A box that is too small or
 #      cannot be read is refused, with what would be enough (needs_mib or
 #      needs_open_files)                                                          -> 6
 #   8. stop pending? -> "stopped", store "not_opened", exit 0, no FileStore call
@@ -101,7 +104,7 @@
 #      read back from the listener), serving "synthetic_rehearsal" (below). That write may
 #      block for any time ("Output", below), so with these two the checks 14a to 14d are
 #      made again, with the same outcomes, and only if all still pass does the admission
-#      open. Then the
+#      open. Then the event writer starts ("Output", below), and the
 #      foreground loop (await/2): a stop -> the teardown -> "stopped"/"closed" -> exit
 #      0 (exit 1 without "stopped" if either part fails); that store's own DOWN -> the
 #      composition stop -> "store_down" -> exit 1; the DOWN of one of the
@@ -200,7 +203,8 @@
 #
 # A listener in the ctx (step 13c; v2 and v3) is stopped before the
 # composition on each of these paths (Listener.stop/1, at most 1000 + 250 ms more, so
-# 9750 ms in all, under a 10 s host stop budget), with the same rule: its failure is
+# 9750 ms in all, under a 10 s host stop budget, and up to 1000 ms more only if nobody reads
+# the events and the pipe is full, "Output" below), with the same rule: its failure is
 # internal, except on store_down. A connection still draining after the 1000 ms (Thousand
 # Island allows 15 s) is such a failure. Its exact monitors count as the composition's do
 # in steps 14c and 15.
@@ -238,16 +242,31 @@
 # VM starts and keeps the container's stdout, a pipe, only as fd 3: the event channel. So
 # what writes to standard output or error stays in the container: IO, Logger,
 # erlang:display, the emulator's own messages, a NIF's printf. "stdout" elsewhere in this
-# file means that channel. The runner opens it once (open_events/1) and is its only
-# writer (write/2): one synchronous raw :file.write per event, of one complete line of at
+# file means that channel. It has one writer at a time (write/2): the runner, up to and
+# including "ready"; from then on the event writer (start_writer/2), a process that opens the
+# channel for itself. Each opens it once (open_events/1). Each event is one synchronous raw
+# :file.write, of one complete line of at
 # most PIPE_BUF bytes including its newline. The kernel puts such a line into the pipe
 # whole or not at all. There is no queued delivery, and no retry after a reported failure.
 # So :ok means that the whole line is in the pipe (not that anyone read it), and an error
 # means that none of it is or will be; the channel is then closed for good, so no later
 # event follows a failed one.
-# Limits: a full pipe whose reader is alive but does not read blocks the runner in that
-# write, with no deadline, and a stop waits with it. (This entry writes at most two events,
-# and a pipe normally holds 64 KiB.) Not covered: code in this VM that writes to fd 3 on
+#
+# "at_limit" (v2 and v3) says how many requests were refused because the gateway is full,
+# and by which limit (Telelem.Serve.AtLimit): `refused` since the last such event, and
+# `refused_total` since the start. The event writer looks once a second and writes one if
+# any was refused, but not within @at_limit_every_ms (a minute) of the last one. What is
+# left is written directly before the last event. It is the only repeated event, and the
+# reason for the event writer: over hours these lines can fill the pipe of a reader that no
+# longer reads. That blocks only the event writer. The runner still handles a stop or a
+# loss, and waits for its last event for at most @last_event_ms; without it, a stop is exit 1,
+# as after any "stopped" that could not be written. The halt does not wait for the blocked
+# write. Loss of the event writer ends nothing and is not reported: no "at_limit" comes any
+# more, and the last event is not written either.
+#
+# Limits: a full pipe whose reader is alive but does not read blocks the runner in the write
+# of "ready", with no deadline, and a stop waits with it. (Nothing was written before, and a
+# pipe normally holds 64 KiB.) Not covered: code in this VM that writes to fd 3 on
 # purpose, or a native fault that does. The stderr lines are not forwarded: the usage,
 # store-directory and lock refusals (exit 2, 2, 4), which have no event, are visible only
 # as their exit status.
@@ -362,8 +381,9 @@ defmodule RouteStore.Foreground.Composition do
   #      @receipts_path (it pins the same receipts store): plug options that nothing
   #      here runs a request through. Only the v2 and v3 bind step gives them to a listener (a
   #      request without an accepted credential gets :unauthenticated before any route or
-  #      receipt read). The @client_subject principal can read its own tenant's receipts; the
-  #      store answers another tenant's request as it does a missing one. Only with an
+  #      receipt read). They also hold the counts of the requests that are refused because
+  #      the gateway is full (Telelem.Serve.AtLimit). The @client_subject principal can read
+  #      its own tenant's receipts; the store answers another tenant's request as it does a missing one. Only with an
   #      operator are the route operations on, under @ops_path and as MCP tools at
   #      @mcp_path, over the step-5 context, and the page that calls them at @ui_path;
   #      otherwise their paths are a 404 like any unknown one.
@@ -419,7 +439,7 @@ defmodule RouteStore.Foreground.Composition do
   alias Telelem.Receipts.Store
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bindings
-  alias Telelem.Serve.{Bearer, HTTP, Ingress, Primary, Sizing, Switch, Tree}
+  alias Telelem.Serve.{AtLimit, Bearer, HTTP, Ingress, Primary, Sizing, Switch, Tree}
   alias Telelem.Serve.Tree.Pins
   alias Telelem.Wire.{BodyBudget, Holder, Limits, Upstream}
 
@@ -530,8 +550,12 @@ defmodule RouteStore.Foreground.Composition do
   defp receipts_opts(limits),
     do: [mode: :sandbox, max_pending: limits.pending, max_retained: limits.retained]
 
-  defp bodies_opts(limits),
-    do: [limit: limits.requests, large: limits.large, stream: limits.stream]
+  # An operator's own number of streams is kept here too, so that what is above it is refused
+  # before its body is read and leaves no receipt. The slots alone would refuse it after that.
+  defp bodies_opts(limits) do
+    opts = [limit: limits.requests, large: limits.large, stream: limits.stream]
+    if limits.slots_set_by == :max_streams, do: [{:shares, limits.slots} | opts], else: opts
+  end
 
   defp instance_opts(tenant, route, limits) do
     [
@@ -691,7 +715,8 @@ defmodule RouteStore.Foreground.Composition do
   end
 
   defp http(cfg, ops) do
-    opts = [primary: cfg, path: @path, requester: [], receipts: @receipts_path] ++ ops
+    opts = [primary: cfg, path: @path, requester: [], receipts: @receipts_path]
+    opts = opts ++ [at_limit: AtLimit.new()] ++ ops
 
     case contained(fn -> HTTP.init(opts) end) do
       {:returned, %HTTP.Opts{} = opts} -> {:ok, opts}
@@ -787,7 +812,7 @@ defmodule RouteStore.Foreground do
   alias Telelem.Ops.FileStore
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.{Bindings, PathPolicy}
-  alias Telelem.Serve.{HTTP, Listener, RuntimeGate, Sizing}
+  alias Telelem.Serve.{AtLimit, HTTP, Listener, RuntimeGate, Sizing}
 
   @name :telelem_route_store
   @sandbox_root "/sbx"
@@ -810,6 +835,12 @@ defmodule RouteStore.Foreground do
   @events_path "/proc/self/fd/3"
   @max_line 4096
   @s_ififo 0o010000
+
+  # The event writer (header, "Output"): the least time between two "at_limit" events, how
+  # often it looks, and how long the runner waits for its last event.
+  @at_limit_every_ms 60_000
+  @at_limit_look_ms 1_000
+  @last_event_ms 1_000
 
   # The output sinks (step 7): this VM's fds 1 and 2 must be the Linux null device, 1:3
   # (st_rdev as the kernel encodes it: minor & 0xff | major << 8), a character device.
@@ -934,7 +965,7 @@ defmodule RouteStore.Foreground do
 
   defp finish({:opened, ctx}, io) do
     case publish(ctx, io) do
-      :published -> loop(ctx, io)
+      :published -> loop(ctx, io, start_writer(@events_path, ctx.comp.http.at_limit))
       other -> finish(other, io)
     end
   end
@@ -979,7 +1010,10 @@ defmodule RouteStore.Foreground do
 
   defp admit(_ctx, _io), do: :published
 
-  defp loop(ctx, io), do: finish(await(ctx, io), io)
+  defp loop(ctx, io, writer) do
+    {:exit, status, out} = await(ctx, io)
+    status |> exit_status(last_event(writer, out)) |> halt()
+  end
 
   @doc false
   # The foreground loop's one decision after "ready" (step 15): waits for, and acts on,
@@ -1248,7 +1282,7 @@ defmodule RouteStore.Foreground do
       {:exit, 2,
        [
          {:stderr,
-          "usage: -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT"}
+          "usage: -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT [MAX_STREAMS]"}
        ]}
 
   defp runtime(:ok), do: :ok
@@ -1410,17 +1444,31 @@ defmodule RouteStore.Foreground do
   ## pure helpers (tested) ------------------------------------------------------------------
 
   @doc false
-  # init passes -s arguments as atoms.
-  def parse_args([t, r, b, a, c])
-      when is_atom(t) and is_atom(r) and is_atom(b) and is_atom(a) and is_atom(c) do
-    [t, r, b, a, c] = Enum.map([t, r, b, a, c], &Atom.to_string/1)
-
-    if id?(t) and id?(r) and hex?(b, 64) and hex?(a, 64) and hex?(c, 40),
-      do: {:ok, %{tenant: t, route: r, boot_sha256: b, artifact_sha256: a, commit: c}},
+  # init passes -s arguments as atoms. The sixth, the operator's number of streams, is there
+  # only if one was given.
+  def parse_args([_, _, _, _, _ | more] = args) when length(more) <= 1 do
+    if Enum.all?(args, &is_atom/1),
+      do: args |> Enum.map(&Atom.to_string/1) |> parsed(),
       else: :error
   end
 
   def parse_args(_), do: :error
+
+  defp parsed([t, r, b, a, c | more]) do
+    with true <- id?(t) and id?(r) and hex?(b, 64) and hex?(a, 64) and hex?(c, 40),
+         {:ok, n} <- max_streams(more) do
+      {:ok,
+       %{tenant: t, route: r, boot_sha256: b, artifact_sha256: a, commit: c, max_streams: n}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp max_streams([]), do: {:ok, nil}
+
+  # As in artifact_entry.sh.
+  defp max_streams([n]),
+    do: if(n =~ ~r/\A[1-9][0-9]{0,4}\z/, do: {:ok, String.to_integer(n)}, else: :error)
 
   @doc false
   # The exact beam.smp argv (/proc/self/cmdline split on NUL) that artifact_entry.sh's
@@ -1468,10 +1516,8 @@ defmodule RouteStore.Foreground do
       o.route,
       o.boot_sha256,
       o.artifact_sha256,
-      o.commit,
-      "--",
-      ""
-    ]
+      o.commit
+    ] ++ if(o.max_streams, do: ["#{o.max_streams}"], else: []) ++ ["--", ""]
   end
 
   @doc false
@@ -1538,7 +1584,7 @@ defmodule RouteStore.Foreground do
       gate: gate,
       bind: &no_bind/1,
       rehearsal_bind: &rehearsal_bind(&1, &2, &3, admission, gate),
-      limits: &limits_of_this_box/0,
+      limits: fn -> limits_of_this_box(opts.max_streams) end,
       open_serving: fn -> Admission.open(admission) end,
       close_serving: fn -> Admission.close(admission) end,
       loopback_only: fn -> loopback_only(File.read(@net_dev), &interface_flags/1) end,
@@ -1568,7 +1614,8 @@ defmodule RouteStore.Foreground do
     }
   end
 
-  defp limits_of_this_box, do: with({:ok, box} <- Sizing.read(), do: Sizing.derive(box))
+  defp limits_of_this_box(max_streams),
+    do: with({:ok, box} <- Sizing.read(), do: Sizing.derive(box, max_streams))
 
   defp argv_ok?(nil), do: false
 
@@ -1912,6 +1959,54 @@ defmodule RouteStore.Foreground do
     _, _ ->
       close_events(events)
       :error
+  end
+
+  @doc false
+  # The event writer (header, "Output"): the only writer of events after "ready". It opens the
+  # channel itself, since only the process that opened a raw file can use it. Without a
+  # channel, or after a failed event, every write fails at once, the last one too.
+  def start_writer(path, at_limit, every_ms \\ @at_limit_every_ms, look_ms \\ @at_limit_look_ms) do
+    spawn(fn ->
+      events = open_events(path)
+      writer(events, at_limit, {every_ms, look_ms}, now_ms() - every_ms)
+    end)
+  end
+
+  defp writer(events, at_limit, {every_ms, look_ms} = times, last) do
+    receive do
+      {:last, from, ref, out} ->
+        send(from, {ref, write(events, at_limit_event(AtLimit.take(at_limit)) ++ out)})
+    after
+      look_ms ->
+        # Not taken before it may be written: it stays in the counts until then.
+        with true <- now_ms() - last >= every_ms,
+             [_] = out <- at_limit_event(AtLimit.take(at_limit)) do
+          _ = write(events, out)
+          writer(events, at_limit, times, now_ms())
+        else
+          _ -> writer(events, at_limit, times, last)
+        end
+    end
+  end
+
+  defp at_limit_event(nil), do: []
+  defp at_limit_event(%{} = counts), do: [{:stdout, Map.put(counts, :event, "at_limit")}]
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  @doc false
+  # Has the event writer write what is left to say of refused requests and then the last
+  # outputs. :ok only if all of it was written within wait_ms. The caller halts next.
+  def last_event(writer, out, wait_ms \\ @last_event_ms) do
+    ref = Process.monitor(writer)
+    send(writer, {:last, self(), ref, out})
+
+    receive do
+      {^ref, written} -> written
+      {:DOWN, ^ref, :process, _, _} -> :error
+    after
+      wait_ms -> :error
+    end
   end
 
   defp event(nil, _line), do: :error

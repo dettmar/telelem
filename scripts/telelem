@@ -25,7 +25,8 @@ say() { printf '%s: %s\n' "$ME" "$*" >&2; }
 die() { say "$*"; exit 2; }
 
 help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
-                  [--memory SIZE] [--cpus N] [--deadline-ms N] [--retry-failures]
+                  [--memory SIZE] [--cpus N] [--max-streams N]
+                  [--deadline-ms N] [--retry-failures]
 
   --dir              absolute path in a directory that only you can use (mode 700). The
                      first run creates it; later runs keep its route and its keys.
@@ -37,6 +38,11 @@ help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
                      for this run only
   --cpus             the most CPUs of the gateway container, as 1 or 0.5. No limit if not
                      given. It is for this run only
+  --max-streams      your own number of streams at once, 1 to 99999, lower or higher than
+                     the one that follows from the memory. With a higher one, clients that
+                     stop reading CAN MAKE THE GATEWAY RUN OUT OF MEMORY, which kills it. If
+                     not given, only the memory and the open files limit them. It is for this
+                     run only
   --deadline-ms      first run only: the most time one request may take, 1 to 3900000
                      (65 minutes), 5000 if not given. It stays with DIR for good. Above
                      60000 the route is a long route (docs/m2a-contracts.md, "Time limits")
@@ -68,7 +74,7 @@ MARK=telelem.sandbox.v1
 
 [[ ${1-} == up ]] || usage "the only command is: up"
 shift
-sandbox='' dir='' out='' asha='' deadline='' retry='' memory='' cpus=''
+sandbox='' dir='' out='' asha='' deadline='' retry='' memory='' cpus='' max_streams=''
 while (($#)); do
   case $1 in
     --sandbox)
@@ -87,6 +93,7 @@ while (($#)); do
     --deadline-ms) v=deadline ;;
     --memory) v=memory ;;
     --cpus) v=cpus ;;
+    --max-streams) v=max_streams ;;
     *) usage "unknown argument" ;;
   esac
   [[ -n ${2-} ]] || usage "$1 needs a value"
@@ -99,10 +106,12 @@ done
 [[ $asha =~ ^[0-9a-f]{64}$ ]] || usage "--artifact-sha256 must be 64 lowercase hex"
 [[ -z $deadline || $deadline =~ ^[1-9][0-9]{0,6}$ && $deadline -le 3900000 ]] ||
   usage "--deadline-ms must be a whole number from 1 to 3900000"
-# The same two patterns as in scripts/route-store/launch, but before anything is created.
+# The same three patterns as in scripts/route-store/launch, but before anything is created.
 [[ -z $memory || $memory =~ ^[1-9][0-9]{0,6}[mg]$ ]] || usage "--memory must be whole MiB or GiB, as 512m or 4g"
 [[ -z $cpus || $cpus =~ ^([1-9][0-9]{0,3}(\.[0-9]{1,2})?|0\.[1-9][0-9]?|0\.0[1-9])$ ]] ||
   usage "--cpus must be a number above 0 with at most two decimals, as 1 or 0.5"
+[[ -z $max_streams || $max_streams =~ ^[1-9][0-9]{0,4}$ ]] ||
+  usage "--max-streams must be a whole number from 1 to 99999"
 [[ ! -v TELELEM_IMAGE ]] || die "TELELEM_IMAGE is not used; the image comes from OUT/PROVENANCE"
 
 # --- paths: everything that can be refused is refused before anything is created ---------
@@ -274,4 +283,4 @@ say "stop it with SIGTERM to this process ($$); exit 75 means that the store is 
 exec "$ROOT/scripts/route-store/boot-artifact" --store "$dir/store" --boot "$run/boot" \
   --out "$out" --image-id "$image" --commit "$commit" --artifact-sha256 "$asha" \
   --boot-sha256 "$boot_sha" --tenant local --route chat --container-name "$name" \
-  ${memory:+--memory "$memory"} ${cpus:+--cpus "$cpus"}
+  ${memory:+--memory "$memory"} ${cpus:+--cpus "$cpus"} ${max_streams:+--max-streams "$max_streams"}
