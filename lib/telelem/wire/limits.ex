@@ -49,7 +49,8 @@ defmodule Telelem.Wire.Limits do
   These two are not all that a stream holds. OTP `ssl` reads ahead of the attempt (next
   section), and that is on top. So are kernel socket buffers, and memory that the
   stream's processes have finished with and not yet collected: a process that waits
-  does not collect. None of the three has a bound here.
+  does not collect by itself, so the attempt asks for it (`Telelem.Wire.Upstream`,
+  "Collecting"). None of the three has a bound here.
 
   ## Read ahead by TLS
 

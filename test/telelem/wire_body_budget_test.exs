@@ -305,6 +305,52 @@ defmodule Telelem.WireBodyBudgetTest do
     assert counts(b) == %{used: 0, shares: 0}
   end
 
+  # ── collecting ──────────────────────────────────────────────────────────
+
+  test "collect/2 frees what the share's processes no longer use, and lets none of them go" do
+    b = budget!(limit: 100)
+    h = units!(b, 60)
+    a = attempt!(h)
+    other = spawn(&runs/0)
+    not_asked = spawn(&runs/0)
+    garbage = [h.pids.caller, a.pids.attempt, other, not_asked]
+    for pid <- garbage, do: run(pid, fn -> :binary.copy("x", @mib) end)
+    for pid <- garbage, do: assert(binaries(pid) >= @mib)
+
+    # The answers, as the budget gets them: from every process of the share and `other`.
+    :erlang.trace(b, true, [:receive])
+    assert B.collect(h.share, [other]) == :ok
+    asked = [other | Map.values(h.pids) ++ Map.values(a.pids)]
+
+    for pid <- asked,
+        do: assert_receive({:trace, ^b, :receive, {:garbage_collect, {_, ^pid}, true}}, @t)
+
+    :erlang.trace(b, false, [:receive])
+    for pid <- garbage -- [not_asked], do: assert(binaries(pid) < @mib)
+    assert binaries(not_asked) >= @mib
+
+    # The share is as before: `other` has no part in it, and each of the rest still has.
+    assert counts(b) == %{used: 60, shares: 1}
+    kill!(other)
+    {last, before} = Map.pop!(Map.merge(h.pids, a.pids), :sender)
+    for {_, pid} <- before, do: kill!(pid)
+    assert counts(b) == %{used: 60, shares: 1}
+    B.collect(h.share, [])
+    assert counts(b) == %{used: 60, shares: 1}
+    kill!(last)
+    until!(b, 0)
+
+    # After the share, and without one.
+    assert B.collect(h.share, [self()]) == :ok
+    assert B.collect(nil, [self()]) == :ok
+    assert counts(b) == %{used: 0, shares: 0}
+  end
+
+  defp binaries(pid) do
+    {:binary, all} = Process.info(pid, :binary)
+    all |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+  end
+
   # ── the upstream's port ─────────────────────────────────────────────────
 
   test "an attempt that is killed takes its port with it, with everything still queued" do

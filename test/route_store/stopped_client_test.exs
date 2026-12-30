@@ -45,7 +45,7 @@ defmodule RouteStore.StoppedClientTest do
   alias Telelem.Serve.{HTTP, Listener, ListenerSpec}
   alias Telelem.Test.Serve.{RawClient, StreamProcesses}
   alias Telelem.Test.Wire.Peer
-  alias Telelem.Wire.{Limits, Upstream}
+  alias Telelem.Wire.{BodyBudget, Limits, Upstream}
 
   @moduletag :tmp_dir
   @t 10_000
@@ -89,6 +89,61 @@ defmodule RouteStore.StoppedClientTest do
     :ssl.close(s.sock)
     :ok = stop_supervised(:listener)
     assert C.stop(g.c) == :ok
+  end
+
+  # `Telelem.Wire.Upstream`, "Collecting". Seen at the body budget, which asks the processes
+  # and gets their answers, so nothing here depends on when a process collects by itself.
+  test "a stream's processes collect after the first output, and again while its client is stopped",
+       ctx do
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
+    :erlang.trace(g.c.bodies, true, [:receive])
+    s = stopped!(g)
+
+    # The attempt asked for the first, for the stall and for the next one, 5 s later.
+    asked =
+      for _ <- 1..3 do
+        assert_receive {:trace, _, :receive, {:"$gen_cast", {:collect, ref, others}}}, @t
+        {ref, others}
+      end
+
+    assert [{_ref, [coordinator]}] = Enum.uniq(asked)
+    assert StreamProcesses.started(coordinator) == Telelem.Handoff
+
+    # The answers of two of them can mix.
+    answers =
+      for _ <- 1..21 do
+        assert_receive {:trace, _, :receive, {:garbage_collect, {:collected, pid}, true}}, @t
+        pid
+      end
+
+    known = [coordinator | Map.values(s.client_tls) ++ Map.values(s.up_tls)]
+    collected = Enum.frequencies(answers)
+    assert Enum.all?(collected, fn {_, times} -> times == 3 end)
+    assert Enum.all?(known, &is_map_key(collected, &1))
+    own = Map.keys(collected) -- known
+
+    assert Enum.sort(Enum.map(own, &StreamProcesses.started/1)) ==
+             [Bandit.DelegatingHandler, Upstream]
+
+    # The share is still the stream's.
+    assert %{shares: 1} = BodyBudget.counts(g.c.bodies)
+    :erlang.trace(g.c.bodies, false, [:receive])
+    :ssl.close(s.sock)
+  end
+
+  test "a stream that is over within half a second asks for no collection", ctx do
+    # All of it at once.
+    answer = [@head <> chunk(event()) <> chunk(finish()) <> @last]
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun), answer)
+    sock = RawClient.connect!(g.port, [g.ca])
+    :erlang.trace(g.c.bodies, true, [:receive])
+    auth = "Bearer " <> @token
+    RawClient.send!(sock, RawClient.post("/v1/chat/completions", auth, body()))
+    assert %{status: 200} = response = RawClient.response!(sock)
+    assert response.body == event() <> finish()
+    refute_receive {:trace, _, :receive, {:"$gen_cast", {:collect, _, _}}}, 1_000
+    :erlang.trace(g.c.bodies, false, [:receive])
+    :ssl.close(sock)
   end
 
   test "control: without the two settings, both checks see it", ctx do
@@ -247,9 +302,9 @@ defmodule RouteStore.StoppedClientTest do
 
   # ── gateway ─────────────────────────────────────────────────────────────
 
-  defp gateway!(%{tmp_dir: dir}, tls) do
+  defp gateway!(%{tmp_dir: dir}, tls, answer \\ [@head, chunk(event()), :hold]) do
     pki = pki()
-    peer = Peer.start(pki, fn {1, 1} -> [@head, chunk(event()), :hold] end)
+    peer = Peer.start(pki, fn {1, 1} -> answer end)
     sb = Path.join(dir, "sbx")
     store_dir = Path.join(sb, "store")
     fx = Path.join(dir, "fx")

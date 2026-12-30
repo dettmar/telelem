@@ -408,6 +408,19 @@ defmodule Telelem.Wire.Upstream do
   until the upstream has the whole request ("An answer that is too early"). After such a
   body the connection is always closed, whatever the end. It may have come from the holder.
 
+  ## Collecting (`BodyBudget.collect/2`)
+
+  With a share, the attempt asks for a collection in the processes that have the share and in
+  the coordinator, which otherwise keep garbage while they wait:
+
+    * **500 ms after the first output** was passed on, once. What is left of the request goes
+      then. A stream that is over by then never pays for it.
+    * **When the client has stalled:** an event has waited for credit for 300 ms without a
+      break. Again every 5 s while that lasts, since the upstream can still deliver. Never
+      more often than that, so a client that is only slow costs little.
+
+  Neither is a limit, and neither ends or releases anything.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -502,6 +515,11 @@ defmodule Telelem.Wire.Upstream do
   # How often an attempt asks whether the request has arrived ("An answer that is too early").
   @look :telelem_wire_look
   @look_ms 20
+  # See "Collecting" in the moduledoc.
+  @collect :telelem_wire_collect
+  @first_collect_ms 500
+  @stall_collect_ms 300
+  @stall_again_ms 5_000
   # The most TLS deliveries asked for at once ("Several deliveries").
   @deliveries 4
 
@@ -859,6 +877,11 @@ defmodule Telelem.Wire.Upstream do
       terminal: nil,
       paused: false,
       starved: false,
+      # See "Collecting". What the one timer is for, :first or :stall, or nil without one;
+      # since when `starved` holds; and when a stall last had a collection.
+      collect: nil,
+      starved_ms: nil,
+      collected_ms: nil,
       stats: %{
         deliveries: 0,
         delivery_bytes: 0,
@@ -1329,6 +1352,10 @@ defmodule Telelem.Wire.Upstream do
         if again?, do: Process.send_after(self(), @look, @look_ms)
         # The wait for a byte goes on.
         loop(%{s | idle_from: idle_from})
+
+      @collect ->
+        # So it does here.
+        loop(%{collect(s) | idle_from: idle_from})
     after
       idle_timeout(s, now, idle_from) ->
         cond do
@@ -1647,6 +1674,7 @@ defmodule Telelem.Wire.Upstream do
         case Handoff.transfer(s.h, bin) do
           :ok ->
             st = s.stats
+            s = if st.events_forwarded == 0, do: collect_in(s, :first, @first_collect_ms), else: s
 
             s = %{
               s
@@ -1671,7 +1699,8 @@ defmodule Telelem.Wire.Upstream do
         if s.starved do
           s
         else
-          %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
+          stats = %{s.stats | credit_waits: s.stats.credit_waits + 1}
+          collect_stalled(%{s | starved: true, starved_ms: now_ms(), stats: stats})
         end
 
       :empty ->
@@ -1680,6 +1709,44 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp forward(s), do: s
+
+  # ── collecting ──────────────────────────────────────────────────────────
+
+  # See "Collecting" in the moduledoc. One timer at a time, which is never cancelled: when it
+  # comes, collect/1 looks at what is true then.
+  defp collect_in(%{share: share, collect: nil} = s, what, ms) when share != nil do
+    Process.send_after(self(), @collect, ms)
+    %{s | collect: what}
+  end
+
+  defp collect_in(s, _what, _ms), do: s
+
+  defp collect_stalled(%{starved: true} = s),
+    do: collect_in(s, :stall, max(stall_due(s) - now_ms(), 0))
+
+  defp collect_stalled(s), do: s
+
+  defp stall_due(%{starved_ms: since, collected_ms: nil}), do: since + @stall_collect_ms
+
+  defp stall_due(%{starved_ms: since, collected_ms: last}),
+    do: max(since + @stall_collect_ms, last + @stall_again_ms)
+
+  defp collect(%{collect: :first} = s) do
+    BodyBudget.collect(s.share, [s.h])
+    collect_stalled(%{s | collect: nil})
+  end
+
+  defp collect(%{collect: :stall} = s) do
+    s = %{s | collect: nil}
+    now = now_ms()
+
+    if s.starved and now >= stall_due(s) do
+      BodyBudget.collect(s.share, [s.h])
+      collect_stalled(%{s | collected_ms: now})
+    else
+      collect_stalled(s)
+    end
+  end
 
   # The bytes of the next downstream write, the number of events in it and the
   # queue without them. Only from what is queued now. It looks before it takes:
