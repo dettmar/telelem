@@ -362,11 +362,18 @@ telelem: stop it with SIGTERM to this process ({g.client.pid}); exit 75 means th
                                self.asha, self.commit], ["NONE"]],
               [conf["Entrypoint"], conf["Cmd"], (conf.get("Healthcheck") or {}).get("Test")])
         self.seen.append(json.dumps(c))
-        # Here without a CPU quota. The VM refuses to start unless it really has what its arguments say.
-        args = Path(f"/proc/{c['State']['Pid']}/cmdline").read_text().split("\0")
+        # By the gateway's own CPUs, which need not be this process's, and the quota of its cgroup, if there is one. The VM refuses
+        # to start unless it really has what its arguments say.
+        pid = c["State"]["Pid"]
+        args = Path(f"/proc/{pid}/cmdline").read_text().split("\0")
+        cpus = len(os.sched_getaffinity(pid))
+        own = re.search(r"^0::(/.*)$", Path(f"/proc/{pid}/cgroup").read_text(), re.M)
+        limit = Path(f"/sys/fs/cgroup{own[1]}/cpu.max") if own else None
+        if limit and limit.exists() and (quota := limit.read_text().split())[0] != "max":
+            cpus = min(cpus, max(int(quota[0]) // int(quota[1]), 1))
         want = min(max(64 * (h["Memory"] // 2**20), 2**14), 2**20)
         check("the VM has a thread for each CPU of the box, and processes by its memory",
-              [str(len(os.sched_getaffinity(0))), str(2 ** (want - 1).bit_length())], [args[args.index(f) + 1] for f in ("-S", "-P")])
+              [str(min(cpus, 1024)), str(2 ** (want - 1).bit_length())], [args[args.index(f) + 1] for f in ("-S", "-P")])
 
     def refusals(self, g):
         """Starts and provisions that must be refused, each on its own copy of the last store."""

@@ -297,13 +297,15 @@ defmodule RouteStore.ArtifactEntryTest do
   end
 
   test "a VM that is started with them has exactly these, and uses as many threads as without" do
-    # This box, whatever it is.
-    {cpus, 0} = System.cmd("nproc", [])
+    # This box, whatever it is, and as in the container none of the caller's settings.
+    {cpus, 0} =
+      System.cmd("nproc", [], env: [{"OMP_NUM_THREADS", nil}, {"OMP_THREAD_LIMIT", nil}])
+
     cpus = String.trim(cpus)
     {s, p} = vm_sizes!([cpus, "/proc/meminfo", "/sys/fs/cgroup", ""])
     assert s <= String.to_integer(cpus)
-    assert [_, online | _] = running([])
-    assert running(~w(+S #{s} +P #{p})) == [s, online, s, online, p]
+    assert [_, online, _, dirty_online, _] = running([])
+    assert running(~w(+S #{s} +P #{p})) == [s, online, s, dirty_online, p]
     # Not this box's own numbers, so that they cannot be Erlang's.
     assert [1, 1, 1, 1, 16_384] == running(~w(+S 1 +P 16384))
   end
@@ -316,7 +318,10 @@ defmodule RouteStore.ArtifactEntryTest do
     code =
       "[io:format(\"~w \", [erlang:system_info(K)]) || K <- [#{Enum.join(keys, ",")}]], halt()."
 
-    {out, 0} = System.cmd("erl", flags ++ ["-noinput", "-eval", code])
+    # `erl` also takes flags from these, which can be set for the tests themselves.
+    env = for v <- ~w(ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS), do: {v, nil}
+    otp = {"ERL_OTP#{System.otp_release()}_FLAGS", nil}
+    {out, 0} = System.cmd("erl", flags ++ ["-noinput", "-eval", code], env: [otp | env])
     out |> String.split() |> Enum.map(&String.to_integer/1)
   end
 
