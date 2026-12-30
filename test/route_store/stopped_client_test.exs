@@ -131,6 +131,91 @@ defmodule RouteStore.StoppedClientTest do
     :ssl.close(s.sock)
   end
 
+  # The client's own process is suspended, so it gives no credit back, and the events are made
+  # to leave exactly one byte of it. Everything has then arrived, and only [DONE] waits.
+  test "an answer of which only [DONE] waits for the client is a stall too, and ends well", ctx do
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
+    :erlang.trace(g.c.bodies, true, [:receive])
+    sock = RawClient.connect!(g.port, [g.ca])
+    auth = "Bearer " <> @token
+    RawClient.send!(sock, RawClient.post("/v1/chat/completions", auth, body()))
+    {:ok, first} = :ssl.recv(sock, 0, @t)
+    assert_receive {:conn, 1, peer}, @t
+    assert_receive {:holding, 1}, @t
+
+    assert [%{holders: holders}] = Map.values(:sys.get_state(g.c.bodies).shares)
+    by_start = Map.new(Map.values(holders), &{StreamProcesses.started(&1), &1})
+    %{Bandit.DelegatingHandler => handler, Upstream => attempt} = by_start
+    mon = Process.monitor(attempt)
+    true = :erlang.suspend_process(handler)
+
+    stop = sse(%{}, "stop")
+    done = "data: [DONE]\n\n"
+    events = fill(settled(attempt).credit - 1 - byte_size(stop)) ++ [stop]
+    Peer.tell(%{1 => peer}, 1, Enum.map(events ++ [done], &chunk/1) ++ [@last])
+    waiting = until_waiting(attempt)
+    assert {waiting.credit, waiting.pending} == {1, 0}
+
+    # One can still be the first output's. The other is the stall's, whichever came first.
+    asked = fn -> assert_receive {:trace, _, :receive, {:"$gen_cast", {:collect, _, _}}}, @t end
+    flush_asked()
+    for _ <- 1..2, do: asked.()
+    refute_received {:DOWN, ^mon, _, _, _}
+
+    true = :erlang.resume_process(handler)
+    response = RawClient.response!(sock, first)
+    assert response.status == 200
+    assert response.body == event() <> Enum.join(events) <> done
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, @t
+    :erlang.trace(g.c.bodies, false, [:receive])
+    :ssl.close(sock)
+  end
+
+  # Events of exactly this many bytes in all, none larger than one write.
+  defp fill(bytes) when bytes > 12_000, do: [filler(8_000) | fill(bytes - 8_000)]
+  defp fill(bytes), do: [filler(bytes)]
+
+  defp filler(size) do
+    text = String.duplicate("w", size - byte_size(sse(%{"content" => ""}, nil)))
+    event = sse(%{"content" => text}, nil)
+    ^size = byte_size(event)
+    event
+  end
+
+  defp flush_asked do
+    receive do
+      {:trace, _, :receive, {:"$gen_cast", {:collect, _, _}}} -> flush_asked()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp probe(attempt) do
+    ref = make_ref()
+    send(attempt, {:telelem_wire_probe, self(), ref})
+    assert_receive {^ref, snapshot}, @t
+    snapshot
+  end
+
+  # Credit that was given before the suspension can still be on its way.
+  defp settled(attempt, last \\ nil) do
+    now = probe(attempt)
+
+    if last && now.credit == last.credit,
+      do: now,
+      else: Process.sleep(50) && settled(attempt, now)
+  end
+
+  defp until_waiting(attempt, tries \\ 500) do
+    now = probe(attempt)
+
+    cond do
+      now.stats.credit_waits > 0 -> now
+      tries == 0 -> flunk("nothing waits for credit: #{inspect(now)}")
+      true -> Process.sleep(10) && until_waiting(attempt, tries - 1)
+    end
+  end
+
   test "a stream that is over within half a second asks for no collection", ctx do
     # All of it at once.
     answer = [@head <> chunk(event()) <> chunk(finish()) <> @last]
