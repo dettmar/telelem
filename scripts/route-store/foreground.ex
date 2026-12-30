@@ -4,7 +4,7 @@
 # artifact VM that artifact_entry.sh starts:
 #
 #   with-route-store-lock /sbx/store -- erl +sbwt none +sbwtdcpu none +sbwtdio none \
-#     -mode embedded -boot_var TELELEM /opt/artifact/rt -boot .../telelem -config .../sys.config \
+#     +S SCHEDULERS +P PROCESSES -mode embedded -boot_var TELELEM /opt/artifact/rt -boot .../telelem -config .../sys.config \
 #     -noinput -s Elixir.RouteStore.Foreground main TENANT ROUTE BOOT_SHA ARTIFACT_SHA COMMIT \
 #     [MAX_STREAMS]
 #
@@ -23,7 +23,8 @@
 # opened the store directory itself, before the VM:
 #   1. closed args (tenant, route, boot-manifest digest, artifact digest, commit,
 #      and, only if the operator gave one, the number of streams)                  -> 2
-#   2. exact beam.smp argv (/proc/self/cmdline) and PID 1                          -> 6
+#   2. exact beam.smp argv (/proc/self/cmdline) and PID 1; the numbers of +S and +P are
+#      those that this VM has (vm_sizes/1)                                         -> 6
 #   3. G1: Telelem.Serve.RuntimeGate against the artifact's .rel                   -> 6
 #   4. artifact corroboration: manifest digest, every manifested byte, PROVENANCE
 #      commit, code path and loaded code from the artifact. Corroboration only:
@@ -1477,8 +1478,9 @@ defmodule RouteStore.Foreground do
   # erl command produces on the approved image: erl's prefix as telelem_rt_probe
   # observed it for the same image, erl inserting -noshell before -noinput, and the
   # -s arguments in order. erl moves the emulator flags (+sbwt ...) in front of the
-  # first "--" and writes their "+" as "-".
-  def expected_argv(%{} = o) do
+  # first "--" and writes their "+" as "-". `vm` has the two numbers that depend on the box
+  # (vm_sizes/1).
+  def expected_argv(%{} = o, %{schedulers: schedulers, processes: processes}) do
     bindir = "#{@otp_root}/erts-#{@erts}/bin"
 
     [
@@ -1489,6 +1491,10 @@ defmodule RouteStore.Foreground do
       "none",
       "-sbwtdio",
       "none",
+      "-S",
+      "#{schedulers}",
+      "-P",
+      "#{processes}",
       "--",
       "-root",
       @otp_root,
@@ -1521,6 +1527,12 @@ defmodule RouteStore.Foreground do
       o.commit
     ] ++ if(o.max_streams, do: ["#{o.max_streams}"], else: []) ++ ["--", ""]
   end
+
+  @doc false
+  # What this VM really has of the two sizes that artifact_entry.sh gave it. So the argv
+  # check also shows that they are in effect.
+  def vm_sizes(system_info),
+    do: %{schedulers: system_info.(:schedulers), processes: system_info.(:process_limit)}
 
   @doc false
   # The {name, vsn} list of a consulted .rel file, or :invalid.
@@ -1622,8 +1634,9 @@ defmodule RouteStore.Foreground do
   defp argv_ok?(nil), do: false
 
   defp argv_ok?(opts) do
-    with {:ok, bin} <- File.read("/proc/self/cmdline") do
-      :binary.split(bin, <<0>>, [:global]) == expected_argv(opts) and
+    with {:ok, bin} <- File.read("/proc/self/cmdline"),
+         vm = vm_sizes(&:erlang.system_info/1) do
+      :binary.split(bin, <<0>>, [:global]) == expected_argv(opts, vm) and
         :os.getpid() == ~c"1" and List.to_string(:code.root_dir()) == @otp_root and
         List.to_string(:erlang.system_info(:version)) == @erts and
         :init.get_plain_arguments() == []

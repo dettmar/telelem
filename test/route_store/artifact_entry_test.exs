@@ -1,11 +1,14 @@
 defmodule RouteStore.ArtifactEntryTest do
   # The pre-BEAM checks of the compiled-artifact entry (boot_mounts.sh rs_env_exact,
-  # rs_artifact, rs_stdout_sink and rs_stderr_sink, used by
+  # rs_artifact, rs_vm_sizes, rs_stdout_sink and rs_stderr_sink, used by
   # scripts/route-store/artifact_entry.sh), run with the image's /bin/sh on synthetic
   # inputs. Ordinary inputs only: a well-formed artifact layout, wrong independently
   # supplied pins and missing or extra entries. No artifact is built or booted, and nothing
   # here runs artifact_entry.sh itself.
   use ExUnit.Case, async: true
+
+  alias Telelem.Serve.Sizing
+  alias Telelem.Test.Serve.Box
 
   @moduletag :tmp_dir
 
@@ -167,6 +170,7 @@ defmodule RouteStore.ArtifactEntryTest do
              exec <>
                """
                  /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \\
+                 +S "$RS_VM_SCHEDULERS" +P "$RS_VM_PROCESSES" \\
                  -mode embedded -boot_var TELELEM "$A/rt" -noinput \\
                  -boot "$R/telelem" -config "$R/sys.config" \\
                  -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit" ${max_streams:+"$max_streams"}
@@ -216,6 +220,104 @@ defmodule RouteStore.ArtifactEntryTest do
 
       assert now == to_string(want)
     end
+  end
+
+  ## rs_vm_sizes
+
+  @mib 1_048_576
+
+  # {schedulers, processes} or :unknown for a made-up box. `max` and `quota` are the contents of
+  # the cgroup's two files, nil for a file that is not there.
+  defp vm_sizes(d, box) do
+    box = Map.merge(%{cpus: "32", total: "134217728", max: nil, quota: nil, streams: ""}, box)
+    dir = Path.join(d, "box-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    meminfo = Path.join(dir, "meminfo")
+    File.write!(meminfo, "MemTotal:       #{box.total} kB\nMemFree:        1 kB\n")
+
+    for {name, text} <- [{"memory.max", box.max}, {"cpu.max", box.quota}],
+        text != nil,
+        do: File.write!(Path.join(dir, name), text <> "\n")
+
+    vm_sizes!([box.cpus, meminfo, dir, box.streams])
+  end
+
+  defp vm_sizes!(args) do
+    script =
+      ~S(. "$1"; shift; rs_vm_sizes "$@" || exit 1; echo "$RS_VM_SCHEDULERS $RS_VM_PROCESSES")
+
+    case System.cmd("/bin/sh", ["-euc", script, "sh", @boot_mounts_sh | args]) do
+      {out, 0} -> out |> String.split() |> Enum.map(&String.to_integer/1) |> List.to_tuple()
+      {"", 1} -> :unknown
+    end
+  end
+
+  test "rs_vm_sizes: the threads follow the CPUs and the quota, the processes the memory",
+       %{tmp_dir: d} do
+    mib = &to_string(&1 * @mib)
+
+    for {box, want} <- [
+          {%{}, {32, 1_048_576}},
+          {%{max: "max", quota: "max 100000"}, {32, 1_048_576}},
+          {%{max: mib.(512), quota: "200000 100000"}, {2, 32_768}},
+          # As Erlang counts it: whole CPUs, and at least one.
+          {%{max: mib.(256), quota: "290000 100000"}, {2, 16_384}},
+          {%{max: mib.(1), quota: "50000 100000"}, {1, 16_384}},
+          # A CPU set that is smaller than the quota, and a machine smaller than the limit.
+          {%{cpus: "4", quota: "800000 100000"}, {4, 1_048_576}},
+          {%{total: "1048576", max: mib.(8_192)}, {32, 65_536}},
+          # Just above a power of two.
+          {%{max: mib.(1_025)}, {32, 131_072}},
+          # An operator's own number of streams takes more, never less.
+          {%{max: mib.(512), streams: "1000"}, {32, 65_536}},
+          {%{max: mib.(512), streams: "1"}, {32, 32_768}},
+          {%{max: mib.(512), streams: "99999"}, {32, 1_048_576}},
+          {%{cpus: "4096"}, {1_024, 1_048_576}},
+          # What cannot be read gives larger tables, not a guess.
+          {%{max: "", quota: ""}, {32, 1_048_576}},
+          {%{max: "x", quota: "x y"}, {32, 1_048_576}},
+          {%{cpus: ""}, :unknown},
+          {%{cpus: "0"}, :unknown},
+          {%{total: "x"}, :unknown}
+        ],
+        do: assert({box, vm_sizes(d, box)} == {box, want})
+
+    assert vm_sizes!(["2", Path.join(d, "absent"), d, ""]) == :unknown
+  end
+
+  # A stream has 11 processes, and with its idle and kept connections fewer than 20.
+  test "rs_vm_sizes: whatever the box, at least 40 processes for each slot", %{tmp_dir: d} do
+    for mib <- [256, 300, 512, 1_000, 4_096, 65_536, 262_144], streams <- [nil, 1, 500, 19_000] do
+      box = Box.box(memory: mib * @mib)
+      {:ok, limits} = Sizing.derive(box, streams)
+      made = %{max: to_string(mib * @mib), total: "536870912", streams: to_string(streams)}
+      {_, processes} = vm_sizes(d, made)
+      assert processes >= 40 * limits.slots, inspect({mib, streams, limits.slots})
+    end
+  end
+
+  test "a VM that is started with them has exactly these, and uses as many threads as without" do
+    # This box, whatever it is.
+    {cpus, 0} = System.cmd("nproc", [])
+    cpus = String.trim(cpus)
+    {s, p} = vm_sizes!([cpus, "/proc/meminfo", "/sys/fs/cgroup", ""])
+    assert s <= String.to_integer(cpus)
+    assert [_, online | _] = running([])
+    assert running(~w(+S #{s} +P #{p})) == [s, online, s, online, p]
+    # Not this box's own numbers, so that they cannot be Erlang's.
+    assert [1, 1, 1, 1, 16_384] == running(~w(+S 1 +P 16384))
+  end
+
+  # What a VM with these flags reports of itself.
+  defp running(flags) do
+    keys =
+      ~w(schedulers schedulers_online dirty_cpu_schedulers dirty_cpu_schedulers_online process_limit)
+
+    code =
+      "[io:format(\"~w \", [erlang:system_info(K)]) || K <- [#{Enum.join(keys, ",")}]], halt()."
+
+    {out, 0} = System.cmd("erl", flags ++ ["-noinput", "-eval", code])
+    out |> String.split() |> Enum.map(&String.to_integer/1)
   end
 
   # The entry's own refusal function, taken from artifact_entry.sh.
