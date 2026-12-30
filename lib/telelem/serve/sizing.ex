@@ -61,15 +61,20 @@ defmodule Telelem.Serve.Sizing do
 
   ## Where the figures come from
 
-  Measured on 29 December 2026 in the container's own cgroup: 128 streams, five starts for
-  each figure, with the TLS and send buffer settings that ship (`Telelem.Wire.Limits`).
+  Measured in December 2026 in the container's own cgroup, five starts for each figure, with
+  the TLS and send buffer settings that ship (`Telelem.Wire.Limits`).
 
-    * **`stream_bytes/0`, 1,664 KiB.** The worst case that was measured is a client that has
-      stopped reading, with events of 16 KB: 1,415 KiB for each stream on average, kernel
-      socket buffers included, and up to 1,550 at the end of the 99 % interval. With events
-      of 4 KB it is 1,159. An idle client connection takes up to 76 KiB, and there can be
-      one for each slot. Together 1,626, rounded up to the next 64. A stream whose client
-      reads takes about 0.65 MiB, so this is what makes a stopped one safe.
+    * **`stream_bytes/0`, 2,112 KiB.** The worst case that was measured is a client that has
+      stopped reading, with events of 60 KB, near the largest that are accepted (64 KiB).
+      All clients stopped at once, in containers of 256 MiB, 512 MiB and 1 GiB with 10, 144
+      and 412 streams: 1,944 KiB for each stream, kernel socket buffers included, and no
+      more for each in a larger container. From ten starts, those with 144 and 412 streams,
+      the 99 % interval ends at 2,009. Two things that this load did not have come on top:
+      an idle client connection, up to 76 KiB, of which there can be one for each slot, and
+      the receipt events that are kept, about 19 KiB for each slot. Together 2,104, rounded
+      up to the next 64. With events of 16 KB it is 1,415 on average, with 4 KB 1,159. A
+      stream whose client reads takes about 0.65 MiB, so this is what makes a stopped one
+      safe.
     * **The body.** Each of those requests had a body of about 18 KB, which is therefore in
       the figure. A larger one costs 4.5 bytes for each byte above 16 KiB
       (`Telelem.Wire.BodyBudget.body_cost/1`): 4.17 was measured with bodies of 1 to 297 KB,
@@ -78,17 +83,16 @@ defmodule Telelem.Serve.Sizing do
       with 25 of the JIT and 4 of the kernel in it. When the limits are read it is at least
       10 to 15 more, what the start itself left. So the 32 are added to the private memory alone.
 
-  **The 15 % that are left** are for what was not measured: events larger than 16 KB, long
-  routes, a stopped client together with a large body, a second attempt while the first
-  connection is still closing, and memory that the VM returns late. A long route has the same
-  buffers and the same 30 s for a write to a stopped client, so it gets the same figure; what
-  hours of streaming do to the VM's memory is not known.
+  **The 15 % that are left** are for what these figures do not have: hours of streaming, whose
+  effect on the VM's memory is not known, memory that the VM returns late, and several of the
+  worst cases together. A full load with the limits that follow from 2,112 KiB is not
+  measured yet.
   """
 
   alias Telelem.Wire.BodyBudget
 
   @mib 1_048_576
-  @stream 1_664 * 1_024
+  @stream 2_112 * 1_024
   @usable_percent 85
   @base_extra 32 * @mib
   @base_min 200 * @mib

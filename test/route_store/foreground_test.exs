@@ -338,7 +338,7 @@ defmodule RouteStore.ForegroundTest do
     few = Box.box(open_files: 64)
 
     for {box, code, needs, n} <- [
-          {small, "memory_too_small", :needs_mib, 251},
+          {small, "memory_too_small", :needs_mib, 255},
           {few, "open_files_too_few", :needs_open_files, 172}
         ],
         version <- [& &1, &v2/1] do
@@ -353,7 +353,7 @@ defmodule RouteStore.ForegroundTest do
     end
 
     # That much is.
-    assert {:ok, _} = Sizing.derive(Box.box(memory: 251 * 1_048_576))
+    assert {:ok, _} = Sizing.derive(Box.box(memory: 255 * 1_048_576))
     assert {:ok, _} = Sizing.derive(Box.box(open_files: 172))
   end
 
