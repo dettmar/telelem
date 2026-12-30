@@ -20,11 +20,12 @@ defmodule Telelem.Serve.SizingTest do
 
   test "the table in the documentation of what common boxes get" do
     for {mib, files, slots, set_by, large_mib, max_body} <- [
-          {256, 65_536, 10, :memory, 1, 2_066_932},
-          {512, 65_536, 144, :memory, 26, 16 * @mib},
-          {1_024, 65_536, 412, :memory, 74, 16 * @mib},
-          {2_048, 65_536, 948, :memory, 171, 16 * @mib},
-          {6_144, 65_536, 3_090, :memory, 558, 16 * @mib},
+          {256, 65_536, 8, :memory, 1, 2_066_932},
+          {512, 65_536, 114, :memory, 26, 16 * @mib},
+          {1_024, 65_536, 325, :memory, 74, 16 * @mib},
+          {2_048, 65_536, 747, :memory, 171, 16 * @mib},
+          {4_096, 65_536, 1_591, :memory, 364, 16 * @mib},
+          {6_144, 65_536, 2_435, :memory, 558, 16 * @mib},
           {65_536, 65_536, 20_124, :open_files, 6_167, 16 * @mib},
           # Docker's usual soft limit, if nobody raises it.
           {6_144, 1_024, 274, :open_files, 558, 16 * @mib}
@@ -119,13 +120,13 @@ defmodule Telelem.Serve.SizingTest do
              "in_use_kib" => 0,
              "base_kib" => 204_800,
              "requests_kib" => 240_844,
-             "stream_kib" => 1_664,
+             "stream_kib" => 2_112,
              "cpus" => 1,
              "open_files" => 65_536,
-             "slots" => 144,
+             "slots" => 114,
              "slots_set_by" => "memory",
-             "connections" => 352,
-             "kept_upstream" => 36,
+             "connections" => 292,
+             "kept_upstream" => 28,
              "large_bodies_kib" => 26_776,
              "max_body_bytes" => 16_777_216
            }
@@ -135,8 +136,8 @@ defmodule Telelem.Serve.SizingTest do
   end
 
   test "a little used by others shows as such, apart from the limit, and can cost a slot" do
-    # As in a real container of 512 MiB: 8 KiB. Then the last of the 144 slots' spare memory.
-    for {others, slots} <- [{0, 144}, {8, 144}, {1_440, 144}, {1_452, 143}, {4_096, 142}] do
+    # As in a real container of 512 MiB: 8 KiB. Then the last of the 114 slots' spare memory.
+    for {others, slots} <- [{0, 114}, {8, 114}, {88, 114}, {92, 113}, {4_096, 112}] do
       box = Box.box(memory: (524_288 - others) * @kib, others: others * @kib)
       {:ok, s} = Sizing.derive(box)
       map = Sizing.to_map(s)
@@ -280,13 +281,13 @@ defmodule Telelem.Serve.SizingTest do
     files = Map.merge(v2(@top, shared), %{"/proc/self/smaps_rollup" => @rollup})
     {:ok, box} = read(files)
     assert {:error, :memory_too_small, needed} = Sizing.derive(box)
-    assert_in_delta needed / @mib, 300 + 250.6, 0.1
+    assert_in_delta needed / @mib, 300 + 254.7, 0.1
     {:ok, box} = files |> Map.put(@top <> "memory.max", "#{needed}\n") |> read()
     assert {:ok, %{slots: 8}} = Sizing.derive(box)
 
     # With twice the limit: 85 % of 724 MiB less 200, and not of 1,024.
     {:ok, box} = read(Map.merge(files, v2(@top, max: 1_024, used: 300 + @own)))
-    assert {:ok, %{slots: 255, others: others}} = Sizing.derive(box)
+    assert {:ok, %{slots: 201, others: others}} = Sizing.derive(box)
     assert others == 300 * @mib
 
     # Others can have more than all of it (memory.high does not stop them).
