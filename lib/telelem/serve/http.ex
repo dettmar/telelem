@@ -19,6 +19,10 @@ defmodule Telelem.Serve.HTTP.Opts do
   known. `bodies` is the `Primary.Config`'s `Telelem.Wire.BodyBudget`, or `nil`, which only
   tests have: then no request's memory is counted.
 
+  `at_limit` is `nil` (the default) or, when given at `init/1`, the
+  `Telelem.Serve.AtLimit` in which requests are counted that are refused because the
+  gateway is full.
+
   `receipts` is `nil` (the default: no receipt read) or, when opted in at
   `init/1`, `%{prefix: prefix, store: pid}` with the exact `store` pid of
   the `Primary.Config`, confirmed once by `Producer.binding/2`.
@@ -35,7 +39,8 @@ defmodule Telelem.Serve.HTTP.Opts do
   """
   @enforce_keys [:primary, :path, :requester, :max_body]
   @derive {Inspect, only: [:path]}
-  defstruct @enforce_keys ++ [bodies: nil, receipts: nil, ops: nil, mcp: nil, ui: nil]
+  defstruct @enforce_keys ++
+              [bodies: nil, at_limit: nil, receipts: nil, ops: nil, mcp: nil, ui: nil]
 
   @type t :: %__MODULE__{
           primary: Telelem.Serve.Primary.Config.t(),
@@ -43,6 +48,7 @@ defmodule Telelem.Serve.HTTP.Opts do
           requester: keyword(),
           max_body: pos_integer(),
           bodies: nil | pid(),
+          at_limit: nil | Telelem.Serve.AtLimit.t(),
           receipts: nil | %{prefix: String.t(), store: pid()},
           ops: nil | String.t(),
           mcp: nil | String.t(),
@@ -358,6 +364,11 @@ defmodule Telelem.Serve.HTTP do
   on a connection that is kept, the connection lets go of the share before the last chunk
   is written; every other ending closes the connection, and that returns it.
 
+  **Full.** With `at_limit` in the options, each request that is refused for want of room is
+  counted there (`Telelem.Serve.AtLimit`), by the limit that it met: here before its body,
+  or at admission, which finds no free slot. Not one that gets another answer than that 503,
+  as when the backup finds no slot after a first attempt whose error the client gets.
+
   Without a budget in the config, a large body (`BodyBudget.large?/1`, above 1 MiB) is
   refused in the same way, and any other is read without a share. The ordinary composition
   always has one. After a large body the client's connection is closed, also after a
@@ -532,10 +543,11 @@ defmodule Telelem.Serve.HTTP do
   alias Telelem.Receipts.{Event, Producer, Receipt, Store}
   alias Telelem.Sandbox.{Id, Principal}
   alias Telelem.Serve.HTTP.{Aborted, Opts, Writer}
-  alias Telelem.Serve.{Ingress, Primary, Requester}
+  alias Telelem.Serve.{AtLimit, Ingress, Primary, Requester}
   alias Telelem.Wire.BodyBudget
 
   @sentinel {:plug_conn, :sent}
+  @init_keys [:primary, :path, :requester, :at_limit, :receipts, :ops, :mcp, :ui]
   @requester_opt_keys [:controller, :observer, :stream_grace_ms, :observe_ms]
   @max_length_digits 16
 
@@ -683,7 +695,7 @@ defmodule Telelem.Serve.HTTP do
   @impl Plug
   def init(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:primary, :path, :requester, :receipts, :ops, :mcp, :ui],
+         [] <- Keyword.keys(opts) -- @init_keys,
          true <- length(Enum.uniq(Keyword.keys(opts))) == length(opts),
          %Primary.Config{ingress: %Ingress.Config{max_body_bytes: max}} = cfg
          when is_integer(max) and max > 0 <- Keyword.get(opts, :primary),
@@ -691,6 +703,8 @@ defmodule Telelem.Serve.HTTP do
          true <- normalized_path?(path),
          req = Keyword.get(opts, :requester, []),
          true <- requester_opts?(req),
+         at_limit = Keyword.get(opts, :at_limit),
+         true <- at_limit == nil or AtLimit.counts?(at_limit),
          {:ok, receipts} <- receipts_opt(opts, cfg, path),
          taken = if(receipts, do: [path, receipts.prefix], else: [path]),
          {:ok, ops} <- path_opt(opts, :ops, taken),
@@ -703,6 +717,7 @@ defmodule Telelem.Serve.HTTP do
         requester: req,
         max_body: max(max, cfg.ingress.long_body_bytes || max),
         bodies: cfg.bodies,
+        at_limit: at_limit,
         receipts: receipts,
         ops: ops,
         mcp: mcp,
@@ -1149,7 +1164,7 @@ defmodule Telelem.Serve.HTTP do
       try do
         result =
           contained(fn ->
-            reader = {n, reader(key, n, opts.bodies)}
+            reader = {n, reader(key, n, opts)}
             runner.(opts.primary, auth, reader, {Writer, key}, opts.requester)
           end)
 
@@ -1158,8 +1173,17 @@ defmodule Telelem.Serve.HTTP do
         Process.delete(key)
       end
 
+    _ = count_no_slot(result, opts.at_limit)
     finish(result, slot)
   end
+
+  # Admission refuses a request only for want of a slot, since units have no limit here. An
+  # answer about an attempt that had failed before is not that 503 (`code/2`).
+  defp count_no_slot({:returned, {:no_write, {:outcome, {_, :admission_refused}}, ev, _}}, counts)
+       when not is_map_key(ev, :upstream) or :erlang.map_get(:upstream, ev) == :not_observed,
+       do: AtLimit.count(counts, :slots)
+
+  defp count_no_slot(_result, _counts), do: :ok
 
   defp finish(_result, slot) when not is_map(slot), do: abort!()
 
@@ -1286,10 +1310,10 @@ defmodule Telelem.Serve.HTTP do
 
   # ── Body reader ─────────────────────────────────────────────────────────
 
-  defp reader(key, n, bodies),
-    do: fn max, remaining -> read(key, n, bodies, max, remaining) end
+  defp reader(key, n, opts),
+    do: fn max, remaining -> read(key, n, opts, max, remaining) end
 
-  defp read(key, n, bodies, max, remaining) do
+  defp read(key, n, %Opts{bodies: bodies} = opts, max, remaining) do
     case Process.get(key) do
       %{read: :not_called} = slot ->
         slot = %{slot | read: :called}
@@ -1299,7 +1323,7 @@ defmodule Telelem.Serve.HTTP do
           not (is_integer(max) and n <= max) -> read_failed(key, slot, :too_large)
           not (is_integer(remaining) and remaining > 0) -> read_failed(key, slot, :unavailable)
           bodies == nil and not BodyBudget.large?(n) -> read_once(key, slot, n, remaining)
-          true -> read_with_share(key, slot, n, bodies, remaining)
+          true -> read_with_share(key, slot, n, opts, remaining)
         end
 
       _ ->
@@ -1308,10 +1332,17 @@ defmodule Telelem.Serve.HTTP do
   end
 
   # Nothing of the body is read without a share.
-  defp read_with_share(key, slot, n, bodies, remaining) do
-    case BodyBudget.take(bodies, n, client_socket(slot.conn)) do
-      {:ok, share} -> read_once(key, %{slot | share: share}, n, remaining)
-      _ -> read_failed(key, slot, :no_room)
+  defp read_with_share(key, slot, n, opts, remaining) do
+    case BodyBudget.take(opts.bodies, n, client_socket(slot.conn)) do
+      {:ok, share} ->
+        read_once(key, %{slot | share: share}, n, remaining)
+
+      {:full, limit} ->
+        AtLimit.count(opts.at_limit, limit)
+        read_failed(key, slot, :no_room)
+
+      :error ->
+        read_failed(key, slot, :no_room)
     end
   end
 

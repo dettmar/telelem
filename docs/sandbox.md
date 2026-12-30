@@ -63,7 +63,9 @@ The first run creates `$DIR`, whose parent must be a directory that only you can
 
 **For answers that take longer than 5 seconds,** add `--deadline-ms N` to that first `up`, with `N` up to 3900000 (65 minutes). It is the most time that one request may take. It cannot be changed later: `up` refuses the option for an existing `--dir`, so choose a new one for another deadline. Above 60000 the route is a *long route*: the upstream may take 10 minutes to the first output and 5 minutes between two outputs, and new requests never move to the other lane because of earlier failures. Only a long route takes request bodies above 1 MiB, up to 16 MiB. `docs/m2a-contracts.md` §2, "Time limits" and "Memory for each request", has every limit.
 
-**To choose how much of the machine it may use,** add `--memory 512m` (whole MiB or GiB, as `512m` or `4g`) and `--cpus 0.5` to any `up`. They limit the container of that run. Without `--memory` it gets what the machine has available at that moment, so give one if other programs need memory later. How many streams the gateway serves at once follows from the memory: up to 8 with `256m`, the least with which it starts, 114 with `512m`, 325 with `1g`. If the machine has less available than you give, it follows from that instead. One more gets a 503 at once, and the client can try again. `jq 'select(.event == "ready").limits' "$LOG"` shows all limits and what set them. With too little memory the gateway does not start, and the `error` event says in `needs_mib` how much would do (`docs/m2a-contracts.md` §2, "Limits from the machine").
+**To choose how much of the machine it may use,** add `--memory 512m` (whole MiB or GiB, as `512m` or `4g`) and `--cpus 0.5` to any `up`. They limit the container of that run. Without `--memory` it gets what the machine has available at that moment, so give one if other programs need memory later. How many streams the gateway serves at once follows from the memory: up to 8 with `256m`, the least with which it starts, 114 with `512m`, 325 with `1g`. If the machine has less available than you give, it follows from that instead. One more gets a 503 at once, and the client can try again. `jq -c 'select(.event == "at_limit")' "$LOG"` shows how many were refused and by which limit; keep reading the output of `up` while it runs, or send it to a file as here. `jq 'select(.event == "ready").limits' "$LOG"` shows all limits and what set them. With too little memory the gateway does not start, and the `error` event says in `needs_mib` how much would do (`docs/m2a-contracts.md` §2, "Limits from the machine").
+
+**To set the number of streams yourself,** add `--max-streams N` to any `up`. It holds for that run only, and nothing sets it for you. A lower number leaves more memory for each stream and for large bodies. With a higher one, **clients that stop reading can make the gateway run out of memory, which kills it.**
 
 ## 3. Use it
 
@@ -287,10 +289,10 @@ Close the browser before you stop the gateway.
 Finish every client first: a request that is still running after one second turns an orderly stop into exit 1, and so can a client that has connected and not yet sent a request. A connection that is only kept open after a complete answer is closed at once.
 
 ```sh
-kill -TERM "$UP"; wait "$UP"; echo "exit $?"; tail -n 1 "$LOG"
+kill -TERM "$UP"; wait "$UP"; echo "exit $?"; jq -c 'select(.event == "stopped")' "$LOG"
 ```
 
-An orderly stop is exit 0 and a last line with `"event":"stopped"` and `"store":"closed"`. Ctrl-C (SIGINT) promises nothing.
+An orderly stop is exit 0 and a line with `"event":"stopped"` and `"store":"closed"`. That is the last lifecycle event, but an `at_limit` line that was already waiting for a slow reader may follow it, so do not look for it by its place. Ctrl-C (SIGINT) promises nothing.
 
 To start again, repeat step 2 with a new `LOG`. The route and keys stay as they were; the certificates, port, container and `RUN` are new. Compare the route that both runs reported:
 

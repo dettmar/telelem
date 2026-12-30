@@ -117,7 +117,7 @@ defmodule RouteStore.RequestLimitsTest do
   alias Telelem.Receipts.Store
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.HTTP
+  alias Telelem.Serve.{AtLimit, HTTP}
   alias Telelem.Test.Serve.Box
 
   @moduletag :tmp_dir
@@ -147,6 +147,7 @@ defmodule RouteStore.RequestLimitsTest do
 
     assert {503, _} = await(chat(c, "now 129"))
     assert snapshot(c) == snap
+    assert %{refused: %{slots: 1, memory: 0, large_bodies: 0}} = AtLimit.take(c.http.at_limit)
 
     # Ended in the opposite order.
     for label <- Enum.reverse(labels), do: send(upstreams[label], :finish)

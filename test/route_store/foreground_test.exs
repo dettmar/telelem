@@ -18,7 +18,14 @@ defmodule RouteStore.ForegroundTest do
   @b String.duplicate("b", 64)
   @a String.duplicate("a", 64)
   @c String.duplicate("c", 40)
-  @opts %{tenant: "local", route: "chat", boot_sha256: @b, artifact_sha256: @a, commit: @c}
+  @opts %{
+    tenant: "local",
+    route: "chat",
+    boot_sha256: @b,
+    artifact_sha256: @a,
+    commit: @c,
+    max_streams: nil
+  }
   @lock %{fd: 9, dev: 2049, ino: 42}
   @summary %{manifest_sha256: @b, tenant_id: "local"}
   # Synthetic stand-in for BootCheck.inputs_with_auth/1's material: not a key, only
@@ -1338,7 +1345,8 @@ defmodule RouteStore.ForegroundTest do
     assert real_io =~ "\n      gate: gate,\n"
 
     assert real_io =~ "\n      rehearsal_bind: &rehearsal_bind(&1, &2, &3, admission, gate),\n"
-    assert real_io =~ "\n      limits: &limits_of_this_box/0,\n"
+    # The operator's number of streams, if there is one, goes there and nowhere else.
+    assert real_io =~ "\n      limits: fn -> limits_of_this_box(opts.max_streams) end,\n"
 
     assert real_io =~ "\n      open_serving: fn -> Admission.open(admission) end,\n"
     assert real_io =~ "\n      close_serving: fn -> Admission.close(admission) end,\n"
@@ -1766,6 +1774,14 @@ defmodule RouteStore.ForegroundTest do
     end
   end
 
+  test "the longest stop, the last event included, stays under the 10 s that docker gives it" do
+    # The listener and its holder, the composition with its two optional parts, the store.
+    listener = 1_000 + 250
+    composition = 3 * Composition.stop_timeout_ms() + 2 * 250
+    all = listener + composition + F.store_stop_timeout_ms() + F.last_event_ms()
+    assert all == 9_950
+  end
+
   test "store_stop/1: a fixed 5000 ms bound; a non-pid or a dead pid is :error" do
     assert F.store_stop_timeout_ms() == 5_000
     assert F.store_stop(:telelem_route_store) == :error
@@ -1778,14 +1794,21 @@ defmodule RouteStore.ForegroundTest do
     refute_received _
   end
 
-  test "parse_args: exactly five atoms with closed formats" do
+  test "parse_args: exactly five atoms with closed formats, and a sixth only as a number of streams" do
     good = [:local, :chat, String.to_atom(@b), String.to_atom(@a), String.to_atom(@c)]
     assert F.parse_args(good) == {:ok, @opts}
+
+    for {n, atom} <- [{1, :"1"}, {40, :"40"}, {99_999, :"99999"}],
+        do: assert(F.parse_args(good ++ [atom]) == {:ok, %{@opts | max_streams: n}})
+
+    for bad <- [:"0", :"01", :"-1", :"+1", :"1.0", :"100000", :"1\n", :"", "1", 1, nil],
+        do: assert(F.parse_args(good ++ [bad]) == :error, inspect(bad))
 
     for bad <- [
           [],
           Enum.take(good, 4),
           good ++ [:x],
+          good ++ [:"1", :"1"],
           List.replace_at(good, 0, :"bad id"),
           List.replace_at(good, 1, String.to_atom(String.duplicate("r", 65))),
           List.replace_at(good, 2, String.to_atom(String.duplicate("B", 64))),
@@ -1806,6 +1829,9 @@ defmodule RouteStore.ForegroundTest do
              ["#{bin}/beam.smp"] ++ ~w(-sbwt none -sbwtdcpu none -sbwtdio none) ++ ["--"]
 
     assert Enum.take(argv, -2) == ["--", ""]
+
+    # With an operator's number of streams: the same, and that directly after the commit.
+    assert F.expected_argv(%{@opts | max_streams: 40}) == List.insert_at(argv, -3, "40")
 
     tail = Enum.drop(argv, 18) |> Enum.drop(-2)
 

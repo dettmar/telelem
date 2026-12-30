@@ -25,9 +25,10 @@ defmodule RouteStore.LargeBodiesTest do
 
   alias RouteStore.Foreground.Composition, as: C
   alias Telelem.Ops.FileStore
+  alias Telelem.Receipts.Store
   alias Telelem.Route.Revision
   alias Telelem.Sandbox.Bootstrap
-  alias Telelem.Serve.{HTTP, ListenerSpec, Sizing}
+  alias Telelem.Serve.{AtLimit, HTTP, ListenerSpec, Sizing}
   alias Telelem.Test.Serve.{Box, RawClient}
   alias Telelem.Test.Wire.Peer
   alias Telelem.Wire.BodyBudget
@@ -261,6 +262,7 @@ defmodule RouteStore.LargeBodiesTest do
     # Nothing was sent, so the client may try again.
     assert RawClient.values(r, "x-should-retry") == []
     assert taken(g) == 3 * @mib
+    assert %{refused: %{large_bodies: 1, memory: 0, slots: 0}} = refused(g)
 
     # Exactly the rest still fits, and small ones need none of it.
     assert %{status: 200} = parsed(chat!(g, body(2 * @mib)))
@@ -780,6 +782,7 @@ defmodule RouteStore.LargeBodiesTest do
 
     assert length(arrivals()) == 8
     assert BodyBudget.counts(g.c.bodies).used == used
+    assert %{refused: %{memory: 3, large_bodies: 0, slots: 0}} = refused(g)
 
     # A body above 16 KiB needs more than the one share that is free now.
     [{sock, n} | others] = held
@@ -792,7 +795,84 @@ defmodule RouteStore.LargeBodiesTest do
     for {sock, n} <- [last | others], do: finish!(sock, n)
     once!()
     empty!(g)
+    assert %{refused: %{memory: 2}, refused_total: %{memory: 5}} = refused(g)
     stopped!(g)
+  end
+
+  test "a flood of refusals leaves its number and nothing else: no receipt, no share, no memory",
+       ctx do
+    g = gateway!(ctx, box: Box.small(8))
+    script(g, [@head, chunk(event("one")), :hold])
+    held = for _ <- 1..8, do: held!(g, body(100))
+    # Ingress, dispatch and commit of each.
+    until!(fn -> match?(%{pending: 0, retained: 24}, Store.stats(g.c.receipts)) end)
+    before = {Store.stats(g.c.receipts), BodyBudget.counts(g.c.bodies)}
+
+    flood!(g, 50)
+    memory = collected(g.c.bodies)
+    flood!(g, 200)
+    # A collected heap can differ a little from one time to the next.
+    assert collected(g.c.bodies) <= 2 * memory
+
+    assert {Store.stats(g.c.receipts), BodyBudget.counts(g.c.bodies)} == before
+    assert %{refused: %{memory: 250, large_bodies: 0, slots: 0}} = refused(g)
+    for {sock, n} <- held, do: finish!(sock, n)
+    empty!(g)
+    assert refused(g) == nil
+    stopped!(g)
+  end
+
+  test "an operator's own number of streams, below what has room: the next is refused before its body, as `slots`",
+       ctx do
+    {:ok, box} = Sizing.derive(Box.box(), 2)
+    g = gateway!(ctx, box: box)
+    script(g, [@head, chunk(event("one")), :hold])
+    held = for _ <- 1..2, do: held!(g, body(100))
+    until!(fn -> match?(%{pending: 0, retained: 6}, Store.stats(g.c.receipts)) end)
+    before = Store.stats(g.c.receipts)
+
+    for bytes <- [0, 100, @mib + 1] do
+      r = g |> announce!(bytes) |> answer!()
+      assert {r.status, r.body} == {503, ~s({"error":"unavailable"})}
+      assert RawClient.values(r, "x-telelem-rid") == []
+    end
+
+    assert Store.stats(g.c.receipts) == before
+    assert %{refused: %{memory: 0, large_bodies: 0, slots: 3}} = refused(g)
+    assert length(arrivals()) == 2
+
+    # One that ends makes room for one.
+    [{sock, n} | [other]] = held
+    finish!(sock, n)
+    until!(fn -> BodyBudget.counts(g.c.bodies).shares == 1 end)
+    last = held!(g, body(100))
+    assert %{status: 503} = g |> announce!(1) |> answer!()
+    for {sock, n} <- [last, other], do: finish!(sock, n)
+    empty!(g)
+    stopped!(g)
+  end
+
+  # What was refused since the last time, by the composition's own counts.
+  defp refused(g), do: AtLimit.take(g.c.http.at_limit)
+
+  # The memory of a process without its garbage.
+  defp collected(pid) do
+    true = :erlang.garbage_collect(pid)
+    {:memory, bytes} = Process.info(pid, :memory)
+    bytes
+  end
+
+  # Heads only, a few at a time: `n` answers, all of them the 503.
+  defp flood!(g, n) do
+    statuses =
+      1..n
+      |> Task.async_stream(fn _ -> (g |> announce!(100) |> answer!()).status end,
+        max_concurrency: 8,
+        timeout: 60_000
+      )
+      |> Enum.frequencies()
+
+    assert statuses == %{{:ok, 503} => n}
   end
 
   test "the last share, used by one kept connection again and again: never a needless 503", ctx do

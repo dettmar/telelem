@@ -88,6 +88,52 @@ defmodule Telelem.Serve.SizingTest do
     end
   end
 
+  test "an operator's own number of streams: lower and higher, with the same memory for all" do
+    box = Box.box(memory: @gib)
+    {:ok, own} = Sizing.derive(box)
+    assert {own.slots, own.slots_set_by} == {325, :memory}
+    assert Sizing.derive(box, nil) == {:ok, own}
+
+    for {n, stream_kib, connections, kept, pending} <- [
+          {1, 2_112, 68, 16, 1_024},
+          {40, 2_112, 144, 16, 1_024},
+          {325, 2_112, 716, 81, 1_024},
+          {326, 2_105, 716, 81, 1_024},
+          {1_000, 686, 2_064, 250, 2_000},
+          {20_000, 34, 40_064, 5_000, 40_000}
+        ] do
+      {:ok, s} = Sizing.derive(box, n)
+      assert {n, s.slots, s.slots_set_by} == {n, n, :max_streams}
+      assert {n, div(s.stream, @kib)} == {n, stream_kib}
+      assert {n, s.connections, s.kept, s.pending} == {n, connections, kept, pending}
+      # What all requests may have together does not change, nor what bodies may have of it.
+      assert n * s.stream <= s.requests
+
+      for key <- [:requests, :base, :large, :max_body],
+          do: assert({n, key, Map.fetch!(s, key)} == {n, key, Map.fetch!(own, key)})
+
+      assert %{slots: ^n, slots_set_by: :max_streams} = Sizing.to_map(s)
+    end
+  end
+
+  test "an operator's own number does not get around a box that is too small" do
+    small = Box.box(memory: 200 * @mib)
+    assert {:error, :memory_too_small, _} = refusal = Sizing.derive(small)
+    for n <- [1, 8, 1_000], do: assert(Sizing.derive(small, n) == refusal)
+
+    # Exactly the files that this number needs.
+    for n <- [1, 8, 274, 1_000] do
+      files = Sizing.files(n)
+      assert {:ok, %{slots: ^n}} = Sizing.derive(Box.box(open_files: files), n)
+
+      assert Sizing.derive(Box.box(open_files: files - 1), n) ==
+               {:error, :open_files_too_few, files}
+    end
+
+    for bad <- [0, -1, 1.0, "8"],
+        do: assert_raise(FunctionClauseError, fn -> Sizing.derive(Box.box(), bad) end)
+  end
+
   test "the number of CPUs is reported and limits nothing" do
     [one, many] =
       for cpus <- [1, 64] do

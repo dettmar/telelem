@@ -4,7 +4,7 @@
 # with a fixed list). Do not run it on the host. The host launcher that starts it is a
 # separate change; this file only defines what must hold inside the container.
 #
-#   /bin/sh /opt/route-store/artifact_entry.sh TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT
+#   /bin/sh /opt/route-store/artifact_entry.sh TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT [MAX_STREAMS]
 #
 #   TENANT ROUTE     ids [a-zA-Z0-9_-]{1,64} not starting with "-" (they become -s
 #                    arguments of erl)
@@ -12,6 +12,8 @@
 #   ARTIFACT_SHA256  the artifact identity: SHA-256 of MANIFEST.sha256, supplied
 #                    independently of the artifact directory
 #   COMMIT           the 40-hex source commit the artifact's PROVENANCE must name
+#   MAX_STREAMS      optional: an operator's number of streams at once, 1 to 99999, in place
+#                    of the one that the VM works out (Telelem.Serve.Sizing)
 #
 # Fixed mounts (each a non-recursive, private bind; BootCheck and boot_mounts.sh hold
 # the same closed set):
@@ -71,8 +73,8 @@
 # artifact is corroboration after load, not the pre-load boundary.
 set -eu
 
-[ $# = 5 ] || { echo "route-store: artifact_entry.sh: usage: TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT" >&2; exit 2; }
-tenant=$1 route=$2 boot_sha=$3 artifact_sha=$4 commit=$5
+[ $# = 5 ] || [ $# = 6 ] || { echo "route-store: artifact_entry.sh: usage: TENANT ROUTE BOOT_SHA256 ARTIFACT_SHA256 COMMIT [MAX_STREAMS]" >&2; exit 2; }
+tenant=$1 route=$2 boot_sha=$3 artifact_sha=$4 commit=$5 max_streams=${6-}
 usage_bad() { echo "route-store: artifact_entry.sh: bad $1" >&2; exit 2; }
 for _id in "$tenant" "$route"; do
   case $_id in '' | -* | *[!a-zA-Z0-9_-]*) usage_bad id ;; esac
@@ -80,6 +82,10 @@ for _id in "$tenant" "$route"; do
 done
 case $boot_sha$artifact_sha$commit in *[!0-9a-f]*) usage_bad digest ;; esac
 [ ${#boot_sha} = 64 ] && [ ${#artifact_sha} = 64 ] && [ ${#commit} = 40 ] || usage_bad digest
+if [ $# = 6 ]; then
+  case $max_streams in '' | 0* | *[!0-9]*) usage_bad max_streams ;; esac
+  [ ${#max_streams} -le 5 ] || usage_bad max_streams
+fi
 
 boot_refuse() { echo "route-store: boot refused: $1" >&2; exit 5; }
 
@@ -139,4 +145,4 @@ exec /opt/lock/with-route-store-lock /sbx/store -- \
   /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \
   -mode embedded -boot_var TELELEM "$A/rt" -noinput \
   -boot "$R/telelem" -config "$R/sys.config" \
-  -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit"
+  -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit" ${max_streams:+"$max_streams"}
