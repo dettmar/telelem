@@ -97,10 +97,10 @@ defmodule Telelem.Serve.Sizing do
         * clients that read 10 tokens a second: 450, of which the stream itself is 336 on
           average. The rest of the 1,728 is room for slow and stopped ones.
 
-      Slow clients were measured up to 2 GiB only, and not with events of 16 KB. Whether one
-      more stream costs more in a larger container was checked only with stopped ones and events
-      of 60 KB, up to 4 GiB: it was not shown to. All this is what streams cost in these loads,
-      not proof that a full gateway stays within its memory.
+      For this, slow clients were measured up to 2 GiB only, and not with events of 16 KB.
+      Whether one more stream costs more in a larger container was checked only with stopped
+      ones and events of 60 KB, up to 4 GiB: it was not shown to. All this is what streams cost
+      in these loads. Full gateways were measured separately, below.
     * **The body.** Each of those requests had a body of about 19 KB, which is therefore in
       the figure. A larger one costs 4.5 bytes for each byte above 16 KiB
       (`Telelem.Wire.BodyBudget.body_cost/1`): 4.17 was measured with bodies of 1 to 297 KB,
@@ -113,8 +113,20 @@ defmodule Telelem.Serve.Sizing do
 
   **The 15 % that are left** are for what these figures do not have: hours of streaming, whose
   effect on the VM's memory is not known, memory that the VM returns late, and several of the
-  costliest loads together. A full load with the limits that follow from 1,728 KiB is not
-  measured yet.
+  costliest loads together.
+
+  **Full loads with the limits that follow from 1,728 KiB** passed for memory and refusals, on
+  commit 7174166, with five starts for each size:
+
+  | Memory (MiB) | 256 | 258 | 512 | 1,024 | 2,048 | 4,096 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Slots | 10 | 11 | 139 | 397 | 913 | 1,944 |
+
+  The highest memory was about 83 % of the limit, and each request without room got its 503.
+  There were nine loads, one after the other, among them clients that stop reading and clients
+  that read slowly. Not all ran in every size: 258 MiB had only those two, and 4 GiB those two
+  and requests of 19 KB. This was one machine, over loopback, with a scripted upstream. It says
+  nothing about speed.
   """
 
   alias Telelem.Wire.BodyBudget
