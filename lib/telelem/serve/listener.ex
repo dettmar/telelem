@@ -203,10 +203,17 @@ defmodule Telelem.Serve.Listener do
   The listener's TLS `transport_options`: the SNI callback, as an external function
   with no captured environment, and the kernel's send buffer for each client,
   `downstream_sndbuf` of `Telelem.Wire.Limits`. Accepted connections inherit it; without
-  it Linux lets it grow to megabytes for a client that does not read. No certificate, key
-  or other credential material.
+  it Linux lets it grow to megabytes for a client that does not read. The TLS process that
+  writes to a client collects in full each time (`Telelem.Wire.Limits`, "Full collection").
+  No certificate, key or other credential material.
   """
-  def tls_options, do: [sni_fun: &SNI.sni/1, sndbuf: %Limits{}.downstream_sndbuf]
+  def tls_options do
+    [
+      sni_fun: &SNI.sni/1,
+      sndbuf: %Limits{}.downstream_sndbuf,
+      sender_spawn_opts: Limits.full_sweep()
+    ]
+  end
 
   @doc "The bounded stop: the listener, then the holder, not the fence; see the module doc."
   @spec stop(t()) :: :ok | :error

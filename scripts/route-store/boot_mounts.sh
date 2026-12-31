@@ -13,7 +13,8 @@
 # rs_mounts runs only shell builtins (read, case, set, [, printf), so no program from
 # the container's filesystem runs before the mount boundary is known. rs_env_exact,
 # rs_artifact, rs_null_dev, rs_stdout_sink and rs_stderr_sink (end of file)
-# run fixed /usr/bin programs and may be called only after rs_mounts passed. Mounts
+# run fixed /usr/bin programs and may be called only after rs_mounts passed. rs_vm_sizes
+# decides nothing; it works out two numbers for the VM. Mounts
 # cannot change
 # after the check: the container has no capabilities, and every mount must show no
 # propagation tag (no shared:/master:/propagate_from:/unbindable optional field), so
@@ -218,6 +219,49 @@ h0" ]; then
   fi
   if [ "$_rs_first" != "commit $3" ]; then RS_ARTIFACT_CODE=artifact_provenance; return 1; fi
   return 0
+}
+
+# rs_number N: 0 if N is a number above 0 as the kernel writes it, small enough to count with.
+rs_number() {
+  case $1 in '' | 0* | *[!0-9]*) return 1 ;; esac
+  [ ${#1} -le 18 ]
+}
+
+# rs_vm_sizes CPUS MEMINFO CGROUP [STREAMS]: how large the VM's own tables have to be on this
+# box. CPUS is what `nproc` says, MEMINFO a /proc/meminfo, CGROUP the directory of this
+# container's cgroup (version 2), STREAMS an operator's number of streams. 0 with
+#   RS_VM_SCHEDULERS  the most scheduler threads: one for each CPU, or for each whole CPU of a
+#                     lower quota, at least 1 and at most Erlang's own 1024. Erlang still
+#                     decides how many of them it uses (`schedulers_online`), as without this.
+#   RS_VM_PROCESSES   the most processes: 64 for each MiB that the box can have, or for each
+#                     of STREAMS if that is more, as a power of two of at least 16384 and at
+#                     most 1048576, which is Erlang's own number.
+# Both are upper bounds of what the gateway can use, never a limit of their own
+# (Telelem.Serve.Sizing). So a limit that is not there or cannot be read, as with cgroups of
+# version 1, only gives larger tables. 1 if CPUS or the memory of the machine is not known.
+rs_vm_sizes() {
+  rs_number "$1" && [ -r "$2" ] || return 1
+  RS_VM_SCHEDULERS=$1 _rs_mib=
+  while read -r _rs_a _rs_b _rs_c; do
+    if [ "$_rs_a" = MemTotal: ] && rs_number "$_rs_b"; then _rs_mib=$((_rs_b / 1024)); fi
+  done <"$2"
+  [ -n "$_rs_mib" ] || return 1
+  if [ -r "$3/memory.max" ] && read -r _rs_a <"$3/memory.max" && rs_number "$_rs_a"; then
+    _rs_a=$((_rs_a / 1048576))
+    [ "$_rs_a" -ge "$_rs_mib" ] || _rs_mib=$_rs_a
+  fi
+  if [ -r "$3/cpu.max" ] && read -r _rs_a _rs_b <"$3/cpu.max" &&
+    rs_number "$_rs_a" && rs_number "$_rs_b"; then
+    _rs_a=$((_rs_a / _rs_b))
+    [ "$_rs_a" -ge 1 ] || _rs_a=1
+    [ "$_rs_a" -ge "$RS_VM_SCHEDULERS" ] || RS_VM_SCHEDULERS=$_rs_a
+  fi
+  [ "$RS_VM_SCHEDULERS" -le 1024 ] || RS_VM_SCHEDULERS=1024
+  [ "$_rs_mib" -ge "${4:-0}" ] || _rs_mib=$4
+  RS_VM_PROCESSES=16384
+  while [ "$RS_VM_PROCESSES" -lt $((64 * _rs_mib)) ] && [ "$RS_VM_PROCESSES" -lt 1048576 ]; do
+    RS_VM_PROCESSES=$((2 * RS_VM_PROCESSES))
+  done
 }
 
 # rs_null_dev PATH: 0 if PATH is, by its own lstat and stat, a character device 1:3

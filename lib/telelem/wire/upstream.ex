@@ -408,6 +408,19 @@ defmodule Telelem.Wire.Upstream do
   until the upstream has the whole request ("An answer that is too early"). After such a
   body the connection is always closed, whatever the end. It may have come from the holder.
 
+  ## Collecting (`BodyBudget.collect/2`)
+
+  With a share, the attempt asks for a collection in the processes that have the share and in
+  the coordinator, which otherwise keep garbage while they wait:
+
+    * **500 ms after the first output** was passed on, once. What is left of the request goes
+      then. A stream that is over by then never pays for it.
+    * **When the client has stalled:** an event, or the final `[DONE]`, has waited for credit
+      for 300 ms without a break. Again every 5 s while that lasts, since the upstream can still deliver. Never
+      more often than that, so a client that is only slow costs little.
+
+  Neither is a limit, and neither ends or releases anything.
+
   ## Kept connections (opt-in: `reuse: [holder:, tenant:]`, D-034)
 
   `Telelem.Serve.Primary` sets it in the ordinary composition; without it (or with
@@ -502,6 +515,11 @@ defmodule Telelem.Wire.Upstream do
   # How often an attempt asks whether the request has arrived ("An answer that is too early").
   @look :telelem_wire_look
   @look_ms 20
+  # See "Collecting" in the moduledoc.
+  @collect :telelem_wire_collect
+  @first_collect_ms 500
+  @stall_collect_ms 300
+  @stall_again_ms 5_000
   # The most TLS deliveries asked for at once ("Several deliveries").
   @deliveries 4
 
@@ -858,7 +876,12 @@ defmodule Telelem.Wire.Upstream do
       held_done: nil,
       terminal: nil,
       paused: false,
-      starved: false,
+      # Since when the next event, or [DONE], has waited for credit, or nil if none does.
+      starved_ms: nil,
+      # See "Collecting". What the one timer is for, :first or :stall, or nil without one;
+      # and when a stall last had a collection.
+      collect: nil,
+      collected_ms: nil,
       stats: %{
         deliveries: 0,
         delivery_bytes: 0,
@@ -1051,7 +1074,8 @@ defmodule Telelem.Wire.Upstream do
               timeout: timeout,
               nodelay: true,
               recbuf: s.limits.upstream_recbuf,
-              buffer: s.limits.upstream_read_buffer
+              buffer: s.limits.upstream_read_buffer,
+              receiver_spawn_opts: Limits.full_sweep()
             ]
       ]
 
@@ -1328,6 +1352,10 @@ defmodule Telelem.Wire.Upstream do
         if again?, do: Process.send_after(self(), @look, @look_ms)
         # The wait for a byte goes on.
         loop(%{s | idle_from: idle_from})
+
+      @collect ->
+        # So it does here.
+        loop(%{collect(s) | idle_from: idle_from})
     after
       idle_timeout(s, now, idle_from) ->
         cond do
@@ -1646,13 +1674,14 @@ defmodule Telelem.Wire.Upstream do
         case Handoff.transfer(s.h, bin) do
           :ok ->
             st = s.stats
+            s = if st.events_forwarded == 0, do: collect_in(s, :first, @first_collect_ms), else: s
 
             s = %{
               s
               | pending: rest,
                 pending_bytes: s.pending_bytes - byte_size(bin),
                 credit: s.credit - byte_size(bin),
-                starved: false,
+                starved_ms: nil,
                 stats: %{
                   st
                   | events_forwarded: st.events_forwarded + count,
@@ -1667,11 +1696,7 @@ defmodule Telelem.Wire.Upstream do
         end
 
       :no_credit ->
-        if s.starved do
-          s
-        else
-          %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
-        end
+        starved(s)
 
       :empty ->
         s
@@ -1679,6 +1704,50 @@ defmodule Telelem.Wire.Upstream do
   end
 
   defp forward(s), do: s
+
+  # The next event, or [DONE], waits for credit. Counted, and timed, from when that began.
+  defp starved(%{starved_ms: nil} = s) do
+    stats = %{s.stats | credit_waits: s.stats.credit_waits + 1}
+    collect_stalled(%{s | starved_ms: now_ms(), stats: stats})
+  end
+
+  defp starved(s), do: s
+
+  # ── collecting ──────────────────────────────────────────────────────────
+
+  # See "Collecting" in the moduledoc. One timer at a time, which is never cancelled: when it
+  # comes, collect/1 looks at what is true then.
+  defp collect_in(%{share: share, collect: nil} = s, what, ms) when share != nil do
+    Process.send_after(self(), @collect, ms)
+    %{s | collect: what}
+  end
+
+  defp collect_in(s, _what, _ms), do: s
+
+  defp collect_stalled(%{starved_ms: nil} = s), do: s
+  defp collect_stalled(s), do: collect_in(s, :stall, max(stall_due(s) - now_ms(), 0))
+
+  defp stall_due(%{starved_ms: since, collected_ms: nil}), do: since + @stall_collect_ms
+
+  defp stall_due(%{starved_ms: since, collected_ms: last}),
+    do: max(since + @stall_collect_ms, last + @stall_again_ms)
+
+  defp collect(%{collect: :first} = s) do
+    BodyBudget.collect(s.share, [s.h])
+    collect_stalled(%{s | collect: nil})
+  end
+
+  defp collect(%{collect: :stall} = s) do
+    s = %{s | collect: nil}
+    now = now_ms()
+
+    if s.starved_ms != nil and now >= stall_due(s) do
+      BodyBudget.collect(s.share, [s.h])
+      collect_stalled(%{s | collected_ms: now})
+    else
+      collect_stalled(s)
+    end
+  end
 
   # The bytes of the next downstream write, the number of events in it and the
   # queue without them. Only from what is queued now. It looks before it takes:
@@ -1739,13 +1808,8 @@ defmodule Telelem.Wire.Upstream do
   # ordinary data: it travels only inside the coordinator's terminal
   # authorization (Handoff.finish/3), which checks the pinned authority and
   # hands it downstream in the same serialized step. Refused => never sent.
-  defp authorize_done(%{held_done: done, credit: credit} = s) when byte_size(done) > credit do
-    if s.starved do
-      s
-    else
-      %{s | starved: true, stats: %{s.stats | credit_waits: s.stats.credit_waits + 1}}
-    end
-  end
+  defp authorize_done(%{held_done: done, credit: credit} = s) when byte_size(done) > credit,
+    do: starved(s)
 
   defp authorize_done(%{held_done: done, terminal: {:ok, reason}} = s) do
     # Guarded owners: a scoped stop already delivered prevents the terminal

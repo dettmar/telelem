@@ -54,8 +54,9 @@ defmodule Telelem.Serve.Sizing do
 
   Files: `64 + connections + 4 + slots + kept` have to fit, exactly. The 64 are the VM's own
   (about 20) and connections that an attempt is still closing, the 4 are clients that wait
-  for their handshake. Processes need no check: the VM may have 1,048,576, more than 40 for
-  each slot that 65,536 files allow.
+  for their handshake. Processes need no check: the VM may have 64 for each MiB of the box, or
+  for each of an operator's streams if that is more (`boot_mounts.sh`, `rs_vm_sizes`), or
+  1,048,576, more than 40 for each slot that 65,536 files allow.
 
   Below `min_slots/0` slots the gateway does not start.
 

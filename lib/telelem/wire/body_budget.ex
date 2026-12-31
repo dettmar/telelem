@@ -49,6 +49,14 @@ defmodule Telelem.Wire.BodyBudget do
   does not wait for them, and neither does the caller. What a smaller body leaves behind, up
   to about 200 KB on an idle connection, is not counted.
 
+  ## Collecting for a stream that goes on
+
+  A process that waits does not collect. So a stream keeps what its processes have finished
+  with, copies of the request above all, for as long as they have little to do. `collect/2` has
+  each of them collect now. The attempt asks for it (`Telelem.Wire.Upstream`, "Collecting").
+  It is asked of this process because it alone knows all of them, and it only frees memory:
+  **the share stays as it is**, with all its processes, also once they have answered.
+
   ## The upstream socket of a large body
 
   **The upstream socket's port** has a queue of what the kernel has not taken yet. By
@@ -216,6 +224,14 @@ defmodule Telelem.Wire.BodyBudget do
   end
 
   @doc """
+  Has every process of the share, and `others`, collect its garbage ("Collecting for a stream
+  that goes on"). Does not wait, and changes nothing about the share: `others` do not get it.
+  """
+  @spec collect(share() | nil, [pid()]) :: :ok
+  def collect(nil, _others), do: :ok
+  def collect({server, ref}, others), do: GenServer.cast(server, {:collect, ref, others})
+
+  @doc """
   Every byte that this `:ssl` socket's TCP connection was given to send since it was opened:
   the handshake, what TLS adds, and earlier requests too, and also what is still queued.
   `ssl` answers a send only once its bytes are counted here. `:infinity`, which nothing
@@ -341,6 +357,14 @@ defmodule Telelem.Wire.BodyBudget do
   # The answers come below. A process that is gone by now also gives one.
   def handle_cast({:kept, ref, pids, true}, s) when is_map_key(s.shares, ref) do
     for pid <- pids, do: :erlang.garbage_collect(pid, async: {ref, pid})
+    {:noreply, s}
+  end
+
+  # Its answers name no share, so they let nobody go: handle_info/2 ignores them.
+  def handle_cast({:collect, ref, others}, s) when is_map_key(s.shares, ref) do
+    for pid <- others ++ Map.values(s.shares[ref].holders),
+        do: :erlang.garbage_collect(pid, async: {:collected, pid})
+
     {:noreply, s}
   end
 

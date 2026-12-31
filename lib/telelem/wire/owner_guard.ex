@@ -220,7 +220,7 @@ defmodule Telelem.Wire.OwnerGuard do
       the real guard is then never activated and expires at `A`.
   """
 
-  alias Telelem.Wire.{BodyBudget, Upstream}
+  alias Telelem.Wire.{BodyBudget, Limits, Upstream}
 
   @tag :telelem_owner_guard
   @witness_tag :telelem_owner_witness
@@ -779,7 +779,7 @@ defmodule Telelem.Wire.OwnerGuard do
     owner_meta = %{ref: s.ref, until: s.until, deadline: s.deadline, handoff: s.handoff}
 
     {owner, omon} =
-      :erlang.spawn_opt(Upstream, :guarded, [owner_meta], [:link, :monitor])
+      :erlang.spawn_opt(Upstream, :guarded, [owner_meta], [:link, :monitor | Limits.full_sweep()])
 
     send(s.witness, {@tag, s.ref, :owner, self(), owner})
     active(Map.merge(s, %{owner: owner, omon: omon, reason: nil}))

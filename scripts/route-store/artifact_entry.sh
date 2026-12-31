@@ -60,6 +60,12 @@
 # 65536: docker's usual soft limit, 1024, would allow only 274 streams at once. This refuses
 # nothing: the VM reads the limit that it really has and sizes itself by it
 # (Telelem.Serve.Sizing).
+# It also works out how large the VM's own tables have to be (boot_mounts.sh rs_vm_sizes):
+# +S, the scheduler threads that the VM has, from the CPUs and their quota, and +P, the most
+# processes, from the memory and MAX_STREAMS. Erlang's own are one thread for each CPU of the
+# host, whatever the container may use, and 1048576; in a small container that is about
+# 33 MiB for nothing. Neither limits the gateway, and Erlang still chooses how many of the
+# threads it uses. Refusal, if the CPUs or the memory cannot be read: entry_vm_sizes.
 # Then exec the lock wrapper on /sbx/store, which execs erl, which execs beam.smp: one
 # PID (the container's PID 1), holding the locked descriptor. erl boots the artifact in
 # embedded mode, so only the artifact's code runs; RouteStore.Foreground (in the
@@ -136,6 +142,10 @@ case $files in
 esac
 [ -z "$files" ] || ulimit -S -n "$files" 2>/dev/null || :
 
+# The VM's own sizes (see the header).
+cpus=$(/usr/bin/nproc 2>/dev/null) || cpus=
+rs_vm_sizes "$cpus" /proc/meminfo /sys/fs/cgroup "$max_streams" || boot_refuse entry_vm_sizes
+
 # 5. The output sinks, immediately before the final exec (see the header): after them,
 # fds 1 and 2 are /dev/null for the shell and everything it execs, and fd 3 is the
 # container's stdout.
@@ -143,6 +153,7 @@ rs_stdout_sink /dev/null || boot_refuse entry_stdout_unexpected
 rs_stderr_sink /dev/null || boot_refuse entry_stderr_unexpected
 exec /opt/lock/with-route-store-lock /sbx/store -- \
   /usr/local/lib/erlang/bin/erl +sbwt none +sbwtdcpu none +sbwtdio none \
+  +S "$RS_VM_SCHEDULERS" +P "$RS_VM_PROCESSES" \
   -mode embedded -boot_var TELELEM "$A/rt" -noinput \
   -boot "$R/telelem" -config "$R/sys.config" \
   -s Elixir.RouteStore.Foreground main "$tenant" "$route" "$boot_sha" "$artifact_sha" "$commit" ${max_streams:+"$max_streams"}

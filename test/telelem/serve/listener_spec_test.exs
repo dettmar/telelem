@@ -25,7 +25,8 @@ defmodule Telelem.Serve.ListenerSpecTest do
       num_connections: 128,
       max_connections_retry_count: 1_000_000_000,
       read_timeout: 15_000,
-      silent_terminate_on_error: true
+      silent_terminate_on_error: true,
+      genserver_options: [spawn_opt: [fullsweep_after: 0]]
     ]
   ]
 

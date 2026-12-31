@@ -34,7 +34,7 @@ READY_S, CASES_S, STOP_S, LIFE_S = 180, 660, 30, 420
 MEMORY_MIB = 512  # of the gateway's container: few enough streams that one machine can also be all of their clients
 MAX_STREAMS = 3  # of the third gateway: far below what its memory has room for
 TRIES = 3  # as in cases.py
-CHECKS = {"cases": 162, "processes": 8, "retry": 11, "max-streams": 5, "lifecycle": 58}  # in a full run; change it together with cases.py and lifecycle.py
+CHECKS = {"cases": 162, "processes": 8, "retry": 11, "max-streams": 5, "lifecycle": 59}  # in a full run; change it together with cases.py and lifecycle.py
 STOPPED = [0, "stopped", "closed"]  # an orderly stop: exit status, last lifecycle event, store
 
 

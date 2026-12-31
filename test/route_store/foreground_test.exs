@@ -1822,18 +1822,28 @@ defmodule RouteStore.ForegroundTest do
   end
 
   test "expected_argv: erl's observed prefix, the artifact boot and the -s arguments" do
-    argv = F.expected_argv(@opts)
+    vm = %{schedulers: 2, processes: 32_768}
+    argv = F.expected_argv(@opts, vm)
     bin = "/usr/local/lib/erlang/erts-16.4.0.7/bin"
 
-    assert Enum.take(argv, 8) ==
-             ["#{bin}/beam.smp"] ++ ~w(-sbwt none -sbwtdcpu none -sbwtdio none) ++ ["--"]
+    assert Enum.take(argv, 12) ==
+             ["#{bin}/beam.smp"] ++
+               ~w(-sbwt none -sbwtdcpu none -sbwtdio none -S 2 -P 32768) ++ ["--"]
+
+    # The two numbers are what the VM has, not what its argv says.
+    assert F.vm_sizes(&%{schedulers: 2, process_limit: 32_768}[&1]) == vm
+
+    assert F.vm_sizes(&:erlang.system_info/1) == %{
+             schedulers: :erlang.system_info(:schedulers),
+             processes: :erlang.system_info(:process_limit)
+           }
 
     assert Enum.take(argv, -2) == ["--", ""]
 
     # With an operator's number of streams: the same, and that directly after the commit.
-    assert F.expected_argv(%{@opts | max_streams: 40}) == List.insert_at(argv, -3, "40")
+    assert F.expected_argv(%{@opts | max_streams: 40}, vm) == List.insert_at(argv, -3, "40")
 
-    tail = Enum.drop(argv, 18) |> Enum.drop(-2)
+    tail = Enum.drop(argv, 22) |> Enum.drop(-2)
 
     assert tail == [
              "-mode",
@@ -1857,7 +1867,7 @@ defmodule RouteStore.ForegroundTest do
              @c
            ]
 
-    assert Enum.slice(argv, 8..17) ==
+    assert Enum.slice(argv, 12..21) ==
              [
                "-root",
                "/usr/local/lib/erlang",

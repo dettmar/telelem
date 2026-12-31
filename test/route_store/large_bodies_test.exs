@@ -799,6 +799,9 @@ defmodule RouteStore.LargeBodiesTest do
     stopped!(g)
   end
 
+  # Well over every size a collected heap of this process was seen to take (25 KB at most).
+  @refusals_heap 64 * 1024
+
   test "a flood of refusals leaves its number and nothing else: no receipt, no share, no memory",
        ctx do
     g = gateway!(ctx, box: Box.small(8))
@@ -809,10 +812,15 @@ defmodule RouteStore.LargeBodiesTest do
     before = {Store.stats(g.c.receipts), BodyBudget.counts(g.c.bodies)}
 
     flood!(g, 50)
-    memory = collected(g.c.bodies)
+    held_words = state_words(g.c.bodies)
+    dictionary = Process.info(g.c.bodies, :dictionary)
     flood!(g, 200)
-    # A collected heap can differ a little from one time to the next.
-    assert collected(g.c.bodies) <= 2 * memory
+    # Its state exactly, and nothing left queued or put aside. Its heap is no measure of that:
+    # a collected heap takes one of a few sizes, the largest over twice the smallest.
+    assert state_words(g.c.bodies) == held_words
+    until!(fn -> Process.info(g.c.bodies, :message_queue_len) == {:message_queue_len, 0} end)
+    assert Process.info(g.c.bodies, :dictionary) == dictionary
+    assert collected(g.c.bodies) <= @refusals_heap
 
     assert {Store.stats(g.c.receipts), BodyBudget.counts(g.c.bodies)} == before
     assert %{refused: %{memory: 250, large_bodies: 0, slots: 0}} = refused(g)
@@ -861,6 +869,8 @@ defmodule RouteStore.LargeBodiesTest do
     {:memory, bytes} = Process.info(pid, :memory)
     bytes
   end
+
+  defp state_words(pid), do: pid |> :sys.get_state() |> :erts_debug.flat_size()
 
   # Heads only, a few at a time: `n` answers, all of them the 503.
   defp flood!(g, n) do

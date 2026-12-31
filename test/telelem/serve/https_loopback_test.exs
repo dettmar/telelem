@@ -236,7 +236,7 @@ defmodule Telelem.Serve.HTTPSLoopbackTest do
 
   test "TLS options: an external sni_fun with no environment and a send buffer, no inline or default credentials" do
     tls = Child.tls_options()
-    assert [sni_fun: fun, sndbuf: 65_536] = tls
+    assert [sni_fun: fun, sndbuf: 65_536, sender_spawn_opts: [fullsweep_after: 0]] = tls
     assert fun == (&Listener.SNI.sni/1)
     assert Function.info(fun, :type) == {:type, :external}
     assert Function.info(fun, :env) == {:env, []}
