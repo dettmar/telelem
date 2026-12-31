@@ -8,6 +8,7 @@ defmodule Telelem.Wire.BodyBudget do
       sending(share, upstream_socket, bytes) -> :ok   # by the attempt, before it sends
       sent(upstream_socket) -> bytes           # by the attempt, directly after it sent
       arrived?(upstream_socket, bytes) -> boolean   # before it reports a success
+      passed_on(share) -> :ok                  # before it gives the connection away
       kept(share, socket, bytes) -> :ok        # the request is over, the connection goes on
 
   `Telelem.Serve.HTTP` takes a share for the announced length after authentication and
@@ -40,14 +41,20 @@ defmodule Telelem.Wire.BodyBudget do
     * the two TLS processes of each attempt's upstream connection, from `sending/3`.
 
   **A connection that ends** takes its processes with it. A peer that ignores the close
-  holds the share for as long as it holds our processes, normally about 5 s. After a large
-  body both connections always end.
+  holds the share for as long as it holds our processes, normally about 5 s.
 
   **A connection that is kept** lets go of the share with `kept/4`, once its request is over.
   If the body was above 64 KiB, this process first has each of the connection's processes
-  collect its garbage, which frees the copies, and lets go of each when that is done. It
-  does not wait for them, and neither does the caller. What a smaller body leaves behind, up
-  to about 200 KB on an idle connection, is not counted.
+  collect its garbage, which frees the copies, and lets go of each when that is done, however
+  long it takes. It does not wait for them, and neither does the caller. What a smaller body
+  leaves behind, up to about 200 KB on an idle connection, is not counted.
+
+  **After a large body each process collects ten times.** The first time frees the copies. But
+  the VM lets a process that once had many bytes in binaries gather as many again before it
+  collects by itself: about 27 MiB after a body of 16 MiB. Nobody would count that garbage,
+  since the share is back. Each collection halves that amount. After ten it is at most about
+  70 KiB, and for most processes the 32 KiB of a new one (`Telelem.Wire.Limits`, "Early
+  collection"; OTP 28, measured with 16 MiB, the largest body).
 
   ## Collecting for a stream that goes on
 
@@ -74,9 +81,13 @@ defmodule Telelem.Wire.BodyBudget do
   a port cannot stay either.
 
   When an attempt is gone and its port is not, the port is also ended at once, since its
-  TLS processes would try for about 10 s to close in an orderly way. That is only ever the
-  port that this attempt named, whose connection no other request gets. A port goes a
-  moment after its owner, so a share is not returned before `port_info/1` says so.
+  TLS processes would try for about 10 s to close in an orderly way. That is only ever a
+  port that this attempt named and did not pass on. A port goes a moment after its owner, so
+  a share is not returned before `port_info/1` says so.
+
+  **A connection that is given away** must outlive the attempt, and may carry another request
+  before the attempt has exited. So the attempt calls `passed_on/1` first, once `arrived?/2`
+  said yes: the queue has nothing of the body then, so the share need not wait for the port.
 
   ## No gap
 
@@ -101,6 +112,12 @@ defmodule Telelem.Wire.BodyBudget do
   An idle connection's leftovers of up to 64 KiB of body (above). For a body of up to 1 MiB
   that its upstream does not read: what the kernel still has of it once the attempt's
   processes are gone. Requests of the other routes, whose bodies have at most 4 KiB.
+
+  What a client sends ahead of its turn on a kept connection. The gateway reads a few hundred
+  KB of it at most, and the kernel keeps the rest, up to the connection's receive buffer. That
+  grows with the bodies that were read on the connection, to at most the third number of
+  `net.ipv4.tcp_rmem`: 6 MiB by default, which bodies of 1 MiB reach too. **Where a host has
+  set it higher,** larger bodies also let it grow further.
   """
   use GenServer
 
@@ -109,6 +126,8 @@ defmodule Telelem.Wire.BodyBudget do
   @covered 16_384
   # What a body of this size leaves on a kept connection is not worth a collection.
   @leftover 65_536
+  # How often a process collects before it lets go of a large body ("A connection that is kept").
+  @collections 10
   @call_ms 1_000
   # When to look again for a port that was still there when everything else had gone.
   @look_ms 20
@@ -123,7 +142,7 @@ defmodule Telelem.Wire.BodyBudget do
   @doc "The largest body that is not a large one."
   def free_bytes, do: @free
 
-  @doc "Whether a body of this size is a large one, after which both connections end."
+  @doc "Whether a body of this size is a large one: with a limit of its own, and its port named."
   def large?(bytes), do: bytes > @free
 
   @doc "The memory that a body of this size takes on top of `:stream`: 4.5 bytes for each above 16 KiB."
@@ -211,7 +230,7 @@ defmodule Telelem.Wire.BodyBudget do
   @doc """
   The request with this body of `bytes` is over, but the connection `sock` goes on: its TLS
   processes, and `others`, let go of the share ("When a share comes back"). Does not wait.
-  Not for a large body, whose connections end.
+  For the connection of an attempt with a large body only after `passed_on/1`.
   """
   @spec kept(share() | nil, term(), non_neg_integer(), [pid()]) :: :ok
   def kept(share, sock, bytes, others \\ [])
@@ -220,8 +239,22 @@ defmodule Telelem.Wire.BodyBudget do
   def kept({server, ref}, sock, bytes, others) do
     # Without them the share stays until they are gone.
     pids = with {:ok, pids, _port} <- client(sock, bytes), do: pids, else: (_ -> [])
-    GenServer.cast(server, {:kept, ref, others ++ pids, bytes > @leftover})
+    GenServer.cast(server, {:kept, ref, others ++ pids, collections(bytes)})
   end
+
+  defp collections(bytes) when bytes <= @leftover, do: 0
+  defp collections(bytes), do: if(large?(bytes), do: @collections, else: 1)
+
+  @doc """
+  The attempt that calls this has the upstream's acknowledgement of its whole request
+  (`arrived?/2`), and is about to give the connection away. Nothing of the body is in the port
+  any more, so the share no longer waits for the port, and the port no longer ends with this
+  attempt: from here on it can carry another request. Does not wait. Needed before anyone else
+  can get the connection; without a port of this attempt it changes nothing.
+  """
+  @spec passed_on(share() | nil) :: :ok
+  def passed_on(nil), do: :ok
+  def passed_on({server, ref}), do: GenServer.cast(server, {:passed_on, ref, self()})
 
   @doc """
   Has every process of the share, and `others`, collect its garbage ("Collecting for a stream
@@ -351,12 +384,17 @@ defmodule Telelem.Wire.BodyBudget do
   def handle_cast({:hold, ref, pids, port}, s) when is_map_key(s.shares, ref),
     do: {:noreply, s |> sends_on(ref, port) |> hold(ref, pids)}
 
-  def handle_cast({:kept, ref, pids, false}, s) when is_map_key(s.shares, ref),
+  def handle_cast({:passed_on, ref, pid}, s) when is_map_key(s.shares, ref) do
+    {_, s} = pop_in(s.shares[ref].ports[pid])
+    {:noreply, s}
+  end
+
+  def handle_cast({:kept, ref, pids, 0}, s) when is_map_key(s.shares, ref),
     do: {:noreply, let_go(s, ref, pids)}
 
   # The answers come below. A process that is gone by now also gives one.
-  def handle_cast({:kept, ref, pids, true}, s) when is_map_key(s.shares, ref) do
-    for pid <- pids, do: :erlang.garbage_collect(pid, async: {ref, pid})
+  def handle_cast({:kept, ref, pids, times}, s) when is_map_key(s.shares, ref) do
+    for pid <- pids, do: :erlang.garbage_collect(pid, async: {ref, pid, times - 1})
     {:noreply, s}
   end
 
@@ -378,8 +416,13 @@ defmodule Telelem.Wire.BodyBudget do
     {:noreply, let_go(s, ref, [pid])}
   end
 
-  def handle_info({:garbage_collect, {ref, pid}, _}, s) when is_map_key(s.shares, ref),
+  def handle_info({:garbage_collect, {ref, pid, 0}, _}, s) when is_map_key(s.shares, ref),
     do: {:noreply, let_go(s, ref, [pid])}
+
+  def handle_info({:garbage_collect, {ref, pid, left}, _}, s) when is_map_key(s.shares, ref) do
+    :erlang.garbage_collect(pid, async: {ref, pid, left - 1})
+    {:noreply, s}
+  end
 
   def handle_info({:look, ref}, s) when is_map_key(s.shares, ref), do: {:noreply, settle(s, ref)}
   def handle_info(_, s), do: {:noreply, s}

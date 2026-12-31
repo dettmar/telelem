@@ -115,6 +115,105 @@ defmodule Telelem.WireBodyBudgetTest do
     assert Enum.all?(Map.values(h.pids), &Process.alive?/1)
   end
 
+  # The budget's callbacks run in this test process, so it gets the answers to the collections
+  # and says in which order they count.
+  property "large: a share comes back with the last of ten collections of each process, in whatever order, and only without the attempt" do
+    check all(seed <- integer(), attempt_first? <- boolean(), max_runs: 40) do
+      :rand.seed(:exsss, seed)
+      names = [:caller, :tls, :sender, :attempt, :up, :up_sender]
+      all = Map.new(names, &{&1, spawn(fn -> runs() end)})
+      kept = Map.values(Map.delete(all, :attempt))
+      # Each has had a body, and has it no longer, but did not collect.
+      for pid <- kept, do: run(pid, fn -> :binary.copy("x", @unit) end)
+
+      {:ok, s} = B.init(%{limit: 100 * @mib, large: @unit, stream: 1, shares: :infinity})
+      ref = make_ref()
+      take = {:take, ref, @unit, [all.tls, all.sender]}
+      {:reply, :ok, s} = B.handle_call(take, {all.caller, make_ref()}, s)
+      {port, _, _} = open_port!()
+      up = [all.up, all.up_sender]
+
+      s =
+        for msg <- [
+              {:hold, ref, [all.attempt], nil},
+              {:hold, ref, up, {all.attempt, port}},
+              {:passed_on, ref, all.attempt},
+              {:kept, ref, up, 10},
+              {:kept, ref, [all.caller, all.tls, all.sender], 10}
+            ],
+            reduce: s,
+            do: (s -> elem(B.handle_cast(msg, s), 1))
+
+      s = if attempt_first?, do: ended(s, all.attempt), else: s
+      s = collected(s, Enum.map(kept, &answer!/1), 0)
+      # Nobody else is left, and none of them has any of it.
+      for pid <- kept, do: assert(binaries(pid) < @mib)
+
+      s =
+        if attempt_first? do
+          s
+        else
+          assert Map.values(s.shares[ref].holders) == [all.attempt]
+          ended(s, all.attempt)
+        end
+
+      assert %{used: 0, used_large: 0, shares: shares, monitors: monitors} = s
+      assert {shares, monitors} == {%{}, %{}}
+      # The connection is there for the next one.
+      assert :erlang.port_info(port) != :undefined
+      for pid <- kept, do: assert(Process.alive?(pid))
+      for pid <- kept, do: Process.exit(pid, :kill)
+    end
+  end
+
+  # One answer after the other, each time any of those that are there.
+  defp collected(s, [], n) do
+    assert n == 50
+    s
+  end
+
+  defp collected(s, answers, n) do
+    assert {n, 1, @unit} == {n, map_size(s.shares), s.used_large}
+
+    {{:garbage_collect, {_, pid, left}, _} = msg, rest} =
+      List.pop_at(answers, :rand.uniform(length(answers)) - 1)
+
+    {:noreply, s} = B.handle_info(msg, s)
+    collected(s, if(left > 0, do: [answer!(pid) | rest], else: rest), n + 1)
+  end
+
+  defp answer!(pid) do
+    assert_receive {:garbage_collect, {_, ^pid, _}, true} = msg, @t
+    msg
+  end
+
+  defp ended(s, pid) do
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, _, :process, ^pid, _} = msg, @t
+    {:noreply, s} = B.handle_info(msg, s)
+    s
+  end
+
+  test "a port that was passed on outlives its attempt, and is the next one's to end" do
+    b = budget!(limit: 100)
+    {one, two} = {units!(b, 40), units!(b, 50)}
+    a1 = attempt!(one)
+    run(a1.pids.attempt, fn -> :ok = B.passed_on(one.share) end)
+
+    # The next attempt has the same connection already when the first one ends.
+    a2 = attempt!(two, {a1.port, a1.pids.up, nil})
+    kill!(a1.pids.attempt)
+    assert counts(b).shares == 2
+    assert :erlang.port_info(a1.port) != :undefined
+    # The first share does not wait for the port either.
+    gone!(one)
+    :ok = B.kept(one.share, a1.sock, @unit)
+    until!(b, 50)
+    assert :erlang.port_info(a1.port) != :undefined
+    kill!(a2.pids.attempt)
+    gone_port!(a1.port)
+  end
+
   test "an attempt that lives on keeps the share of a client connection that let go" do
     {:ok, b} = B.start_link(limit: 1_000, large: 1, stream: 1_000)
     h = holder!(b, 0)
@@ -170,10 +269,9 @@ defmodule Telelem.WireBodyBudgetTest do
             end
 
           {how, i}, live when live != [] ->
-            {{h, _, large, bytes}, live} = List.pop_at(live, rem(i, length(live)))
+            {{h, _, _, bytes}, live} = List.pop_at(live, rem(i, length(live)))
 
-            # After a large body the connection always ends.
-            if how == :kept and large == 0,
+            if how == :kept,
               do: run(h.pids.caller, fn -> B.kept(h.share, h.sock, bytes, [self()]) end),
               else: gone!(h)
 

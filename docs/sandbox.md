@@ -133,7 +133,7 @@ Unless the route is a long one: after five failed requests in a row on the prefe
 
 Send the request only after the lanes have printed their `telelem-wire/1` line. Stop them with `kill %N`, where `N` is their number in `jobs`.
 
-**With your own client,** send `POST /v1/chat/completions` over HTTP/1.1 with one `Authorization` and one `Content-Length` header, and no `Transfer-Encoding` or `Expect`. The gateway does not parse the body: it passes the bytes on unchanged, and no field in it, `model` included, affects the route or the tenant. The client's headers, its key included, are not passed on. The client can send its next request on the same connection after a complete stream, unless the body was above 1 MiB; after any other answer the gateway closes it (`docs/m2a-contracts.md` §2, "Client connections"). The upstream must answer with a stream, so set `"stream": true` if yours needs it.
+**With your own client,** send `POST /v1/chat/completions` over HTTP/1.1 with one `Authorization` and one `Content-Length` header, and no `Transfer-Encoding` or `Expect`. The gateway does not parse the body: it passes the bytes on unchanged, and no field in it, `model` included, affects the route or the tenant. The client's headers, its key included, are not passed on. The client can send its next request on the same connection after a complete stream; after any other answer the gateway closes it (`docs/m2a-contracts.md` §2, "Client connections"). The upstream must answer with a stream, so set `"stream": true` if yours needs it.
 
 **With your own upstream,** listen on those two addresses with the files in `$RUN/peer`. For a complete stream, send:
 

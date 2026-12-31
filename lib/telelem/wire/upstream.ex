@@ -405,8 +405,10 @@ defmodule Telelem.Wire.Upstream do
 
   **A body above `BodyBudget.free_bytes/0` (1 MiB)** needs a share. Its connection's port is
   named too, which also makes every close of that socket throw away what is still queued,
-  until the upstream has the whole request ("An answer that is too early"). After such a
-  body the connection is always closed, whatever the end. It may have come from the holder.
+  until the upstream has the whole request ("An answer that is too early"). Such a connection
+  can come from the holder and go back to it. Before it goes back, `BodyBudget.passed_on/1`
+  takes the port's name away again: the end of this attempt must not end a connection that
+  another one may have by then.
 
   ## Collecting (`BodyBudget.collect/2`)
 
@@ -435,7 +437,8 @@ defmodule Telelem.Wire.Upstream do
 
   **Give back**, instead of the close, before `cleaned/3`. Only after
   `:finished` (so the end of the chunked body was read and `finish` accepted),
-  not after a large body, and only if Mint has the connection open (`Connection: close` closes it) with
+  with a body above 1 MiB only once the upstream's TCP has acknowledged all of it, and only
+  if Mint has the connection open (`Connection: close` closes it) with
   no request and nothing buffered in either direction, no partial event is left, the socket is
   passive (made so first, if deliveries were still due) with nothing delivered since
   the end of the body, and no cancel, stop, coordinator loss or
@@ -1035,7 +1038,7 @@ defmodule Telelem.Wire.Upstream do
   defp given_back?(%{reuse: r} = s, :finished) when r != nil do
     # Passive last: `touched?/1` below then sees everything that was delivered.
     clean? =
-      not BodyBudget.large?(byte_size(s.body)) and not s.late and s.rest == "" and
+      arrived?(s) and not s.late and s.rest == "" and
         Mint.HTTP.open?(s.conn) and
         Mint.HTTP.open_request_count(s.conn) == 0 and mint_buffer(s.conn) == 0 and
         not unsent?(s) and (not s.armed or Holder.passive?(s.sock))
@@ -1043,8 +1046,11 @@ defmodule Telelem.Wire.Upstream do
     lease = %{conn: s.conn, opened_ms: s.opened_ms, uses: s.uses + 1}
     go? = fn -> check(s) == :ok end
 
+    # `passed_on/1` before the holder can lend it: the end of this attempt must not end a port
+    # that another request has by then.
     given? =
       clean? and not Holder.touched?(s.sock) and go?.() and
+        BodyBudget.passed_on(s.share) == :ok and
         Holder.give(r.holder, r.key, lease, go?) == :ok
 
     if given?, do: BodyBudget.kept(s.share, s.sock, byte_size(s.body))

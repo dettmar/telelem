@@ -371,8 +371,7 @@ defmodule Telelem.Serve.HTTP do
 
   Without a budget in the config, a large body (`BodyBudget.large?/1`, above 1 MiB) is
   refused in the same way, and any other is read without a share. The ordinary composition
-  always has one. After a large body the client's connection is closed, also after a
-  complete stream.
+  always has one.
 
   **Actual limits are per receive, not total.** `read_timeout` bounds each
   server-side receive. With pinned Bandit 1.14.1 over HTTP/1.1 and a
@@ -494,10 +493,9 @@ defmodule Telelem.Serve.HTTP do
 
   ## Connection reuse
 
-  The client's connection is kept only after a complete stream: the `:complete`
-  case above, last chunk included, and not after a large body ("The body reader"),
-  whose stream has `connection: close`. Any other stream's headers then say nothing about
-  the connection, which in HTTP/1.1 means that it stays open. Every other ending
+  The client's connection is kept only after a complete stream, whatever the size of the
+  request: the `:complete` case above, last chunk included. The stream's headers say nothing
+  about the connection, which in HTTP/1.1 means that it stays open. Every other ending
   closes it: `connection: close` on every other response, and an abort. The
   server closes it too if the client asked for that, and at its own limits
   (`Telelem.Serve.ListenerSpec`).
@@ -1189,9 +1187,7 @@ defmodule Telelem.Serve.HTTP do
 
   defp finish({:returned, {:complete, ev, _private}}, slot) do
     if complete?(ev, slot) do
-      unless BodyBudget.large?(slot.bytes),
-        do: BodyBudget.kept(slot.share, client_socket(slot.conn), slot.bytes, [self()])
-
+      BodyBudget.kept(slot.share, client_socket(slot.conn), slot.bytes, [self()])
       end_stream(slot.conn)
     else
       abort!()
@@ -1441,13 +1437,10 @@ defmodule Telelem.Serve.HTTP do
   end
 
   @doc false
-  # The conn the stream header is sent from: adapter-owned headers only, the
-  # request id (already checked by the writer) exactly once, and the close after a large
-  # body ("The body reader" in the moduledoc).
-  def stream_conn(%{conn: conn, bytes: bytes}, request_id) do
-    close = if BodyBudget.large?(bytes), do: [{"connection", "close"}], else: []
-    owned(conn, @stream_headers ++ [{"x-telelem-rid", request_id} | close])
-  end
+  # The conn the stream header is sent from: adapter-owned headers only, and the
+  # request id (already checked by the writer) exactly once.
+  def stream_conn(%{conn: conn}, request_id),
+    do: owned(conn, @stream_headers ++ [{"x-telelem-rid", request_id}])
 
   defp owned(%Plug.Conn{} = conn, headers) do
     %{
