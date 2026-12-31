@@ -88,6 +88,23 @@ defmodule Telelem.Wire.Limits do
   heaps, which each collection would have to go through. That is why it is no setting of
   the whole VM.
 
+  ## Early collection
+
+  A stream's data lies outside the heaps of its processes. For such data each process has a
+  limit, its binary virtual heap: when it has met more than that, Erlang collects. The limit
+  starts at a minimum, `min_bin_vheap_size`. Erlang's own is about 360 KiB: much more than a
+  stream needs at a time, and most of it finished with. With `early_sweep/0` the minimum is
+  32 KiB. That is a setting, and no promise that a process collects at 32 KiB or never holds
+  more: Erlang rounds the number, and raises the limit of a process that really holds more.
+
+  It is a setting of the whole VM (`Telelem.Wire.Upstream.collect_early/0`), because the
+  pinned OTP takes `min_bin_vheap_size` as an option of a process and ignores it. Every
+  process that starts later gets it, and no other. So the gateway sets it once its own
+  components have started: the receipts store and others that can have large heaps keep
+  Erlang's own number. It is not only for streams: what starts later and lives as long as
+  the gateway gets it too. That is the listener with the processes around it (the owner of
+  its socket, the holder of its certificate, the fence), and a component that is restarted.
+
   `overflow: :abort` is the only action: the upstream is closed and the
   downstream ends `failed` (before commit) or `incomplete` (after commit).
   Nothing is dropped silently and the stream never resumes.
@@ -159,6 +176,12 @@ defmodule Telelem.Wire.Limits do
   the same for every request.
   """
   def full_sweep, do: [fullsweep_after: 0]
+
+  @doc """
+  The minimum for "Early collection", in words of 8 bytes: 32 KiB. Not a field: it is set
+  for the whole VM.
+  """
+  def early_sweep, do: 4_096
 
   @doc "Validates the relations between limits. Raises on an inconsistent budget."
   @spec new(keyword()) :: t()
