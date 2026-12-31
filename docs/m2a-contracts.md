@@ -236,6 +236,8 @@ Receipts report `completeness` (`complete` or `incomplete`), fixed `gaps`, and `
 
 *Limits.* The holder has at most one connection for every four slots, but at least 16: those that are idle, changing hands or being closed. One is closed after 3 seconds without a request, 60 seconds after it was opened, or after 1,000 requests, whichever comes first. The newest is used first. Any byte or close from an idle connection ends it.
 
+*After a pause.* Linux by default slows a connection down again when it has sent nothing for a moment, so a kept connection would send its next request as slowly as a new one. The launcher turns that off in the gateway container's own network (`net.ipv4.tcp_slow_start_after_idle=0`); the host's setting stays as it is. It applies to what the gateway sends. How fast a client's request reaches the gateway depends on the same setting on the client's machine.
+
 *Failure.* A kept connection is never proof that nothing was sent.
 
 | The kept connection fails | What was sent | What happens |

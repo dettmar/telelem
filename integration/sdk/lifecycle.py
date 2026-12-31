@@ -346,8 +346,9 @@ telelem: stop it with SIGTERM to this process ({g.client.pid}); exit 75 means th
     def settings(self, g):
         c = g.inspect
         h, conf = c["HostConfig"], c["Config"]
-        check("container: network, log, root filesystem, capabilities, privileges, ports", ["none", "none", True, ["ALL"], ["no-new-privileges"], {}, True],
-              [h["NetworkMode"], h["LogConfig"]["Type"], h["ReadonlyRootfs"], h["CapDrop"], h["SecurityOpt"], h["PortBindings"] or {}, h["AutoRemove"]])
+        check("container: network and its settings, log, root filesystem, capabilities, privileges, ports",
+              ["none", {"net.ipv4.tcp_slow_start_after_idle": "0"}, "none", True, ["ALL"], ["no-new-privileges"], {}, True],
+              [h["NetworkMode"], h["Sysctls"], h["LogConfig"]["Type"], h["ReadonlyRootfs"], h["CapDrop"], h["SecurityOpt"], h["PortBindings"] or {}, h["AutoRemove"]])
         ro = {"/opt/artifact/rt": self.out / "rt", "/opt/artifact/PROVENANCE": self.out / "PROVENANCE",
               "/opt/artifact/MANIFEST.sha256": self.out / "MANIFEST.sha256", "/opt/lock/with-route-store-lock": ROOT / "scripts/with-route-store-lock",
               "/sbx/boot": g.boot} | {f"/opt/route-store/{f}": ROOT / "scripts/route-store" / f for f in ("artifact_entry.sh", "boot_mounts.sh", "inetrc")}

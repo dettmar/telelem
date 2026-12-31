@@ -106,7 +106,9 @@
 #      files, BOOT_DIR, HOST_DIR) contains a comma, a double quote or a control
 #      character (each would change the --mount option list).
 # Then one foreground `docker run --rm`, by image ID with --pull never, --init=false
-# (the entry requires beam.smp to be PID 1), --network none, a read-only rootfs, no
+# (the entry requires beam.smp to be PID 1), --network none, in that network of its own
+# net.ipv4.tcp_slow_start_after_idle=0 (a kept connection sends its next request at the
+# pace it had reached; the host's own setting stays), a read-only rootfs, no
 # /tmp, --cap-drop ALL, no-new-privileges, the memory limit above and no swap
 # (--memory and --memory-swap; reaching it kills the gateway, whose own limits follow
 # from it and keep it below), the CPU limit if one was given, the caller's uid/gid, --workdir /,
@@ -403,6 +405,7 @@ if [[ $mode == boot-artifact ]]; then
   drun=(run --rm --pull never --log-driver none --name "$name" --label telelem.route-store="$mode"
     --sig-proxy=true --init=false
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+    --sysctl net.ipv4.tcp_slow_start_after_idle=0
     --memory "$memory" --memory-swap "$memory" ${cpus:+--cpus "$cpus"}
     --user "$(id -u):$(id -g)" --workdir / --no-healthcheck
     "${bmounts[@]}"
