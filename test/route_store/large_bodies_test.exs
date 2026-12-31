@@ -813,10 +813,13 @@ defmodule RouteStore.LargeBodiesTest do
 
     flood!(g, 50)
     held_words = state_words(g.c.bodies)
+    dictionary = Process.info(g.c.bodies, :dictionary)
     flood!(g, 200)
-    # Exactly what the process keeps. Its heap is no measure of that: a collected heap takes
-    # one of a few sizes, the largest of them over twice the smallest.
+    # Its state exactly, and nothing left queued or put aside. Its heap is no measure of that:
+    # a collected heap takes one of a few sizes, the largest over twice the smallest.
     assert state_words(g.c.bodies) == held_words
+    until!(fn -> Process.info(g.c.bodies, :message_queue_len) == {:message_queue_len, 0} end)
+    assert Process.info(g.c.bodies, :dictionary) == dictionary
     assert collected(g.c.bodies) <= @refusals_heap
 
     assert {Store.stats(g.c.receipts), BodyBudget.counts(g.c.bodies)} == before
