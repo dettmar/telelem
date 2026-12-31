@@ -158,7 +158,7 @@ defmodule RouteStore.CompositionTest do
     requests = div(6 * 1_024 ** 3 * 85, 100) - 200 * 1_024 ** 2
     large = 16_384 + div(requests, 9)
     assert %{limit: ^requests, large: ^large, used: 0} = state = :sys.get_state(c.bodies)
-    assert state.stream == 2_112 * 1_024
+    assert state.stream == 1_728 * 1_024
     assert c.http.bodies == c.bodies and c.http.primary.bodies == c.bodies
     assert c.http.primary.ingress.max_body_bytes == 1_048_576
     assert c.http.primary.ingress.long_body_bytes == 16_777_216
