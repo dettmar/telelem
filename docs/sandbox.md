@@ -65,7 +65,7 @@ The first run creates `$DIR`, whose parent must be a directory that only you can
 
 **To choose how much of the machine it may use,** add `--memory 512m` (whole MiB or GiB, as `512m` or `4g`) and `--cpus 0.5` to any `up`. They limit the container of that run. Without `--memory` it gets what the machine has available at that moment, so give one if other programs need memory later. How many streams the gateway serves at once follows from the memory: up to 10 with `256m`, 139 with `512m`, 397 with `1g`. It needs at least `252m` to start. If the machine has less available than you give, it follows from that instead. One more gets a 503 at once, and the client can try again. `jq -c 'select(.event == "at_limit")' "$LOG"` shows how many were refused and by which limit; keep reading the output of `up` while it runs, or send it to a file as here. `jq 'select(.event == "ready").limits' "$LOG"` shows all limits and what set them. With too little memory the gateway does not start, and the `error` event says in `needs_mib` how much would do (`docs/m2a-contracts.md` §2, "Limits from the machine").
 
-**To set the number of streams yourself,** add `--max-streams N` to any `up`. It holds for that run only, and nothing sets it for you. A lower number leaves more memory for each stream and for large bodies. With a higher one, **clients that stop reading can make the gateway run out of memory, which kills it.**
+**To set the number of streams yourself,** add `--max-streams N` to any `up`. It holds for that run only, and nothing sets it for you. A lower number leaves more memory for each stream and for large bodies. With a higher one, **clients that read slowly or stop reading can make the gateway run out of memory, which kills it.**
 
 ## 3. Use it
 

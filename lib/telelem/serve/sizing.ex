@@ -89,16 +89,18 @@ defmodule Telelem.Serve.Sizing do
 
       The others need less, worked out in the same way:
 
-        * all clients stopped at once, up to 1,583 in 4 GiB, with an idle connection for each
-          slot: 1,274 with events of 60 KB, 1,215 with 16 KB, 1,060 with 4 KB;
+        * all clients stopped at once, with an idle connection for each slot: 1,274 with events
+          of 60 KB and 1,215 with 16 KB, both with up to 1,583 streams in 4 GiB, and 1,060 with
+          4 KB, with up to 743 in 2 GiB;
         * slow clients with events of 4 KB, at 50 KB/s: 1,365. At 400 KB/s, in 512 MiB only,
           all memory above that of the idle gateway was 1,415 for each stream on average;
         * clients that read 10 tokens a second: 450, of which the stream itself is 336 on
-          average. The rest of the 1,728 is what makes a slow or a stopped one safe.
+          average. The rest of the 1,728 is room for slow and stopped ones.
 
       Slow clients were measured up to 2 GiB only, and not with events of 16 KB. Whether one
-      more stream costs more in a larger container was checked with stopped ones, up to 4 GiB:
-      it was not shown to.
+      more stream costs more in a larger container was checked only with stopped ones and events
+      of 60 KB, up to 4 GiB: it was not shown to. All this is what streams cost in these loads,
+      not proof that a full gateway stays within its memory.
     * **The body.** Each of those requests had a body of about 19 KB, which is therefore in
       the figure. A larger one costs 4.5 bytes for each byte above 16 KiB
       (`Telelem.Wire.BodyBudget.body_cost/1`): 4.17 was measured with bodies of 1 to 297 KB,
@@ -111,7 +113,7 @@ defmodule Telelem.Serve.Sizing do
 
   **The 15 % that are left** are for what these figures do not have: hours of streaming, whose
   effect on the VM's memory is not known, memory that the VM returns late, and several of the
-  worst cases together. A full load with the limits that follow from 1,728 KiB is not
+  costliest loads together. A full load with the limits that follow from 1,728 KiB is not
   measured yet.
   """
 
