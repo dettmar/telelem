@@ -39,6 +39,9 @@ defmodule RouteStore.LargeBodiesTest do
   @t 15_000
   # Shorter than the holder keeps an idle connection, which it then closes too.
   @soon 2_000
+  # For the holder of these tests, instead of 3 s: longer than any wait here, so that a
+  # connection that ends was ended, and did not expire in the holder.
+  @idle_ms 60_000
   @tenant "local"
   @route "chat"
   @token "synthetic-rehearsal-token-0001"
@@ -63,6 +66,7 @@ defmodule RouteStore.LargeBodiesTest do
     assert RawClient.values(r, "connection") == []
     assert arrivals() == [{body, :a}]
     empty!(g)
+    open!(sock)
 
     # The next request finds the upstream's connection.
     assert %{status: 200} = parsed(chat!(g))
@@ -142,6 +146,7 @@ defmodule RouteStore.LargeBodiesTest do
     end
 
     empty!(g)
+    open!(sock)
     assert_received {:a, {:request, 1, 80, _}}
     refute_received {:a, {:conn, 2, _}}
     once!()
@@ -165,6 +170,7 @@ defmodule RouteStore.LargeBodiesTest do
 
       # The VM has a suspended process collect too.
       empty!(g)
+      open!(sock)
       assert {side, true} == {side, binaries(pid) < div(@mib, 8)}
       true = :erlang.resume_process(pid)
       assert Process.alive?(pid)
@@ -175,6 +181,7 @@ defmodule RouteStore.LargeBodiesTest do
     assert %{status: 200} = RawClient.response!(sock)
     refute_received {:a, {:conn, 2, _}}
     empty!(g)
+    open!(sock)
     once!()
     stopped!(g)
   end
@@ -204,62 +211,132 @@ defmodule RouteStore.LargeBodiesTest do
     assert rest == ""
     assert arrivals() == for(b <- bodies, do: {b, :a})
     empty!(g)
+    open!(sock)
 
     # The same again, but the client is gone during the first answer.
+    gives = gives!()
     ahead!(sock, for(_ <- 1..3, do: body(4 * @mib)))
     assert_receive {:a, {:holding, n}}, @t
+    assert Map.keys(conns()) == [n]
     :ok = :inet.setopts(elem(sock, 1), linger: {true, 0})
     Process.exit(elem(sock, 1), :kill)
     writes_until_gone!(g, n)
     empty!(g)
     assert length(arrivals()) == 4
     assert_receive {:a, {:closed, ^n}}, @t
+    assert given(gives) == 0
     once!()
     stopped!(g)
   end
 
-  test "on kept connections, every other ending closes both and gives the share back", ctx do
-    g = gateway!(ctx, limit: 12 * @mib)
-    close = String.replace(@head, "\r\n\r\n", "\r\nconnection: close\r\n\r\n")
-
-    for {steps, status} <- [
-          {["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502},
-          {["HTTP/1.1 413 Large\r\ncontent-length: 2\r\n\r\n{}"], 502},
-          {[@limited], 429},
-          {["nonsense\r\n\r\n", :close], 502},
-          {[:reset], 502},
-          {[@head, chunk(event("one")), :close], :cut},
-          {[close, chunk(all("one")), @last], 200}
-        ] do
+  # The upstream itself closes only at the last two. At the others only the gateway can end it.
+  for {name, steps, status} <- [
+        {"a 500", ["HTTP/1.1 500 Oops\r\ncontent-length: 2\r\n\r\n{}"], 502},
+        {"a 413", ["HTTP/1.1 413 Large\r\ncontent-length: 2\r\n\r\n{}"], 502},
+        {"a 429", [@limited], 429},
+        {"nonsense", ["nonsense\r\n\r\n"], 502},
+        {"a reset", [:reset], 502},
+        {"a cut answer", [@head, :one, :close], :cut}
+      ] do
+    @steps steps
+    test "on kept connections, #{name}: both are closed and the share comes back", ctx do
+      g = gateway!(ctx, limit: 12 * @mib)
       {sock, n} = warm!(g)
-      script(g, steps)
-      RawClient.send!(sock, post(body(4 * @mib), @close))
-      assert {steps, status} == {steps, status(RawClient.until_closed!(sock))}
-      assert_receive {:a, {:closed, ^n}}, @t
-      empty!(g)
+      gives = gives!()
+      script(g, for(step <- @steps, do: if(step == :one, do: chunk(event("one")), else: step)))
+      body = body(4 * @mib)
+      # The client does not ask for the close.
+      RawClient.send!(sock, post(body))
+      assert status(RawClient.until_closed!(sock)) == unquote(status)
+      ended!(g, n, body, gives)
+      warm!(g)
+      stopped!(g)
     end
+  end
 
-    # During the answer: the client leaves, or a process is killed.
-    for ending <- [:leaves, :connection, :attempt] do
+  test "on kept connections, a whole answer from an upstream that wants to close: only that connection ends",
+       ctx do
+    g = gateway!(ctx, limit: 12 * @mib)
+    {sock, n} = warm!(g)
+    gives = gives!()
+    close = String.replace(@head, "\r\n\r\n", "\r\nconnection: close\r\n\r\n")
+    script(g, [close, chunk(all("one")), @last])
+    body = body(4 * @mib)
+    RawClient.send!(sock, post(body))
+    assert %{status: 200} = RawClient.response!(sock)
+    ended!(g, n, body, gives)
+    open!(sock)
+    # The trace does see one that is kept.
+    gives = gives!()
+    warm!(g)
+    assert given(gives) == 1
+    stopped!(g)
+  end
+
+  for {name, ending} <- [
+        {"the client leaves", :leaves},
+        {"the client's process is killed", :connection},
+        {"the attempt is killed", :attempt}
+      ] do
+    @tag ending: ending
+    test "on kept connections, #{name} during the answer: both are closed and the share comes back",
+         ctx do
+      g = gateway!(ctx, limit: 12 * @mib)
       {sock, n} = warm!(g)
+      gives = gives!()
       script(g, [@head, chunk(event("one")), :hold])
-      RawClient.send!(sock, post(body(4 * @mib)))
+      body = body(4 * @mib)
+      RawClient.send!(sock, post(body))
       assert_receive {:a, {:holding, ^n}}, @t
       until!(fn -> length(holders(g)) == 6 end)
 
-      if ending == :leaves do
+      if ctx.ending == :leaves do
         :ssl.close(sock)
         writes_until_gone!(g, n)
       else
-        Process.exit(process!(g, ending), :kill)
+        Process.exit(process!(g, ctx.ending), :kill)
+        RawClient.until_closed!(sock)
       end
 
-      empty!(g)
-      assert_receive {:a, {:closed, ^n}}, @t
+      ended!(g, n, body, gives)
+      warm!(g)
+      stopped!(g)
     end
-
-    stopped!(g)
   end
+
+  # The large body went over the warm connection `n`, as its second request, and that ended
+  # with it. It did not expire in the holder (`@idle_ms`), which was not even offered it.
+  defp ended!(g, n, body, gives) do
+    assert_receive {:a, {:closed, ^n}}, @t
+    {:messages, ms} = Process.info(self(), :messages)
+    assert [{^n, 2}] = for({:a, {:request, n, k, ^body}} <- ms, do: {n, k})
+    empty!(g)
+    assert given(gives) == 0
+  end
+
+  # Traces every new process, so each attempt from here on, when it gives the holder a
+  # connection. That one is closed says too little: the holder also closes one at once if its
+  # upstream closes it or still writes.
+  defp gives! do
+    session = :trace.session_create(:gives, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    1 = :trace.function(session, {Telelem.Wire.Holder, :give, 4}, true, [:local])
+    _ = :trace.process(session, :new_processes, true, [:call, :arity])
+    session
+  end
+
+  # How many connections the holder was given or offered. Ends the trace.
+  defp given(session) do
+    ref = :trace.delivered(session, :all)
+    assert_receive {:trace_delivered, :all, ^ref}, @t
+    :trace.session_destroy(session)
+    {:messages, ms} = Process.info(self(), :messages)
+    length(for {:trace, _, :call, {Telelem.Wire.Holder, :give, 4}} = m <- ms, do: m)
+  end
+
+  # The gateway has not closed it. An idle client's connection ends after 15 s, which is less
+  # than `empty!/1` waits.
+  defp open!(sock), do: assert(:ssl.recv(sock, 0, 0) == {:error, :timeout})
 
   test "a stop: the large request on kept connections is still answered, and then nothing is left",
        ctx do
@@ -303,7 +380,8 @@ defmodule RouteStore.LargeBodiesTest do
     assert %{status: 200} = RawClient.response!(sock)
     kept!(g)
     {:messages, ms} = Process.info(self(), :messages)
-    [n] = for {:a, {:request, n, _, ^body}} <- ms, do: n
+    # On a new connection: nothing was left of the earlier ones.
+    [{n, 1}] = for {:a, {:request, n, k, ^body}} <- ms, do: {n, k}
     {sock, n}
   end
 
@@ -1557,6 +1635,12 @@ defmodule RouteStore.LargeBodiesTest do
     limits = if limit = opts[:limit], do: %{limits | large: limit}, else: limits
     {:ok, c} = C.start(Map.put(spec, :limits, limits))
     on_exit(fn -> C.stop(c) end)
+    # `Holder.start_link/1` accepts no longer time than its own.
+    holder = Telelem.Wire.Holder.current(c.holder)
+
+    %{limits: %{idle_ms: @idle_ms}} =
+      :sys.replace_state(holder, &put_in(&1.limits.idle_ms, @idle_ms))
+
     c = if ms = opts[:body_ms], do: put_in(c.http.primary.ingress.body_ms, ms), else: c
     %{c: c, ca: pki.ca, does: does, port: listen!(pki, c.http)}
   end
