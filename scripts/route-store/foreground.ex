@@ -389,7 +389,11 @@ defmodule RouteStore.Foreground.Composition do
   #      its own tenant's receipts; the store answers another tenant's request as it does a missing one. Only with an
   #      operator are the route operations on, under @ops_path and as MCP tools at
   #      @mcp_path, over the step-5 context, and the page that calls them at @ui_path;
-  #      otherwise their paths are a 404 like any unknown one.
+  #      otherwise their paths are a 404 like any unknown one;
+  #   7. Telelem.Wire.Upstream.collect_early/0, a setting of the whole VM that every
+  #      later process gets: those of the streams, but also the listener with its socket's
+  #      owner, SNI holder and fence, and a component that is restarted, such as a successor
+  #      of the authority. The components above, some of which have large heaps, do not.
   #
   # PID ownership: each component is started linked with trap_exit set only for the
   # duration of start/1, then unlinked at once and monitored; any EXIT message of a
@@ -605,6 +609,7 @@ defmodule RouteStore.Foreground.Composition do
 
     case result do
       {:ok, comp, _acc} ->
+        :ok = Upstream.collect_early()
         {:ok, comp}
 
       {:error, acc} ->

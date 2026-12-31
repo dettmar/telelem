@@ -1148,6 +1148,19 @@ defmodule Telelem.Wire.Upstream do
   @spec limit_read_ahead() :: :ok
   def limit_read_ahead, do: Application.put_env(:ssl, :internal_active_n, Limits.tls_reads())
 
+  @doc """
+  Sets the minimum binary virtual heap (`min_bin_vheap_size`) of every process that starts
+  from now on, short-lived or not, to `Limits.early_sweep/0` words, instead of about 360 KiB.
+  They then tend to collect earlier; it does not fix when (`Limits`, "Early collection").
+  It is for the whole VM: call it once the processes with large heaps have started, and
+  before the first stream.
+  """
+  @spec collect_early() :: :ok
+  def collect_early do
+    _ = :erlang.system_flag(:min_bin_vheap_size, Limits.early_sweep())
+    :ok
+  end
+
   @doc false
   # The list that Mint would build for `versions` at every connection, built by Mint
   # from the running OTP, once per VM. It depends on the loaded code and on what

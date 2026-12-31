@@ -240,6 +240,56 @@ defmodule RouteStore.StoppedClientTest do
     :ssl.close(s.sock)
   end
 
+  # `Telelem.Wire.Limits`, "Early collection". The number that this VM has before is made
+  # another one than Erlang's own, so that nothing here depends on it. This reads the setting
+  # of each process, not when it collects. What starts after the composition gets it, however
+  # long it lives: here the listener and its socket's owner. The shipped gateway's SNI holder
+  # and fence start then too, but `Telelem.Serve.Listener` does not run here (`listen!/3`).
+  test "a stream's processes and the listener get the early collection minimum, the components started before it do not",
+       ctx do
+    {:min_bin_vheap_size, default} = :erlang.system_info(:min_bin_vheap_size)
+    :erlang.system_flag(:min_bin_vheap_size, 1_000_000)
+    on_exit(fn -> :erlang.system_flag(:min_bin_vheap_size, default) end)
+
+    g = gateway!(ctx, Keyword.delete(Listener.tls_options(), :sni_fun))
+    :erlang.trace(g.c.bodies, true, [:receive])
+    s = stopped!(g)
+    assert_receive {:trace, _, :receive, {:"$gen_cast", {:collect, _, [coordinator]}}}, @t
+    :erlang.trace(g.c.bodies, false, [:receive])
+    assert StreamProcesses.started(coordinator) == Telelem.Handoff
+
+    assert [%{holders: holders}] = Map.values(:sys.get_state(g.c.bodies).shares)
+
+    stream =
+      Enum.uniq([coordinator | Enum.flat_map([holders, s.client_tls, s.up_tls], &Map.values/1)])
+
+    assert length(stream) == 7
+    # 32 KiB, or what Erlang rounds it to.
+    for pid <- stream, do: assert(vheap(pid) in 4_096..8_191)
+
+    {:ok, tests} = ExUnit.fetch_test_supervisor()
+    bandit = child(tests, :listener)
+    for pid <- [bandit, child(bandit, :listener)], do: assert(vheap(pid) in 4_096..8_191)
+
+    [_ | _] =
+      parts = for {_, pid, _, _} <- Supervisor.which_children(g.c.instance), is_pid(pid), do: pid
+
+    for pid <- [g.c.instance, g.c.receipts, g.c.bodies, g.c.holder, g.c.switch] ++ parts,
+        do: assert(vheap(pid) >= 1_000_000)
+
+    :ssl.close(s.sock)
+  end
+
+  defp child(supervisor, id) do
+    {_, pid, _, _} = List.keyfind(Supervisor.which_children(supervisor), id, 0)
+    pid
+  end
+
+  defp vheap(pid) do
+    {:garbage_collection, gc} = Process.info(pid, :garbage_collection)
+    gc[:min_bin_vheap_size]
+  end
+
   # `Telelem.Wire.Limits`, "Full collection". The default of this VM is made another one than
   # its own, so that nothing here depends on it.
   test "four processes of a stream collect in full each time, and no other", ctx do
