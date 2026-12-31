@@ -116,8 +116,9 @@ defmodule Telelem.Wire.BodyBudget do
   What a client sends ahead of its turn on a kept connection. The gateway reads a few hundred
   KB of it at most, and the kernel keeps the rest, up to the connection's receive buffer. That
   grows with the bodies that were read on the connection, to at most the third number of
-  `net.ipv4.tcp_rmem`: 6 MiB by default, which bodies of 1 MiB reach too. **Where a host has
-  set it higher,** larger bodies also let it grow further.
+  `net.ipv4.tcp_rmem`: 6 MiB by default, which bodies of 1 MiB reach too. The launcher sets
+  that number for the gateway's container, whatever the host has. It is a limit for each
+  connection and not for all of them, so this memory has no bound of its own.
   """
   use GenServer
 

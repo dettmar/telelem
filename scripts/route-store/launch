@@ -108,7 +108,9 @@
 # Then one foreground `docker run --rm`, by image ID with --pull never, --init=false
 # (the entry requires beam.smp to be PID 1), --network none, in that network of its own
 # net.ipv4.tcp_slow_start_after_idle=0 (a kept connection sends its next request at the
-# pace it had reached; the host's own setting stays), a read-only rootfs, no
+# pace it had reached) and net.ipv4.tcp_rmem="4096 131072 6291456" (Linux's own numbers:
+# the most that the kernel keeps unread for one connection does not depend on the host;
+# not a limit for all of them together); the host's own settings stay. A read-only rootfs, no
 # /tmp, --cap-drop ALL, no-new-privileges, the memory limit above and no swap
 # (--memory and --memory-swap; reaching it kills the gateway, whose own limits follow
 # from it and keep it below), the CPU limit if one was given, the caller's uid/gid, --workdir /,
@@ -406,6 +408,7 @@ if [[ $mode == boot-artifact ]]; then
     --sig-proxy=true --init=false
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges
     --sysctl net.ipv4.tcp_slow_start_after_idle=0
+    --sysctl "net.ipv4.tcp_rmem=4096 131072 6291456"
     --memory "$memory" --memory-swap "$memory" ${cpus:+--cpus "$cpus"}
     --user "$(id -u):$(id -g)" --workdir / --no-healthcheck
     "${bmounts[@]}"
