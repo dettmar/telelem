@@ -384,26 +384,47 @@ defmodule RouteStore.RouteSwitchTest do
     stopped!(g)
   end
 
-  test "a body that is broken off ends a trial without a result", ctx do
+  test "bodies that break off never reach the switch: they take no trial, and many do not end the use of a healthy backup",
+       ctx do
     g = gateway!(ctx)
+
+    broken! = fn n ->
+      before = health(g)
+
+      for _ <- 1..n do
+        sock = RawClient.connect!(g.port, [g.ca])
+        RawClient.send!(sock, unfinished("y"))
+        :ssl.close(sock)
+      end
+
+      # Each had its process since its handshake. So they are all over when none is left.
+      until!(fn -> connections() == [] end)
+      assert health(g) == before
+    end
+
+    # Ten would end the stay. The next client would then get the preferred one's failure.
+    set(g, a: :e500)
     away!(g)
+    broken!.(10)
+    assert SwitchLog.take(g.log) == []
+    assert ask!(g) == {200, "b"}
+
+    # The trial is still there for the next request, and brings the traffic back.
+    set(g, a: :ok)
     due!(g)
-    %{due: due} = health(g)
-
-    sock = RawClient.connect!(g.port, [g.ca])
-    RawClient.send!(sock, unfinished("y"))
-    :ssl.close(sock)
-
-    # One look at both: chosen, and over.
-    until!(fn -> match?(%{trial: nil, since_trial: 0}, health(g)) end)
-    assert [{:choose, {:trial, _} = trial}, {trial, :none}] = SwitchLog.take(g.log)
-    # Neither a failure nor a wait: only the limit of one request in ten holds.
-    assert %{on: :backup, due: ^due} = health(g)
-    assert each_once!(g) == %{}
+    SwitchLog.take(g.log)
+    broken!.(1)
+    assert SwitchLog.take(g.log) == []
+    assert ask!(g) == {200, "a"}
+    assert [{:choose, {:trial, _} = trial} | reports] = SwitchLog.take(g.log)
+    assert {trial, :complete} in reports
+    assert on(g) == :preferred
+    each_once!(g)
     stopped!(g)
   end
 
-  test "a silent trial, and a body that never arrives, end at the route's deadline", ctx do
+  test "a silent trial ends at the route's deadline; a body that never arrives ends there too, and takes no trial",
+       ctx do
     g = gateway!(ctx, [], 700)
     set(g, a: :silent)
     away!(g)
@@ -423,10 +444,12 @@ defmodule RouteStore.RouteSwitchTest do
 
     away!(g)
     due!(g)
+    before = health(g)
     sock = RawClient.connect!(g.port, [g.ca])
     RawClient.send!(sock, unfinished("z"))
     assert %{status: 408} = parsed(RawClient.until_closed!(sock))
-    assert [{:choose, {:trial, _} = trial}, {trial, :none}] = SwitchLog.take(g.log)
+    assert SwitchLog.take(g.log) == []
+    assert health(g) == before
 
     each_once!(g)
     stopped!(g)
@@ -487,6 +510,14 @@ defmodule RouteStore.RouteSwitchTest do
   defp announced(bytes) do
     headers = [{"authorization", "Bearer " <> @token}, {"content-length", "#{bytes}"}]
     RawClient.request("POST", "/v1/chat/completions", headers)
+  end
+
+  # The open connections of the gateway with the switch.
+  defp connections do
+    {:ok, tests} = ExUnit.fetch_test_supervisor()
+    [listener] = for {:listener, pid, _, _} <- Supervisor.which_children(tests), do: pid
+    {:ok, pids} = ThousandIsland.connection_pids(listener)
+    pids
   end
 
   # A request without the last 100 bytes of its body.
