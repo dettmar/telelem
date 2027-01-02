@@ -11,8 +11,8 @@ defmodule RouteStore.EarlyAnswerTest do
   The test itself plays the preferred deployment "a", so that it decides what has arrived when.
   "b" is a `Telelem.Test.Wire.Peer` that reports every body it gets.
 
-  An answer with the end of the connection before the connect is done is another matter: that is
-  a failed connect, nothing is sent to "a", and the request goes to the backup.
+  If the connect returns an error, nothing is sent to "a" and the request goes to the backup, also
+  if "a" had answered by then. The error decides, not when "a" closed.
 
   Not covered: a kept connection that is found touched before the request (`wire_holder_test.exs`),
   and answers after the whole request (`refusal_retry_test.exs`).
@@ -47,8 +47,8 @@ defmodule RouteStore.EarlyAnswerTest do
 
   # The writes fail: the answer and the end of the connection are there before the first one.
   # The coordinator is held until then, so the attempt cannot be faster. Nor can it be slower: "a"
-  # answers only once the attempt asks for the permission to send. Before that the connect may not
-  # be done, and its end is then a failed connect (the next test).
+  # answers only once the attempt asks for the permission to send. Before that the connect may still
+  # return an error, and then the backup is right (the next test).
   for how <- [:reset, :close, :fin, :notify],
       {bytes, long} <- [{900_000, false}, {2 * @mib, true}] do
     @how how
@@ -80,17 +80,18 @@ defmodule RouteStore.EarlyAnswerTest do
   end
 
   # The attempt is held in its connect until the answer and the end are there. OTP then refuses the
-  # options that the connect still sets, and the answer is lost with the connection. It never had
-  # the permission to send, so the backup's is the only send.
+  # options that the connect still sets, so the connect returns an error, and the answer is lost.
+  # The attempt never had the permission to send, so the backup's is the only send.
   for how <- [:reset, :close, :fin, :notify] do
     @how how
-    test "answered before the connect is done, then #{how}: a failed connect, and only the backup is sent the request",
+    test "answered before the connect is done, then #{how}: the connect returns an error, and only the backup is sent the request",
          ctx do
       g = gateway!(ctx, [])
 
       for status <- [nil | @never ++ @failing] do
         home!(g)
         {client, t} = accepted!(g, body(900_000))
+        hello!(t)
         [attempt] = attempts()
         true = :erlang.suspend_process(attempt)
         up = handshake!(t)
@@ -198,6 +199,20 @@ defmodule RouteStore.EarlyAnswerTest do
     client = Task.async(fn -> chat!(g, body) end)
     {:ok, t} = :ssl.transport_accept(g.listen, @t)
     {client, t}
+  end
+
+  # Waits until the gateway has sent its ClientHello. A connection can be accepted before the attempt
+  # has started TLS on it; from here on the TLS process needs the attempt for nothing.
+  defp hello!(t) do
+    {:ok, here} = :inet.sockname(elem(t, 1))
+    {:ok, peer} = :inet.peername(elem(t, 1))
+
+    until!(fn ->
+      Enum.any?(Port.list(), fn p ->
+        :inet.sockname(p) == {:ok, peer} and :inet.peername(p) == {:ok, here} and
+          match?({:ok, [send_oct: n]} when n > 0, :inet.getstat(p, [:send_oct]))
+      end)
+    end)
   end
 
   # Reads nothing after the handshake. `near` is the gateway's end, in the same VM.

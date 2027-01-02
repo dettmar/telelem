@@ -76,7 +76,7 @@ The coordinator assigns consecutive per-request sequence numbers starting at one
 | A timeout, a failed send or a broken connection, when a part of an answer is there that the gateway has not read, whatever its status, or whose head is incomplete without a 5xx, 429, 408 or 401, or that is no HTTP | No | No, as a precaution: it can be an answer about the request |
 | An error event, or a stream that the gateway cannot use | No | Backup |
 | A timeout | No | Backup, but not on a long route |
-| A failed connect other than a refusal: a timeout, TLS, or an upstream that closes the connection before the gateway has set it up, also if it sent an answer that nobody asked for | No | Backup, on a long route too. Nothing was sent to the first |
+| A failed connect other than a refusal: the gateway's connect returned an error, for example a timeout, TLS, or a connection that was gone before its socket options were set. This error decides, not when the upstream closed or whether it had sent an answer by then | No | Backup, on a long route too. Nothing was sent to the first |
 | Any other status, such as 400, 404, 413 or 422, or a 200 that is no event stream, **also if the rest of that answer breaks off or times out, or if it came before the whole request was sent** | No | No. The request is the problem |
 | An event or a held start of a stream above the size limits | No | No, as a precaution (below) |
 | The request's deadline, a client that is gone, a lost authority, no slot for the first attempt | No | No |
