@@ -12,13 +12,15 @@ The artifact identity is the one that the build printed. It is kept as the last 
 worked out again from the content: a changed artifact would then confirm itself. A refused artifact is never rebuilt unasked.
 
 Files, in ~/.local/state/telelem/checkout-KEY/, one private folder for each checkout. Nothing in it is ever removed here:
-  checkout              the path of the checkout
-  lock                  held while start or stop runs
   artifacts/COMMIT-IMAGE-IDENTITY/   a finished build
   artifacts/building-*  a build that did not finish; never used. replaced-*: put aside by --rebuild
   sandbox-N/            the --dir of `up`: route and keys. A new N only if the first run of the last one never finished
   logs/                 the output of every build and of every `up`
-  run.json              the last `up`: its process, its logs and what it was started with
+  run.json              the last `up`: its logs and what it was started with. That process holds a lock on it while it lives
+
+The kernel keeps what must not be wrong, and frees it with the process: the folder itself is locked while start or stop runs, and
+run.json while its `up` lives. So no process is on record that could be another one later. Only this user (and root) can write in
+the folder, and whoever can do that can change this script too. The checks there are against accidents, not against them.
 """
 import contextlib
 import fcntl
@@ -26,9 +28,9 @@ import hashlib
 import json
 import os
 import re
-import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -38,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = "integration/m2a/route-store/boot_fixture.exs"  # with scripts/ and lib/, what `up` compares with the commit
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another, as for scripts/setup
 READY_S, STOP_S = 180, 30
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 STEPS = {"check": "machine and checkout", "build": "build", "start": "check and start", "ready": "ready"}
 PATTERNS = {  # as in scripts/telelem, but before a build
     "--memory": (r"[1-9][0-9]{0,6}[mg]", "whole MiB or GiB, as 512m or 4g"),
@@ -45,6 +48,8 @@ PATTERNS = {  # as in scripts/telelem, but before a build
     "--max-streams": (r"[1-9][0-9]{0,4}", "a whole number from 1 to 99999"),
     "--deadline-ms": (r"[1-9][0-9]{0,6}", "a whole number from 1 to 3900000"),
 }
+# The keys of run.json.
+RECORD = {"checkout", "commit", "image_id", "artifact_sha256", "sandbox_dir", "options", "log", "messages"}
 FIRST_ONLY = ("--deadline-ms", "--retry-failures")  # of `up`: they stay with the route for good
 USAGE = """usage: telelem start [--json] [--rebuild] [--memory SIZE] [--cpus N] [--max-streams N]
                      [--deadline-ms N] [--retry-failures]
@@ -195,37 +200,34 @@ def unusable(what):
                 "Find out who changed it. If it is of no use any more, move it away, then run the same command again.")
 
 
-def state_folder():
-    """This checkout's folder. Anything in it that is a symlink or someone else's is refused before a file is opened or written."""
-    parent = Path(os.path.expanduser("~")).resolve() / ".local/state"
-    parent.mkdir(parents=True, exist_ok=True)
-    base = parent.resolve() / "telelem"
-    state = base / f"checkout-{hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]}"
-    for folder in (base, state, state / "artifacts", state / "logs"):
-        with contextlib.suppress(FileExistsError):
-            folder.mkdir(mode=0o700)
-        found = folder.lstat()
-        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
-            raise unusable(f"{folder} must be a folder of yours that is closed to others (mode 700), and no symlink")
-    for x in [*state.iterdir(), *state.glob("artifacts/*"), *state.glob("logs/*")]:
-        with contextlib.suppress(FileNotFoundError):  # renamed by another start just now
-            if x.is_symlink() or x.lstat().st_uid != os.geteuid():
-                raise unusable(f"{x} must be yours and no symlink")
-    with contextlib.suppress(FileExistsError), open(state / "checkout", "x") as f:
-        f.write(f"{ROOT}\n")
-    return state
+def private(folder):
+    """That folder, made if it is not there. A symlink, or one that others can use, is refused."""
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(mode=0o700)
+    found = folder.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+        raise unusable(f"{folder} must be a folder of yours that is closed to others (mode 700), and no symlink")
+    return folder
 
 
 @contextlib.contextmanager
-def locked(state):
-    """One start or stop at a time. The kernel frees the lock with the process, so a killed one leaves nothing behind."""
-    with open(state / "lock", "a") as f:
+def state_folder():
+    """This checkout's folder, for one start or stop at a time. What is in it is looked at only under the lock."""
+    parent = Path(os.path.expanduser("~")).resolve() / ".local/state"
+    parent.mkdir(parents=True, exist_ok=True)
+    state = private(private(parent.resolve() / "telelem") / f"checkout-{hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]}")
+    lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             say("another start or stop runs for this checkout: waiting for it")
-            fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        for name in ("artifacts", "logs"):
+            private(state / name)
+        yield state
+    finally:
+        os.close(lock)
 
 
 def artifact(state, commit, image, rebuild):
@@ -260,6 +262,7 @@ def sandbox(state, options):
     folder = state / f"sandbox-{max(numbers, default=1)}"
     if not os.path.lexists(folder):
         return folder
+    private(folder)
     if not os.path.lexists(folder / "complete") and not any((folder / "runs").glob("*")):
         return state / f"sandbox-{max(numbers) + 1}"
     if given := [x for x in FIRST_ONLY if x in options]:
@@ -270,70 +273,57 @@ def sandbox(state, options):
 
 # ── the gateway's process ──
 
-def started(pid):
-    """When a living process started, in the kernel's own count, or None. With the boot ID it is that process and no later one."""
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
-    except OSError:
-        return None
-    return None if fields[0] in "ZX" else fields[19]
+def unfollowed(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW)
 
 
-def boot_id():
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+def gateway(state):
+    """The PID of the `up` that run.json is about, or None if it has ended. Asked of the kernel: launch() has that process lock the
+    file. The lock outlasts every exec, up to the docker client, is not passed on to children, and goes when the process does."""
+    form = "hhqqi4x"  # struct flock, 64 bits
+    with open(state / "run.json", opener=unfollowed) as f:
+        kind, *_, pid = struct.unpack(form, fcntl.fcntl(f, fcntl.F_GETLK, struct.pack(form, fcntl.F_WRLCK, 0, 0, 0, 0)))
+    if kind != fcntl.F_UNLCK and not pid:
+        raise Fail("gateway_not_visible", "The gateway runs, but its process cannot be seen from here. Nothing was signalled.",
+                   "Run the same command where start ran: outside this container or sandbox.")
+    return None if kind == fcntl.F_UNLCK else pid
 
 
-def same(last, fd):
-    """Whether the process that the pidfd holds is the recorded `up`: its start time, and the run's log as its output."""
-    until = time.monotonic() + 2
-    while started(last["pid"]) == last["started"]:
-        ours = False
-        with contextlib.suppress(OSError):
-            ours = os.path.samestat(os.stat(f"/proc/{last['pid']}/fd/1"), os.stat(last["log"]))
-        # If it has not ended by now, then /proc told of this process and not of a later one with its number.
-        if select.select([fd], [], [], 0 if ours else 0.05)[0]:
-            return False
-        if ours:
-            return True
-        if time.monotonic() > until:  # not at once: a shell points its output elsewhere for a moment
-            raise unusable(f"Process {last['pid']}, which run.json names, is not a gateway that start started")
-    return False
+def launch(state, last, command):
+    """`up`, as a process that the next start or stop knows, whenever this one ends. Until it has its own lock it shares the one on
+    the folder, so the next command waits for that. Signals wait until wait() can deal with them."""
+    new = state / "run.json.new"
+    new.unlink(missing_ok=True)
+    with open(new, "x") as record, open(last["log"], "xb") as o, open(last["messages"], "xb") as e:
+        json.dump(last, record)
+        record.flush()
+        new.replace(state / "run.json")
+
+        def known():
+            fcntl.lockf(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        # A session of its own: neither Ctrl-C nor a closed terminal may end a gateway that is ready.
+        return subprocess.Popen(command, cwd=ROOT, env=environment(), stdin=subprocess.DEVNULL, stdout=o, stderr=e,
+                                start_new_session=True, pass_fds=[record.fileno()], preexec_fn=known)
 
 
-@contextlib.contextmanager
-def process(last):
-    """A pidfd of the recorded `up`, or None if it has ended. A signal through it cannot reach another process."""
-    fd = None
-    if last["boot_id"] == boot_id():
-        with contextlib.suppress(ProcessLookupError):
-            fd = os.pidfd_open(last["pid"])
-    try:
-        yield fd if fd is not None and same(last, fd) else None
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
-def alive(last):
-    with process(last) as fd:
-        return fd is not None
-
-
-def ended(last, seconds):
-    until = time.monotonic() + seconds
-    while alive(last):
+def terminate(state):
+    """SIGTERM to the recorded `up`, if it lives. True once it has ended."""
+    if pid := gateway(state):
+        with contextlib.suppress(ProcessLookupError):  # it has just ended
+            fd = os.pidfd_open(pid)
+            try:
+                if gateway(state) == pid:  # then fd is that process, and no later one with its number
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+            finally:
+                os.close(fd)
+    until = time.monotonic() + STOP_S
+    while gateway(state):
         if time.monotonic() > until:
             return False
         time.sleep(0.05)
     return True
-
-
-def terminate(last):
-    """SIGTERM to the recorded `up`, if it is still that process. True once it has ended."""
-    with process(last) as fd, contextlib.suppress(ProcessLookupError):
-        if fd is not None:
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
-    return ended(last, STOP_S)
 
 
 def event(last, name):
@@ -349,20 +339,16 @@ def in_order(last):
 
 
 def recorded(state):
-    """run.json, or None if there is none. Only what start itself writes there is believed."""
-    path, logs = state / "run.json", re.escape(f"{state}/logs/up-") + "[0-9TZ]+-[0-9a-f]{6}"
-    form = {"commit": "[0-9a-f]{40}", "image_id": "sha256:[0-9a-f]{64}", "artifact_sha256": "[0-9a-f]{64}", "boot_id": "[0-9a-f-]{36}",
-            "pid": "[1-9][0-9]{0,6}", "started": "[0-9]+", "sandbox_dir": re.escape(f"{state}/sandbox-") + "[1-9][0-9]*",
-            "log": logs + r"\.jsonl", "messages": logs + r"\.err"}
+    """run.json, or None if there is none. Nothing in it decides what is signalled or written."""
+    path = state / "run.json"
     try:
-        last = json.loads(path.read_text())
-        good = (last.keys() == {*form, "options"} and type(last["pid"]) is int and type(last["options"]) is dict
-                and all(re.fullmatch(form[k], str(last[k])) for k in form))
+        with open(path, opener=unfollowed) as f:
+            last = json.load(f)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, AttributeError):
-        good = False
-    if not good:
+    except (OSError, ValueError):
+        last = None
+    if not isinstance(last, dict) or last.keys() != RECORD:
         raise unusable(f"{path} is not as start wrote it")
     return last
 
@@ -395,11 +381,10 @@ def start(rebuild, options):
     progress.begin("check")
     machine()
     commit, image = last_commit(), runner_image()
-    state = state_folder()
-    with locked(state):
+    with state_folder() as state:
         last = recorded(state)
-        if last and alive(last):
-            return running(last, commit, rebuild, options)
+        if last and gateway(state):
+            return running(state, last, commit, rebuild, options)
         folder = sandbox(state, options)
         if ids := holders(folder):
             raise busy(ids)
@@ -411,24 +396,15 @@ def start(rebuild, options):
 
         progress.begin("start")
         stem = state / f"logs/up-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(3).hex()}"
-        last = {"commit": commit, "image_id": image, "artifact_sha256": identity, "sandbox_dir": str(folder), "options": options,
-                "log": f"{stem}.jsonl", "messages": f"{stem}.err", "boot_id": boot_id()}
+        last = {"checkout": str(ROOT), "commit": commit, "image_id": image, "artifact_sha256": identity, "sandbox_dir": str(folder),
+                "options": options, "log": f"{stem}.jsonl", "messages": f"{stem}.err"}
         flags = [x for pair in options.items() for x in pair if x is not None]
-        with open(last["log"], "xb") as o, open(last["messages"], "xb") as e:
-            # It becomes `up` only at the word of wait(), after run.json names it. If this process ends before, the pipe closes and
-            # nothing is started. A session of its own: neither Ctrl-C nor a closed terminal may end a gateway that is ready.
-            up = subprocess.Popen(["bash", "-c", 'read -r && exec "$0" "$@" </dev/null', ROOT / "scripts/telelem", "up", "--sandbox", "--dir", folder, "--out", out, "--artifact-sha256", identity, *flags],
-                                  cwd=ROOT, env=environment(), stdin=subprocess.PIPE, stdout=o, stderr=e, start_new_session=True)
-        last |= {"pid": up.pid, "started": started(up.pid)}
-        new = state / "run.json.new"
-        new.unlink(missing_ok=True)
-        with open(new, "x") as f:
-            json.dump(last, f)
-        new.replace(state / "run.json")
-        return wait(last, up)
+        up = launch(state, last, [ROOT / "scripts/telelem", "up", "--sandbox", "--dir", folder, "--out", out,
+                                  "--artifact-sha256", identity, *flags])
+        return wait(state, last, up)
 
 
-def running(last, commit, rebuild, options):
+def running(state, last, commit, rebuild, options):
     """What start says about a gateway that runs already, or still starts because an earlier start was cut off."""
     if last["commit"] != commit:
         raise Fail("other_commit_running", f"The gateway of commit {last['commit'][:7]} runs; the last commit is {commit[:7]}.",
@@ -441,22 +417,20 @@ def running(last, commit, rebuild, options):
         return result(last, True)
     say("an earlier start was cut off: waiting for its gateway")
     progress.begin("start")
-    return wait(last, None)
+    return wait(state, last, None)
 
 
-def wait(last, up):
+def wait(state, last, up):
     """The result once the gateway is ready. Whatever else ends this wait, a signal too, the gateway is told to stop."""
     until = time.monotonic() + READY_S
     try:
-        if up:
-            with contextlib.suppress(BrokenPipeError), up.stdin:
-                up.stdin.write(b"\n")
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
         while not event(last, "ready"):
-            if not alive(last):
+            if not gateway(state):
                 if not event(last, "ready"):  # it may have come just before the end
-                    raise refused(last, up.wait() if up else None)
+                    raise refused(last, up.wait(STOP_S) if up else None)
             if time.monotonic() > until:
-                gone = terminate(last)
+                gone = terminate(state)
                 raise Fail("not_ready", f"The gateway was not ready after {READY_S} s and was told to stop. It has "
                            f"{'ended' if gone else 'not ended'}.\n{tail(Path(last['messages']))}",
                            "Read the log, then start again." if gone else recovery(holders(Path(last["sandbox_dir"]))), log=last["log"], status=1)
@@ -467,7 +441,7 @@ def wait(last, up):
         progress.done()
         return found
     except BaseException:
-        terminate(last)
+        terminate(state)
         raise
 
 
@@ -512,14 +486,13 @@ def result(last, before):
 
 def stop(*_):
     progress.begin("stop")
-    state = state_folder()
-    with locked(state):
+    with state_folder() as state:
         last = recorded(state)
-        before = not last or not alive(last)
+        before = not last or not gateway(state)
         if not last or before and in_order(last):
             return {"already_stopped": True, "log": last and last["log"], "next_command": None}, "No gateway of this checkout runs."
         folder = Path(last["sandbox_dir"])
-        if not before and not terminate(last):
+        if not before and not terminate(state):
             raise Fail("stop_unconfirmed", f"The gateway was told to stop and has not ended after {STOP_S} s.", recovery(holders(folder)),
                        log=last["log"], status=1)
         if in_order(last):
@@ -541,7 +514,7 @@ def main(argv):
     def interrupted(number, _):
         raise Fail("interrupted", f"Interrupted by {signal.Signals(number).name}.", "Run the same command again: finished steps are kept.",
                    f"scripts/telelem {command}", status=1)
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for number in SIGNALS:
         if signal.getsignal(number) != signal.SIG_IGN:  # as under nohup
             signal.signal(number, interrupted)
     status = 0
