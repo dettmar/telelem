@@ -208,10 +208,12 @@ defmodule RouteStore.StartStopTest do
   defp state(top), do: top |> Path.join("home/.local/state/telelem/checkout-*") |> Path.wildcard()
   defp record(top), do: for(s <- state(top), do: JSON.decode!(File.read!("#{s}/run.json")))
 
+  # Every process of this test, on record or not: they all inherit its environment.
   defp pids(top) do
-    for s <- state(top),
-        {:ok, text} <- [File.read("#{s}/run.json")],
-        do: "#{JSON.decode!(text)["pid"]}"
+    for env <- Path.wildcard("/proc/[0-9]*/environ"),
+        {:ok, text} <- [File.read(env)],
+        "UP_TEST_TOP=#{top}" in String.split(text, <<0>>),
+        do: env |> Path.dirname() |> Path.basename()
   end
 
   defp artifacts(t),
@@ -562,5 +564,137 @@ defmodule RouteStore.StartStopTest do
     assert {1, %{"code" => "not_running"}} = telelem(t, ["stop"])
     assert File.exists?("/proc/#{pid}")
     cmd!("kill", ["#{pid}"])
+  end
+
+  # Runs Python with the script's names in `m`, to stop it at one exact point.
+  defp python(t, code, args) do
+    load = ~S"""
+    import os, sys
+    m = {"__name__": "m", "__file__": sys.argv[1]}
+    exec(compile(open(sys.argv[1]).read(), sys.argv[1], "exec"), m)
+    """
+
+    args = ["-I", "-B", "-c", load <> code, Path.join(t.checkout, "scripts/telelem-start") | args]
+    System.cmd("python3", args, env: env(t), stderr_to_stdout: true)
+  end
+
+  defp unusable(t) do
+    for command <- ~w(start stop) do
+      assert {2, %{"code" => "state_unusable", "next_command" => nil} = answer} =
+               telelem(t, [command])
+
+      answer["message"]
+    end
+  end
+
+  test "a run.json that start did not write is refused, and the process it names is left alone",
+       t do
+    assert {0, _} = telelem(t, ["start"])
+    assert {0, _} = telelem(t, ["stop"])
+    [state] = state(t.top)
+    [good] = record(t.top)
+    write = &File.write!("#{state}/run.json", &1)
+
+    # A living process of this user, with its true start time.
+    other = Port.open({:spawn_executable, System.find_executable("sleep")}, args: ["60"])
+    pid = other |> Port.info() |> Keyword.fetch!(:os_pid)
+    stat = "/proc/#{pid}/stat" |> File.read!() |> String.split(") ") |> List.last()
+    started = stat |> String.split() |> Enum.at(19)
+    write.(JSON.encode!(%{good | "pid" => pid, "started" => started}))
+    unusable(t)
+    assert File.exists?("/proc/#{pid}")
+    cmd!("kill", ["#{pid}"])
+
+    for bad <- [
+          %{good | "pid" => "7"},
+          %{good | "pid" => -1},
+          %{good | "log" => "#{t.top}/stderr"},
+          %{good | "sandbox_dir" => "#{state}/sandbox-1/../../x"},
+          Map.delete(good, "started"),
+          []
+        ] do
+      write.(JSON.encode!(bad))
+      unusable(t)
+    end
+
+    write.("{")
+    unusable(t)
+    write.(JSON.encode!(good))
+    assert {0, %{"already_stopped" => true}} = telelem(t, ["stop"])
+  end
+
+  test "the signal goes to the process that was checked, not to its number", t do
+    code = ~S"""
+    import subprocess
+    log = sys.argv[2]
+    p = subprocess.Popen(["sleep", "60"], stdout=open(log, "wb"))
+    def by_number(*_): raise SystemExit("signalled by number")
+    os.kill = by_number
+    last = {"pid": p.pid, "started": m["started"](p.pid), "boot_id": m["boot_id"](), "log": log}
+    assert m["terminate"](last) and p.wait() == -15
+    """
+
+    assert {"", 0} = python(t, code, [Path.join(t.top, "log")])
+  end
+
+  test "a symlink in the state folder is refused, and nothing is written through it", t do
+    assert {0, _} = telelem(t, ["stop"])
+    [state] = state(t.top)
+    file = Path.join(t.top, "outside-file")
+    folder = Path.join(t.top, "outside-folder")
+    File.write!(file, "kept")
+    File.mkdir!(folder)
+    File.chmod!(folder, 0o700)
+
+    for {name, target} <- [
+          {"checkout", file},
+          {"lock", file},
+          {"run.json", file},
+          {"run.json.new", file},
+          {"logs", folder},
+          {"artifacts", folder},
+          {"sandbox-1", folder}
+        ] do
+      link = Path.join(state, name)
+      File.rm_rf!(link)
+      File.ln_s!(target, link)
+      for message <- unusable(t), do: assert(message =~ link)
+      assert File.read!(file) == "kept" and File.ls!(folder) == []
+      File.rm!(link)
+    end
+
+    base = Path.dirname(state)
+    File.rename!(base, Path.join(t.top, "moved"))
+    File.ln_s!(Path.join(t.top, "moved"), base)
+    unusable(t)
+    assert containers(t) == []
+  end
+
+  test "a start that is cut off before the gateway is on record leaves none behind", t do
+    # Right after the process exists, by SIGKILL and by SIGTERM; and once run.json is there.
+    for {at, signal} <- [{"started", 9}, {"started", 15}, {"wait", 9}] do
+      code = ~S"""
+      m[sys.argv[2]] = lambda *_: os.kill(os.getpid(), int(sys.argv[3]))
+      sys.exit(m["main"](["start", "--json"]))
+      """
+
+      {out, status} = python(t, code, [at, "#{signal}"])
+      assert status == if(signal == 9, do: 137, else: 1)
+      if signal == 15, do: assert(out =~ ~s("code": "interrupted"))
+      until(fn -> pids(t.top) == [] end, 100)
+      assert kinds(t) == [:build]
+    end
+
+    assert {0, %{"already_running" => false}} = telelem(t, ["start"])
+    assert kinds(t) == [:build, :provision, :inputs, :gateway]
+    assert {0, %{"already_stopped" => false}} = telelem(t, ["stop"])
+  end
+
+  test "--help with --json is one JSON object too", t do
+    for command <- ~w(start stop) do
+      assert {0, %{"usage" => "usage: telelem start" <> _}} = telelem(t, [command, "--help"])
+    end
+
+    assert calls(t) == []
   end
 end
