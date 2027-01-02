@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""`scripts/telelem start` and `scripts/telelem stop`: the sandbox gateway without copied values.
+"""`scripts/telelem start`, `try` and `stop`: the sandbox gateway without copied values.
 
 start joins steps that exist already and changes none of them: scripts/runtime/build for the last commit, if there is no artifact
 of it yet, and then `scripts/telelem up --sandbox`, which makes every check that it always makes. It returns when the gateway's
-own "ready" event is there. stop sends SIGTERM to that `up`, and succeeds only with its "stopped" event.
+own "ready" event is there. try sends one request through it, with the clients of docs/sandbox.md, and reads its receipt. No model
+answers: the same client plays both upstreams, from a script. stop sends SIGTERM to that `up`, and succeeds only with its "stopped" event.
 
 Running start is the authorization for that one run, only within the sandbox's limits: this machine, throwaway keys, synthetic
 data, loopback of the container. Anything beyond needs its own.
@@ -18,7 +19,7 @@ Files, in ~/.local/state/telelem/checkout-KEY/, one private folder for each chec
   logs/                 the output of every build and of every `up`
   run.json              the last `up`: its logs and what it was started with. That process holds a lock on it while it lives
 
-The kernel keeps what must not be wrong, and frees it with the process: the folder itself is locked while start or stop runs, and
+The kernel keeps what must not be wrong, and frees it with the process: the folder itself is locked while start, try or stop runs, and
 run.json while its `up` lives. So no process is on record that could be another one later. Only this user (and root) can write in
 the folder, and whoever can do that can change this script too. The checks there are against accidents, not against them.
 """
@@ -40,6 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = "integration/m2a/route-store/boot_fixture.exs"  # with scripts/ and lib/, what `up` compares with the commit
 IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another, as for scripts/setup
 READY_S, STOP_S = 180, 30
+CLIENT_S, RECEIPT_S = 60, 10  # the most that one client container may take, and how long try waits for a complete receipt
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 STEPS = {"check": "machine and checkout", "build": "build", "start": "check and start", "ready": "ready"}
 PATTERNS = {  # as in scripts/telelem, but before a build
@@ -53,17 +55,20 @@ RECORD = {"checkout", "commit", "image_id", "artifact_sha256", "sandbox_dir", "o
 FIRST_ONLY = ("--deadline-ms", "--retry-failures")  # of `up`: they stay with the route for good
 USAGE = """usage: telelem start [--json] [--rebuild] [--memory SIZE] [--cpus N] [--max-streams N]
                      [--deadline-ms N] [--retry-failures]
+       telelem try [--json]
        telelem stop [--json]
 
 start  builds the last commit if that is not done yet, starts the sandbox gateway and returns when it is ready. If it runs
        already, it says so. It needs scripts/setup once before. The other options are those of `telelem up`.
+try    sends one request through that gateway, and shows the answer and the receipt. The answer is scripted: no model runs.
 stop   stops that gateway in order.
 
   --json     exactly one JSON object on standard output, also after a failure
   --rebuild  make a new artifact of the commit, and put the old one aside
 
 Running start authorizes that one run, only within these limits: this machine, throwaway keys, synthetic data, loopback.
-Exit status: 0 done, 1 ran but failed, 2 refused before the gateway started, 75 the store is busy. Others are those of `up`."""
+Exit status: 0 done, 1 ran but failed, 2 refused before the gateway started or the request was sent, 75 the store is busy.
+Others are those of `up`."""
 
 HELP = "See scripts/telelem start --help."
 
@@ -212,7 +217,7 @@ def private(folder):
 
 @contextlib.contextmanager
 def state_folder():
-    """This checkout's folder, for one start or stop at a time. What is in it is looked at only under the lock."""
+    """This checkout's folder, for one start, try or stop at a time. What is in it is looked at only under the lock."""
     parent = Path(os.path.expanduser("~")).resolve() / ".local/state"
     parent.mkdir(parents=True, exist_ok=True)
     state = private(private(parent.resolve() / "telelem") / f"checkout-{hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]}")
@@ -221,7 +226,7 @@ def state_folder():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            say("another start or stop runs for this checkout: waiting for it")
+            say("another start, try or stop runs for this checkout: waiting for it")
             fcntl.flock(lock, fcntl.LOCK_EX)
         for name in ("artifacts", "logs"):
             private(state / name)
@@ -476,10 +481,90 @@ def result(last, before):
                    "scripts/telelem stop", last["log"], 1)
     found = {"already_running": before, **{k: last[k] for k in ("commit", "artifact_sha256", "image_id")}, "container_id": ident,
              "port": event(last, "ready")["listener_port"], "ca_file": f"{place}/boot/fixture-ca.pem",
-             "client_key_file": f"{folder}/keys/client-token", "sandbox_dir": folder, "run_dir": place, "log": last["log"], "next_command": None}
+             "client_key_file": f"{folder}/keys/client-token", "sandbox_dir": folder, "run_dir": place, "log": last["log"],
+             "next_command": "scripts/telelem try"}
     text = (f"{'Runs already' if before else 'Ready'}: port {found['port']}, only inside the network of container {ident[:12]}\n"
-            f"Log:  {last['log']}\nUse:  docs/sandbox.md, step 3        Stop: scripts/telelem stop")
+            f"Log:  {last['log']}\nNext: scripts/telelem try        Stop: scripts/telelem stop")
     return found, text
+
+
+# ── try ──
+
+def client(found, mounts, *command, **kw):
+    """A short-lived container in the gateway's network, with the flags of `join` in docs/sandbox.md. It ends by itself."""
+    binds = [x for source, target in mounts.items() for x in ("--mount", f"type=bind,source={source},target={target},readonly")]
+    return run("docker", "run", "--rm", "-i", "--pull", "never", "--log-driver", "none", "--network", f"container:{found['container_id']}",
+               "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f"{os.geteuid()}:{os.getegid()}",
+               "--workdir", "/", "--no-healthcheck", *binds, "--entrypoint", "/usr/bin/timeout", found["image_id"],
+               "-s", "KILL", CLIENT_S, *command, **kw)
+
+
+def request(found):
+    """The report of telelem_wire.peer: one request with the OpenAI SDK, and both scripted upstreams for it."""
+    wire = ROOT / "fixtures/wire"
+    python, site = wire / ".venv/bin/python", wire / ".venv/lib/python3.13/site-packages"
+    if not python.is_file() or not (site / "openai").is_dir():
+        raise Fail("not_prepared", "The Python packages of the test client are not there yet.",
+                   "Run (cd fixtures/wire && uv sync --locked) once (it uses the network), then the same command again.")
+    got = client(found, {python.resolve().parents[1]: "/py", site: "/site", wire / "src": "/src", f"{found['run_dir']}/peer": "/peer",
+                         found["client_key_file"]: "/client-token"},
+                 "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "PYTHONPATH=/src:/site",
+                 "PYTHONPYCACHEPREFIX=/nonexistent", "/py/bin/python3.13", "-B", "-s", "-P", "-m", "telelem_wire.peer", "--any-lane",
+                 "--trust-dir", "/peer", "--port", "a=18443", "--port", "b=18444",
+                 "--base-url", f"https://127.0.0.1:{found['port']}/v1", "--token-file", "/client-token")
+    try:
+        return json.loads(got.stdout)
+    except ValueError:
+        last = "\n".join(got.stderr.splitlines()[-5:])
+        raise Fail("client_failed", f"The test client gave no result (exit {got.returncode}).\n{last}", "If upstream lanes of your own run in "
+                   "the gateway's network (docs/sandbox.md, step 3), stop them. Then run the same command again.", log=found["log"], status=1) from None
+
+
+def receipt(found, rid):
+    """The receipt once it is complete, or what there is of it after RECEIPT_S. The key goes to curl on standard input only."""
+    header = f"Authorization: Bearer {Path(found['client_key_file']).read_text()}\n"
+    until = time.monotonic() + RECEIPT_S
+    while True:
+        got = client(found, {found["ca_file"]: "/ca.pem"}, "curl", "--disable", "--silent", "--show-error", "--http1.1", "--noproxy", "*",
+                     "--max-time", "30", "--cacert", "/ca.pem", "--capath", "/dev/null", "--resolve", f"localhost:{found['port']}:127.0.0.1",
+                     "--header", "@-", f"https://localhost:{found['port']}/v1/receipts/{rid}", input=header)
+        answer = {}
+        with contextlib.suppress(ValueError):
+            answer = json.loads(got.stdout)
+        if answer.get("completeness") == "complete" or time.monotonic() > until:
+            return answer
+        time.sleep(0.2)
+
+
+def try_once(*_):
+    progress.begin("try")
+    machine()
+    with state_folder() as state:
+        last = recorded(state)
+        if not last or not gateway(state) or not event(last, "ready"):
+            raise Fail("not_running", "No gateway of this checkout is ready. Nothing was sent.", "Start it, then run the same command again.",
+                       "scripts/telelem start", last and last["log"])
+        found, _ = result(last, True)
+        report = request(found)
+        lane, sdk, checks = report["lane"], report["sdk"], report["checks"]
+        rid = sdk["x_telelem_rid"][0] if checks["one_rid"] else None
+        proof = receipt(found, rid) if rid else {}
+    sent = [x["deployment_id"] for x in proof.get("events", []) if x["kind"] == "dispatch"]
+    says = (f"{proof['observed_outcome']}, {proof['completeness']}; sent to {' and '.join(sent) or 'no deployment'}; request {rid}"
+            if "events" in proof else f"request {rid}, whose receipt could not be read" if rid else "none, as the answer has no request ID")
+    if not report["ok"]:
+        raise Fail("answer_incomplete", f"The client did not get one whole, right answer. Checks that failed: "
+                   f"{', '.join(k for k, ok in checks.items() if not ok)}. It got status {sdk['status']}, text {sdk['content']!r}"
+                   f"{', ' + sdk['exception']['type'] + ': ' + sdk['exception']['message'] if sdk['exception'] else ''}. Receipt: {says}.",
+                   "Read the log. docs/sandbox.md, step 3, has the same request by hand.", log=found["log"], status=1)
+    if [proof.get(k) for k in ("request_id", "completeness", "observed_outcome")] != [rid, "complete", "done"] or sent != [lane]:
+        raise Fail("receipt_mismatch", f"The client got a whole answer from deployment {lane}, but the receipt does not say so: {says}.",
+                   "Read the log. docs/sandbox.md, step 3, has the same receipt by hand.", log=found["log"], status=1)
+    source = "scripted test upstream, no model"
+    return ({"answer": sdk["content"], "answer_from": source, "deployment": lane, "request_id": rid, "receipt": proof, "log": found["log"],
+             "next_command": None},
+            f"Answer:   {sdk['content']}     ({source})\nReceipt:  done, complete; sent once, to deployment {lane}; request {rid}\n"
+            "Next: docs/sandbox.md (break a deployment, change the route, use your own client)        Stop: scripts/telelem stop")
 
 
 # ── stop ──
@@ -507,9 +592,12 @@ def stop(*_):
                    "Read the log. You can start again." if ids == [] else recovery(ids), log=last["log"], status=1)
 
 
+COMMANDS = {"start": start, "try": try_once, "stop": stop}
+
+
 def main(argv):
     os.umask(0o077)
-    as_json, command = "--json" in argv, argv[0] if argv and argv[0] in ("start", "stop") else None
+    as_json, command = "--json" in argv, argv[0] if argv and argv[0] in COMMANDS else None
 
     def interrupted(number, _):
         raise Fail("interrupted", f"Interrupted by {signal.Signals(number).name}.", "Run the same command again: finished steps are kept.",
@@ -520,11 +608,11 @@ def main(argv):
     status = 0
     try:
         if not command:
-            raise Fail("usage", "The commands are: start, stop.", HELP)
+            raise Fail("usage", "The commands are: start, try, stop.", HELP)
         if set(argv[1:]) & {"--help", "-h"}:
             fields, text = {"usage": USAGE, "next_command": None}, USAGE
         else:
-            fields, text = {"start": start, "stop": stop}[command](*arguments(argv))
+            fields, text = COMMANDS[command](*arguments(argv))
         fields = {"ok": True, **fields}
     except Fail as e:
         fields, status = {"ok": False, "step": progress.step, **e.fields}, e.status

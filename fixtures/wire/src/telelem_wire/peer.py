@@ -59,10 +59,11 @@ class _Lanes(WireFixture):
         return body
 
 
-def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int]) -> dict[str, Any]:
+def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int], any_lane: bool = False) -> dict[str, Any]:
     """One request, never retried or redirected. It connects to the host in ``base_url`` with SNI
     ``localhost``; the gateway's certificate must be valid for ``localhost`` and chain to
-    ``trust_dir``'s ca.pem."""
+    ``trust_dir``'s ca.pem. Lane a must answer it, or with ``any_lane`` either one: then the same
+    checks are about the lane that got it, and the other one must be untouched."""
     sends: list[str] = []
     responses: list[Any] = []
 
@@ -88,6 +89,8 @@ def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int]) -
     seen["status"] = [r.status_code for r in responses]
     seen["x_telelem_rid"] = [v for r in responses for v in r.headers.get_list("x-telelem-rid")]
 
+    lane, other = ("b", "a") if any_lane and not lanes["a"]["tcp_accepts"] and lanes["b"]["tcp_accepts"] else LANES
+
     # Where the gateway could have put the credential, reported or not. The parsed records are here
     # as well as the bytes because JSON may escape a "/".
     evidence = json.dumps([seen, lanes, records, [r.headers.multi_items() for r in responses]]) + raw + err.getvalue()
@@ -96,17 +99,17 @@ def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int]) -
         "status_200": seen["status"] == [200],
         "no_exception": seen["exception"] is None,
         "finish_reason_stop": seen["finish_reason"] == "stop",
-        "lane_a_text": seen["content"] == "Hello from lane a.",
+        f"lane_{lane}_text": seen["content"] == f"Hello from lane {lane}.",
         "one_rid": [bool(_RID.fullmatch(v)) for v in seen["x_telelem_rid"]] == [True],
         "token_not_echoed": token not in evidence,
         "no_stderr": err.getvalue() == "",
         "settled": settled,
-        "lane_a_one_complete_request": (lanes["a"]["tcp_accepts"], lanes["a"]["by_path"], lanes["a"]["outcomes"])
+        f"lane_{lane}_one_complete_request": (lanes[lane]["tcp_accepts"], lanes[lane]["by_path"], lanes[lane]["outcomes"])
         == (1, {"POST /v1/chat/completions": 1}, {"complete": 1}),
-        "lane_b_untouched": lanes["b"]["tcp_accepts"] == 0,
+        f"lane_{other}_untouched": lanes[other]["tcp_accepts"] == 0,
         "no_authorization_upstream": all(ln["authorization_headers"] == 0 for ln in lanes.values()),
     }
-    report = {"ok": all(checks.values()), "checks": checks, "sends": len(sends), "sdk": seen, "lanes": lanes}
+    report = {"ok": all(checks.values()), "checks": checks, "lane": lane, "sends": len(sends), "sdk": seen, "lanes": lanes}
     return json.loads(json.dumps(report).replace(token, "<token>"))  # all of it: by_path holds upstream paths
 
 
@@ -118,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="give both lanes, a and b")
     p.add_argument("--base-url", type=_loopback_url, required=True, help="the gateway: https://127.0.0.1:PORT[/path]")
     p.add_argument("--token-file", required=True, help="the bearer token, on one line")
+    p.add_argument("--any-lane", action="store_true", help="the answer may come from lane b instead, as after a route change")
     a = p.parse_args(argv)
     ports = dict(a.port)
     if len(a.port) != len(LANES) or set(ports) != set(LANES):
@@ -135,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         del os.environ[name]
     secret = token[1].decode("ascii")
     try:
-        result = run_peer(a.base_url, secret, a.trust_dir, ports)
+        result = run_peer(a.base_url, secret, a.trust_dir, ports, a.any_lane)
     except Exception:
         sys.stderr.write(traceback.format_exc().replace(secret, "<token>"))
         return 1

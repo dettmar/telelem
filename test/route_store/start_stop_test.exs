@@ -1,9 +1,9 @@
 defmodule RouteStore.StartStopTest do
-  # `scripts/telelem start` and `stop` with a fake `docker` first on PATH. Everything else is
+  # `scripts/telelem start`, `try` and `stop` with a fake `docker` first on PATH. Everything else is
   # real: a throwaway git checkout holds copies of this checkout's scripts/ and lib/, so the
   # real build, identity, provenance, `up`, provision and boot-artifact scripts run. The fake
   # makes one file in place of the compiled artifact, and plays the gateway: it says "ready"
-  # and, after SIGTERM, "stopped". No container, image, listener or store lock exists here.
+  # and, after SIGTERM, "stopped". For `try` it plays both clients too. No container, image, listener or store lock exists here.
   use ExUnit.Case, async: true
 
   @moduletag timeout: 180_000
@@ -60,6 +60,7 @@ defmodule RouteStore.StartStopTest do
       type=bind,*,target=/out/peer) peer=$source ;;
       type=bind,*,target=/opt/boot_fixture.exs,readonly) fixture=$source ;;
       provision | /tools/build.sh | /opt/boot_fixture.exs | /opt/route-store/artifact_entry.sh) kind=$a ;;
+      telelem_wire.peer | curl) kind=$a ;;
     esac
   done
 
@@ -68,6 +69,13 @@ defmodule RouteStore.StartStopTest do
       [[ ! -e $top/fail-build ]] || { echo "synthetic build failure" >&2; exit 3; }
       mkdir "$build/rt"
       echo "synthetic artifact $n" >"$build/rt/file" ;;
+    telelem_wire.peer)
+      [[ ! -e $top/peer-stderr ]] || { cat "$top/peer-stderr" >&2; exit 1; }
+      cat "$top/peer" ;;
+    curl)
+      cat >"$call/stdin"
+      cat "$top/receipt"
+      [[ ! -e $top/receipt-next ]] || mv "$top/receipt-next" "$top/receipt" ;;
     provision)
       echo "synthetic record" >"$store/route.rec"
       echo '{"event":"provisioned"}' ;;
@@ -174,7 +182,9 @@ defmodule RouteStore.StartStopTest do
     assert ok == (status == 0)
 
     # Only ever one of these, which are safe to follow.
-    assert answer["next_command"] in [nil, "scripts/telelem start", "scripts/telelem stop"]
+    assert answer["next_command"] in [
+             nil | Enum.map(~w(start try stop), &"scripts/telelem #{&1}")
+           ]
 
     unless ok do
       assert answer["message"] != "" and answer["fix"] != "" and answer["step"] != ""
@@ -201,6 +211,8 @@ defmodule RouteStore.StartStopTest do
         "provision" in argv -> :provision
         "/opt/boot_fixture.exs" in argv -> :inputs
         "/opt/route-store/artifact_entry.sh" in argv -> :gateway
+        "telelem_wire.peer" in argv -> :request
+        "curl" in argv -> :receipt
       end
     end
   end
@@ -232,6 +244,7 @@ defmodule RouteStore.StartStopTest do
     assert {0, first} = telelem(t, ~w(start --memory 512m), [{"OPENAI_API_KEY", "not-passed-on"}])
     assert kinds(t) == [:build, :provision, :inputs, :gateway]
     assert %{"already_running" => false, "port" => 40123, "container_id" => @id} = first
+    assert first["next_command"] == "scripts/telelem try"
 
     # The identity is the manifest's digest, and the folder is named for what was built.
     [folder] = artifacts(t)
@@ -361,6 +374,7 @@ defmodule RouteStore.StartStopTest do
     end
 
     refused.(~w(stop --rebuild), "usage", "unknown argument")
+    refused.(~w(try --memory 1g), "usage", "unknown argument")
     assert calls(t) == []
 
     for host <- ~w(tcp://192.0.2.1:2376 ssh://host) do
@@ -728,8 +742,147 @@ defmodule RouteStore.StartStopTest do
     assert {0, _} = telelem(t, ["stop"])
   end
 
+  # What telelem_wire.peer and the gateway say about one request that lane `lane` answered.
+  defp answers(t, lane, report \\ %{}, receipt \\ %{}) do
+    sdk = %{
+      "status" => [200],
+      "content" => "Hello from lane #{lane}.",
+      "exception" => nil,
+      "x_telelem_rid" => ["rid-1"]
+    }
+
+    checks = %{"one_rid" => true, "lane_#{lane}_text" => true}
+    report = Map.merge(%{"ok" => true, "checks" => checks, "lane" => lane, "sdk" => sdk}, report)
+
+    events =
+      for {kind, to} <- [{"ingress", nil}, {"dispatch", lane}, {"terminal", lane}],
+          do: %{"kind" => kind, "deployment_id" => to}
+
+    receipt =
+      %{"request_id" => "rid-1", "completeness" => "complete", "observed_outcome" => "done"}
+      |> Map.merge(%{"events" => events})
+      |> Map.merge(receipt)
+
+    touch(t, "peer", JSON.encode!(report) <> "\n")
+    touch(t, "receipt", JSON.encode!(receipt))
+  end
+
+  defp client_packages(t) do
+    venv = Path.join(t.checkout, "fixtures/wire/.venv")
+    File.mkdir_p!("#{venv}/bin")
+    File.mkdir_p!("#{venv}/lib/python3.13/site-packages/openai")
+    File.write!("#{venv}/bin/python", "")
+  end
+
+  test "try sends one request and shows the scripted answer and its receipt, also from the other lane",
+       t do
+    assert {2, %{"code" => "not_running", "next_command" => "scripts/telelem start"}} =
+             telelem(t, ["try"])
+
+    assert {0, first} = telelem(t, ["start"])
+    File.rm_rf!(Path.join(t.checkout, "fixtures/wire/.venv"))
+    assert {2, %{"code" => "not_prepared", "fix" => fix}} = telelem(t, ["try"])
+    assert fix =~ "uv sync --locked"
+    started = length(containers(t))
+    client_packages(t)
+
+    # The receipt is read again until it is complete.
+    answers(t, "a")
+    File.rename!("#{t.top}/receipt", "#{t.top}/receipt-next")
+    touch(t, "receipt", ~s({"completeness":"incomplete"}))
+    assert {0, answer} = telelem(t, ["try"])
+    assert %{"answer" => "Hello from lane a.", "deployment" => "a"} = answer
+    assert answer["answer_from"] == "scripted test upstream, no model"
+    assert %{"request_id" => "rid-1", "receipt" => %{"completeness" => "complete"}} = answer
+    assert Enum.drop(kinds(t), started) == [:request, :receipt, :receipt]
+
+    # Closed clients in the gateway's network, and the key only in a file and on standard input.
+    key = File.read!(first["client_key_file"])
+
+    for %{argv: argv, env: env} <- Enum.drop(containers(t), started) do
+      assert for({"--network", n} <- Enum.zip(argv, tl(argv)), do: n) == ["container:#{@id}"]
+
+      for flag <- ~w(--rm --read-only --cap-drop no-new-privileges --user),
+          do: assert(flag in argv)
+
+      for "type=bind," <> mount <- argv, do: assert(String.ends_with?(mount, ",readonly"))
+      options = Enum.take_while(argv, &(&1 != "--entrypoint"))
+      refute Enum.any?(options, &(&1 =~ ~r/\A(-p|-P|-v|--publish|--expose|--net=|--network=)/))
+      assert String.contains?(Enum.join(argv, " ") <> env, key) == false
+    end
+
+    for stdin <- Path.wildcard("#{t.top}/calls/*/stdin"),
+        do: assert(File.read!(stdin) == "Authorization: Bearer #{key}\n" == true)
+
+    shown = JSON.encode!(answer) <> File.read!("#{t.top}/stderr")
+    assert String.contains?(shown, key) == false
+
+    # After a route change, and as a person sees it.
+    answers(t, "b")
+    {text, 0} = System.cmd(Path.join(t.checkout, "scripts/telelem"), ["try"], env: env(t))
+    assert text =~ ~r/^Answer: +Hello from lane b\. +\(scripted test upstream, no model\)$/m
+    assert text =~ ~r/^Receipt: +done, complete; sent once, to deployment b; request rid-1$/m
+
+    assert {0, %{"already_stopped" => false}} = telelem(t, ["stop"])
+    assert {2, %{"code" => "not_running"}} = telelem(t, ["try"])
+  end
+
+  test "try is a failure without a whole answer, or if the receipt does not say the same", t do
+    client_packages(t)
+    assert {0, _} = telelem(t, ["start"])
+
+    sdk = %{
+      "status" => [502],
+      "content" => "",
+      "x_telelem_rid" => ["rid-1"],
+      "exception" => %{"type" => "openai.InternalServerError", "message" => "upstream_error"}
+    }
+
+    checks = %{"one_rid" => true, "status_200" => false, "no_stderr" => true}
+    failed = %{"observed_outcome" => "failed"}
+    answers(t, "a", %{"ok" => false, "checks" => checks, "sdk" => sdk}, failed)
+    assert {1, %{"code" => "answer_incomplete", "message" => message}} = telelem(t, ["try"])
+
+    assert message =~ "status_200" and message =~ "upstream_error" and
+             message =~ "failed, complete"
+
+    refute message =~ "no_stderr"
+
+    # Without a request ID there is no receipt to read.
+    before = length(containers(t))
+    sdk = %{sdk | "x_telelem_rid" => []}
+    answers(t, "a", %{"ok" => false, "checks" => %{"one_rid" => false}, "sdk" => sdk})
+    assert {1, %{"code" => "answer_incomplete"}} = telelem(t, ["try"])
+    assert length(containers(t)) == before + 1
+
+    sent = &%{"kind" => "dispatch", "deployment_id" => &1}
+
+    for wrong <- [
+          failed,
+          %{"request_id" => "rid-2"},
+          %{"events" => [sent.("b")]},
+          %{"events" => [sent.("a"), sent.("a")]}
+        ] do
+      answers(t, "a", %{}, wrong)
+      assert {1, %{"code" => "receipt_mismatch"}} = telelem(t, ["try"])
+    end
+
+    answers(t, "a", %{}, %{"completeness" => "incomplete"})
+    at_once = ~S|m["RECEIPT_S"] = 0; sys.exit(m["main"](["try", "--json"]))|
+    assert {out, 1} = python(t, at_once, [])
+    assert out =~ "receipt_mismatch" and out =~ "done, incomplete"
+
+    touch(t, "receipt", "not JSON")
+    assert {out, 1} = python(t, at_once, [])
+    assert out =~ "receipt_mismatch" and out =~ "could not be read"
+
+    touch(t, "peer-stderr", "OSError: [Errno 98] Address already in use\n")
+    assert {1, %{"code" => "client_failed", "message" => message}} = telelem(t, ["try"])
+    assert message =~ "Address already in use"
+  end
+
   test "--help with --json is one JSON object too", t do
-    for command <- ~w(start stop) do
+    for command <- ~w(start try stop) do
       assert {0, %{"usage" => "usage: telelem start" <> _}} = telelem(t, [command, "--help"])
     end
 

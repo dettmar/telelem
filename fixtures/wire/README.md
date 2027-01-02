@@ -168,12 +168,12 @@ Control plane: plain HTTP with JSON bodies, bound to loopback only, no auth. Any
 
 ```sh
 python -m telelem_wire.peer --trust-dir DIR --port a=18443 --port b=18444 \
-    --base-url https://127.0.0.1:PORT/v1 --token-file FILE
+    --base-url https://127.0.0.1:PORT/v1 --token-file FILE [--any-lane]
 ```
 
 One process serves both lanes with the supplied trust, makes one streaming request to the gateway with the
 stock SDK (no retries, no redirects), waits for the fixture to settle and prints one JSON line: `ok`, `checks`,
-`sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`) and `lanes` (the counters, plus how many
+`lane`, `sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`) and `lanes` (the counters, plus how many
 requests carried an `authorization` header). Exit 0 means every check passed, 1 a failed check or a failed start
 (no JSON line), 2 bad arguments. `--base-url` takes only the address `127.0.0.1`, so no name is resolved. The
 TLS name is always `localhost`: the peer sends it as SNI, because the telelem listener serves no other name and
@@ -188,6 +188,8 @@ chain to `DIR/ca.pem`. The `Host` header keeps the address. The peer ignores pro
 * Python-level stderr output during the run (warnings, logging, thread errors) may quote the gateway, even a shortened
   token. It is not printed: any such output fails `no_stderr`. Native code writing directly to descriptor 2 is not
   caught. A failed start still prints its traceback.
+* Lane `a` must answer. With `--any-lane` the answer may come from `b` instead, as after a route change. The checks stay as
+  strict: they are then named for the lane that got the request (`lane`), and the other one must be untouched.
 * `one_rid` means exactly one `x-telelem-rid`, matching `[A-Za-z0-9_-]{1,64}`.
 * The SDK and the lane counters share a process, so this is not an independent observation of the upstream.
 * The SDK stops at `[DONE]`, and a clean end without `[DONE]` looks the same to it. A pass therefore says nothing

@@ -62,7 +62,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers["authorization"] = auth
         elif gw.mode == "leak_body":
             body = json.dumps({**json.loads(body), "user": TOKEN}).encode()
-        for lane in ("b", "a") if gw.mode == "both_lanes" else ("a",):
+        for lane in {"both_lanes": ("b", "a"), "lane_b": ("b",)}.get(gw.mode, ("a",)):
             up = http.client.HTTPSConnection("127.0.0.1", gw.ports[lane], context=gw.upstream_tls, timeout=10)
             up.request("POST", path, body, headers)
             events = up.getresponse().read()
@@ -110,13 +110,13 @@ def gateway(tmp_path):
         thread.join(5)
 
 
-def _peer(gw, tmp_path, token=TOKEN.encode() + b"\n", base_url=None, **env):
+def _peer(gw, tmp_path, *options, token=TOKEN.encode() + b"\n", base_url=None, **env):
     token_file = tmp_path / "token"
     token_file.write_bytes(token)
     out = subprocess.run(
         [sys.executable, "-m", "telelem_wire.peer", "--trust-dir", str(gw.trust), "--token-file", str(token_file),
          "--port", f"a={gw.ports['a']}", "--port", f"b={gw.ports['b']}",
-         "--base-url", base_url or f"https://127.0.0.1:{gw.server_address[1]}/v1"],
+         "--base-url", base_url or f"https://127.0.0.1:{gw.server_address[1]}/v1", *options],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env={**os.environ, **env})
     secret = token.decode("latin-1").strip()
     assert not secret or secret not in out.stdout + out.stderr
@@ -208,6 +208,25 @@ def test_token_in_a_mistyped_field_reaches_neither_stream(gateway, tmp_path, tok
 def test_both_lanes_fails(gateway, tmp_path):
     gateway.mode = "both_lanes"
     assert _failed(_peer(gateway, tmp_path))[1] == {"lane_b_untouched"}
+
+
+def test_lane_b_is_right_only_with_any_lane(gateway, tmp_path):
+    gateway.mode = "lane_b"
+    r, failed = _failed(_peer(gateway, tmp_path))
+    assert failed == {"lane_a_text", "lane_a_one_complete_request", "lane_b_untouched"} and r["lane"] == "a"
+    r, failed = _failed(_peer(gateway, tmp_path, "--any-lane"))
+    assert failed == set() and r["lane"] == "b" and r["sdk"]["content"] == "Hello from lane b."
+    assert {"lane_b_text", "lane_b_one_complete_request", "lane_a_untouched"} < r["checks"].keys()
+
+
+@pytest.mark.parametrize("mode, wrong", [("relay", set()), ("both_lanes", {"lane_b_untouched"}),
+                                         ("short", {"finish_reason_stop", "lane_a_text"}),
+                                         ("unavailable", {"status_200", "no_exception", "finish_reason_stop", "lane_a_text",
+                                                          "one_rid", "lane_a_one_complete_request"})])
+def test_any_lane_still_wants_one_whole_answer_from_one_lane(gateway, tmp_path, mode, wrong):
+    gateway.mode = mode
+    r, failed = _failed(_peer(gateway, tmp_path, "--any-lane"))
+    assert failed == wrong and r["lane"] == "a"
 
 
 @pytest.mark.parametrize("rids", [[], [RID, "stand-in-rid-2"], ["stand-in.rid"], ["x" * 65]],
