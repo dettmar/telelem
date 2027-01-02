@@ -224,7 +224,7 @@ def artifact(state, commit, image, rebuild):
                    "Find out why. Then make a new one with: scripts/telelem start --rebuild")
     if found and not rebuild:
         return found[0], found[0].name[len(prefix):], False
-    say(f"building {commit[:7]}, offline; this takes about a minute")
+    say(f"building {commit[:7]}, offline; this can take a minute")
     nonce = os.urandom(6).hex()
     new, log = folder / f"building-{nonce}", state / f"logs/build-{nonce}.log"
     with open(log, "wb") as o:
