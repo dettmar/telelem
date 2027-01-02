@@ -12,11 +12,11 @@ An LLM gateway in Elixir/OTP that switches deployments only when that is safe, a
 > [!IMPORTANT]
 > **Status: engineering experiment, not for production.** telelem runs on one machine, on loopback, with synthetic data and throwaway keys. No real provider is supported, and there is no release.
 >
-> Automated tests cover the parts below, some of them with stand-ins. No test starts the built gateway with `up`.
+> Automated tests cover the parts below, some of them with stand-ins. One of them, `integration/sdk/run`, builds the gateway, starts it with `up` and uses it with the OpenAI SDK. CI runs it.
 
 ## What works today
 
-- **Streaming chat completions.** `POST /v1/chat/completions` over HTTPS. The request body is passed on unchanged. The stream experiment below uses the OpenAI Python SDK 3.52.0 with a test gateway; no test uses an SDK with the built one.
+- **Streaming chat completions.** `POST /v1/chat/completions` over HTTPS. The request body is passed on unchanged. CI uses the built gateway with the OpenAI Python SDK 3.52.0.
 - **Safe fallback.** One route has two deployments. If the preferred one refuses the connection, or answers the request with a 429 or 503, the gateway can try the other, once, if it is available and there is time and capacity left. After any other failure it does not send a request again that may have reached an upstream, unless the route opted in (next point), and never once an answer has started. A 503 can come from a proxy after the model server already had the request, so both deployments may then carry it out and charge for it. An upstream can prevent the second try with `x-should-retry: false` on its 503.
 - **Retry after other failures, off by default.** A route created with `--retry-failures` also tries the other deployment, once, after most other failures before any output reaches the client: a 500, a broken connection or a timeout. **This can bill or execute a request twice:** the first deployment may still be working on it, or may already have generated and billed part of an answer that the client never sees. The [contracts](docs/m2a-contracts.md) list the failures and say how to set it.
 - **Backup during a failure.** While the preferred deployment keeps failing, new requests go to the other one. Now and then a live request tries the preferred one, and one complete answer brings traffic back. This changes only where new requests go: it does not repeat one that failed.
