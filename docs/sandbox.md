@@ -13,22 +13,25 @@
 
 You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). The web page also needs `openssl` and a container image with Chromium. Run every command in one Bash shell, from a clean checkout.
 
-## Steps 1 and 2 in one command
+## The short way: start, try, stop
 
 After `scripts/setup` and the `uv sync` of step 1, from a clean checkout:
 
 ```sh
 scripts/telelem start
+scripts/telelem try
 scripts/telelem stop
 ```
 
 `start` builds the last commit if that is not done yet, starts the gateway with `up` and returns when it is ready. Every check of `up` stays. The artifact identity is the one that the build printed: it is kept in the name of the artifact's folder, so nobody copies it, and a changed artifact is refused. `start` never rebuilds a refused one by itself; `start --rebuild` makes a new one and puts the old one aside. It takes the options of `up` below except `--sandbox`, `--dir`, `--out` and `--artifact-sha256`. If the gateway runs already, `start` says so and changes nothing. If `start` is cut off, run it again: finished steps are kept.
 
+`try` sends one request through that gateway with the OpenAI SDK, and shows the answer and its receipt. **No model answers:** the same client plays both upstreams, from a script, and the output says so. It also works after a route change. It succeeds only if the client got the whole answer and a complete receipt has one permission to send, for the deployment that answered. The client alone decides that, and its exit status says it. The receipt alone does not prove that a request arrived there: the upstreams in the client counted that. It uses the client container of step 3 and its ports, so stop upstream lanes of your own first.
+
 `stop` succeeds only if the gateway says that it closed its store. Otherwise it says what a person has to check, and does none of it.
 
 Everything is kept in a private folder for each checkout, `~/.local/state/telelem/checkout-KEY`. Nothing in it is removed, and every commit that you start adds an artifact.
 
-With `--json`, both print exactly one JSON object on standard output, also after a failure. It then has a `code`, a `message`, a `fix`, and a `next_command` if there is one that is safe to run as it is. To go on with step 3, in place of the variables of steps 1 and 2:
+With `--json`, each prints exactly one JSON object on standard output, also after a failure. It then has a `code`, a `message`, a `fix`, and a `next_command` if there is one that is safe to run as it is. To go on with step 3, in place of the variables of steps 1 and 2:
 
 ```sh
 WORK=$HOME/telelem-sandbox; (umask 077; mkdir -p "$WORK")
@@ -36,7 +39,7 @@ S=$(scripts/telelem start --json); get() { jq -r ".$1" <<<"$S"; }
 DIR=$(get sandbox_dir) RUN=$(get run_dir) ID=$(get container_id) PORT=$(get port) IMG=$(get image_id) LOG=$(get log)
 ```
 
-The exit status is 0, 1 if it ran but failed, 2 if it was refused before the gateway started, and 75 if the store is busy. Others are those of `up` (step 5). Tests cover both commands with a stand-in for Docker; no automated test uses them with the built gateway yet.
+The exit status is 0, 1 if it ran but failed, 2 if it was refused before the gateway started or the request was sent, and 75 if the store is busy. Others are those of `up` (step 5). Tests cover the three commands with a stand-in for Docker; no automated test uses them with the built gateway yet.
 
 ## 1. Build once
 
@@ -143,7 +146,7 @@ wire -m telelem_wire.peer --trust-dir /peer --port a=18443 --port b=18444 \
 jq . "$WORK/peer.json"
 ```
 
-This starts both lanes, sends one streamed request with the OpenAI SDK, and stops the lanes. Exit 0 with `"ok": true` means that lane `a` answered. While `b` is preferred, the command exits 1 and `lanes` shows one request on `b`: its checks are written for `a`.
+This starts both lanes, sends one streamed request with the OpenAI SDK, reads its receipt, and stops the lanes. Exit 0 with `"ok": true` means that lane `a` gave the whole answer and that the complete receipt says the same. While `b` is preferred, add `--any-lane`: without it the command exits 1, since its checks are for `a`, and `lanes` shows one request on `b`.
 
 To script a fault such as a refused lane `a`, or to use another client, keep the lanes up in the background instead (`fixtures/wire/README.md` lists the faults):
 

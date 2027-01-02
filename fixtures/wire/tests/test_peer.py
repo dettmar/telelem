@@ -16,10 +16,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from telelem_wire import certs
+from telelem_wire import certs, peer
 
 TOKEN = "synthetic-peer-token-0123456789"
 RID = "stand-in-rid-1"
+
+
+def _dispatch(lane):
+    return {"kind": "dispatch", "deployment_id": lane}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -34,6 +38,16 @@ class _Handler(BaseHTTPRequestHandler):
         for k, v in (*headers, ("connection", "close")):
             self.send_header(k, v)
         self.end_headers()
+
+    def do_GET(self):
+        gw = self.server
+        right = self.path == f"/v1/receipts/{RID}" and self.headers["authorization"] == f"Bearer {gw.token}"
+        change = gw.receipts.pop(0) if right and gw.receipts else None
+        receipt = {"request_id": RID, "completeness": "complete", "observed_outcome": "done",
+                   "events": [{"kind": "ingress", "deployment_id": None}, *map(_dispatch, gw.relayed)]}
+        data = json.dumps({"error": "not_found"} if change is None else receipt | change).encode()
+        self._head(404 if change is None else 200, ("content-type", "application/json"), ("content-length", str(len(data))))
+        self.wfile.write(data)
 
     def do_POST(self):
         gw = self.server
@@ -62,11 +76,12 @@ class _Handler(BaseHTTPRequestHandler):
             headers["authorization"] = auth
         elif gw.mode == "leak_body":
             body = json.dumps({**json.loads(body), "user": TOKEN}).encode()
-        for lane in ("b", "a") if gw.mode == "both_lanes" else ("a",):
+        for lane in {"both_lanes": ("b", "a"), "lane_b": ("b",)}.get(gw.mode, ("a",)):
             up = http.client.HTTPSConnection("127.0.0.1", gw.ports[lane], context=gw.upstream_tls, timeout=10)
             up.request("POST", path, body, headers)
             events = up.getresponse().read()
             up.close()
+            gw.relayed.append(lane)
         if gw.mode == "usage":  # a string where the SDK's model has an int
             usage = {"prompt_tokens": gw.token, "completion_tokens": 1, "total_tokens": 1}
             chunk = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [],
@@ -102,6 +117,7 @@ def gateway(tmp_path):
         gw.socket = server_tls.wrap_socket(gw.socket, server_side=True)
         gw.mode, gw.rids, gw.seen, gw.ports, gw.trust = "relay", [RID], [], ports, trust
         gw.server_tls, gw.sni, gw.token = server_tls, sni, TOKEN
+        gw.relayed, gw.receipts = [], [{}]  # what each read of the receipt changes in a right one; then 404
         gw.upstream_tls = ssl.create_default_context(cafile=trust / "ca.pem")
         thread = threading.Thread(target=gw.serve_forever, daemon=True)
         thread.start()
@@ -110,13 +126,13 @@ def gateway(tmp_path):
         thread.join(5)
 
 
-def _peer(gw, tmp_path, token=TOKEN.encode() + b"\n", base_url=None, **env):
+def _peer(gw, tmp_path, *options, token=TOKEN.encode() + b"\n", base_url=None, **env):
     token_file = tmp_path / "token"
     token_file.write_bytes(token)
     out = subprocess.run(
         [sys.executable, "-m", "telelem_wire.peer", "--trust-dir", str(gw.trust), "--token-file", str(token_file),
          "--port", f"a={gw.ports['a']}", "--port", f"b={gw.ports['b']}",
-         "--base-url", base_url or f"https://127.0.0.1:{gw.server_address[1]}/v1"],
+         "--base-url", base_url or f"https://127.0.0.1:{gw.server_address[1]}/v1", *options],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env={**os.environ, **env})
     secret = token.decode("latin-1").strip()
     assert not secret or secret not in out.stdout + out.stderr
@@ -140,7 +156,8 @@ def test_one_authenticated_stream(gateway, tmp_path):
     assert (r["sdk"]["chunks"], r["sdk"]["finish_reason"], r["sdk"]["exception"]) == (7, "stop", None)
     a, b = r["lanes"]["a"], r["lanes"]["b"]
     assert (a["tcp_accepts"], a["requests"], b["tcp_accepts"], b["requests"]) == (1, 1, 0, 0)
-    assert gateway.sni == ["localhost"]
+    assert gateway.sni == ["localhost"] * 2  # the stream and the receipt
+    assert r["receipt"]["request_id"] == RID and r["receipt"]["events"][1:] == [_dispatch("a")]
     [headers] = gateway.seen
     assert headers["authorization"] == f"Bearer {TOKEN}"
     assert headers["x-stainless-retry-count"] == "0"
@@ -207,7 +224,27 @@ def test_token_in_a_mistyped_field_reaches_neither_stream(gateway, tmp_path, tok
 
 def test_both_lanes_fails(gateway, tmp_path):
     gateway.mode = "both_lanes"
-    assert _failed(_peer(gateway, tmp_path))[1] == {"lane_b_untouched"}
+    assert _failed(_peer(gateway, tmp_path))[1] == {"lane_b_untouched", "receipt"}
+
+
+def test_lane_b_is_right_only_with_any_lane(gateway, tmp_path):
+    gateway.mode = "lane_b"
+    r, failed = _failed(_peer(gateway, tmp_path))
+    assert failed == {"lane_a_text", "lane_a_one_complete_request", "lane_b_untouched", "receipt"} and r["lane"] == "a"
+    gateway.relayed, gateway.receipts = [], [{}]
+    r, failed = _failed(_peer(gateway, tmp_path, "--any-lane"))
+    assert failed == set() and r["lane"] == "b" and r["sdk"]["content"] == "Hello from lane b."
+    assert {"lane_b_text", "lane_b_one_complete_request", "lane_a_untouched"} < r["checks"].keys()
+
+
+@pytest.mark.parametrize("mode, wrong", [("relay", set()), ("both_lanes", {"lane_b_untouched", "receipt"}),
+                                         ("short", {"finish_reason_stop", "lane_a_text"}),
+                                         ("unavailable", {"status_200", "no_exception", "finish_reason_stop", "lane_a_text",
+                                                          "one_rid", "lane_a_one_complete_request", "receipt"})])
+def test_any_lane_still_wants_one_whole_answer_from_one_lane(gateway, tmp_path, mode, wrong):
+    gateway.mode = mode
+    r, failed = _failed(_peer(gateway, tmp_path, "--any-lane"))
+    assert failed == wrong and r["lane"] == "a"
 
 
 @pytest.mark.parametrize("rids", [[], [RID, "stand-in-rid-2"], ["stand-in.rid"], ["x" * 65]],
@@ -215,7 +252,39 @@ def test_both_lanes_fails(gateway, tmp_path):
 def test_request_id_must_be_one_valid_value(gateway, tmp_path, rids):
     gateway.rids = rids
     r, failed = _failed(_peer(gateway, tmp_path))
-    assert failed == {"one_rid"} and r["sdk"]["x_telelem_rid"] == rids
+    assert failed == {"one_rid", "receipt"} and r["sdk"]["x_telelem_rid"] == rids and r["receipt"] == {}
+
+
+@pytest.mark.parametrize("wrong", [
+    {"request_id": "stand-in-rid-2"}, {"observed_outcome": "incomplete"}, {"events": []},
+    {"events": [_dispatch("b")]}, {"events": [_dispatch("a"), _dispatch("a")]}],
+    ids=["other-request", "other-outcome", "no-dispatch", "other-lane", "two-dispatches"])
+def test_a_receipt_that_says_something_else_fails(gateway, tmp_path, wrong):
+    gateway.receipts = [wrong]
+    r, failed = _failed(_peer(gateway, tmp_path))
+    assert failed == {"receipt"} and r["sdk"]["content"] == "Hello from lane a." and r["receipt"].items() >= wrong.items()
+
+
+def test_the_receipt_is_read_until_it_is_complete(gateway, tmp_path):
+    gateway.receipts = [{"completeness": "incomplete"}, {}]
+    r, failed = _failed(_peer(gateway, tmp_path))
+    assert failed == set() and r["receipt"]["completeness"] == "complete" and gateway.receipts == []
+
+
+@pytest.mark.parametrize("receipts, shown", [([{"completeness": "incomplete"}], "incomplete"), ([], None)],
+                         ids=["incomplete", "unreadable"])
+def test_a_receipt_that_stays_incomplete_or_unreadable_fails(gateway, monkeypatch, receipts, shown):
+    gateway.receipts = receipts
+    monkeypatch.setattr(peer, "RECEIPT_S", 0)
+    r = peer.run_peer(f"https://127.0.0.1:{gateway.server_address[1]}/v1", TOKEN, str(gateway.trust), gateway.ports)
+    assert r["ok"] is False and [k for k, ok in r["checks"].items() if not ok] == ["receipt"]
+    assert r["receipt"].get("completeness") == shown
+
+
+def test_token_in_the_receipt_is_removed_and_fails(gateway, tmp_path):
+    gateway.receipts = [{"usage": TOKEN}]
+    r, failed = _failed(_peer(gateway, tmp_path))
+    assert failed == {"token_not_echoed"} and r["receipt"]["usage"] == "<token>"
 
 
 def test_503_is_not_retried(gateway, tmp_path):
