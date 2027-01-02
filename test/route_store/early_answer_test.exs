@@ -11,6 +11,9 @@ defmodule RouteStore.EarlyAnswerTest do
   The test itself plays the preferred deployment "a", so that it decides what has arrived when.
   "b" is a `Telelem.Test.Wire.Peer` that reports every body it gets.
 
+  If the connect returns an error, nothing is sent to "a" and the request goes to the backup, also
+  if "a" had answered by then. The error decides, not when "a" closed.
+
   Not covered: a kept connection that is found touched before the request (`wire_holder_test.exs`),
   and answers after the whole request (`refusal_retry_test.exs`).
 
@@ -43,7 +46,9 @@ defmodule RouteStore.EarlyAnswerTest do
   @failing [401, 429, 500, 503]
 
   # The writes fail: the answer and the end of the connection are there before the first one.
-  # The coordinator is held until then, so the attempt cannot be faster.
+  # The coordinator is held until then, so the attempt cannot be faster. Nor can it be slower: "a"
+  # answers only once the attempt asks for the permission to send. Before that the connect may still
+  # return an error, and then the backup is right (the next test).
   for how <- [:reset, :close, :fin, :notify],
       {bytes, long} <- [{900_000, false}, {2 * @mib, true}] do
     @how how
@@ -59,6 +64,7 @@ defmodule RouteStore.EarlyAnswerTest do
         [{_, coordinator, _, _}] = DynamicSupervisor.which_children(g.c.tree.coordinators)
         :ok = :sys.suspend(coordinator)
         up = handshake!(t)
+        until!(fn -> asked?(coordinator) end)
         if status, do: answer!(up, status)
         ends!(up, @how)
         # The gateway's end has read all of it and is closed, or knows of the end.
@@ -67,6 +73,40 @@ defmodule RouteStore.EarlyAnswerTest do
         # The control: no answer, so the backup.
         want = if status == nil, do: {200, [@bytes]}, else: {502, []}
         assert {status, result(client)} == {status, want}
+      end
+
+      stopped!(g)
+    end
+  end
+
+  # The attempt is held in its connect until the answer and the end are there. OTP then refuses the
+  # options that the connect still sets, so the connect returns an error, and the answer is lost.
+  # The attempt never had the permission to send, so the backup's is the only send.
+  for how <- [:reset, :close, :fin, :notify] do
+    @how how
+    test "answered before the connect is done, then #{how}: the connect returns an error, and only the backup is sent the request",
+         ctx do
+      g = gateway!(ctx, [])
+
+      for status <- [nil | @never ++ @failing] do
+        home!(g)
+        {client, t} = accepted!(g, body(900_000))
+        hello!(t)
+        [attempt] = attempts()
+        true = :erlang.suspend_process(attempt)
+        up = handshake!(t)
+        if status, do: answer!(up, status)
+        ends!(up, @how)
+        until!(fn -> :erlang.port_info(up.near) == :undefined end)
+        true = :erlang.resume_process(attempt)
+        raw = Task.await(client, @t)
+        assert {status, status(raw), arrivals()} == {status, 200, [900_000]}
+
+        assert [
+                 {"ingress", 0, nil, "none"},
+                 {"attempt_failed", 1, "a", "none"},
+                 {"dispatch", 2, "b", "possible"} | _
+               ] = events!(g, raw)
       end
 
       stopped!(g)
@@ -161,6 +201,20 @@ defmodule RouteStore.EarlyAnswerTest do
     {client, t}
   end
 
+  # Waits until the gateway has sent its ClientHello. A connection can be accepted before the attempt
+  # has started TLS on it; from here on the TLS process needs the attempt for nothing.
+  defp hello!(t) do
+    {:ok, here} = :inet.sockname(elem(t, 1))
+    {:ok, peer} = :inet.peername(elem(t, 1))
+
+    until!(fn ->
+      Enum.any?(Port.list(), fn p ->
+        :inet.sockname(p) == {:ok, peer} and :inet.peername(p) == {:ok, here} and
+          match?({:ok, [send_oct: n]} when n > 0, :inet.getstat(p, [:send_oct]))
+      end)
+    end)
+  end
+
   # Reads nothing after the handshake. `near` is the gateway's end, in the same VM.
   defp handshake!(t) do
     {:ok, s} = :ssl.handshake(t, @t)
@@ -197,6 +251,13 @@ defmodule RouteStore.EarlyAnswerTest do
         do: p
   end
 
+  # Whether the attempt waits for the permission to send: it is connected and armed by then. Only
+  # while the coordinator is suspended, for the question stays in its mailbox.
+  defp asked?(coordinator) do
+    {:messages, ms} = Process.info(coordinator, :messages)
+    Enum.any?(ms, &match?({:"$gen_call", _, {:begin_dispatch, :primary, _}}, &1))
+  end
+
   defp delivered(attempt) do
     {:messages, ms} = Process.info(attempt, :messages)
     Enum.count(ms, &match?({:ssl, _, _}, &1))
@@ -226,6 +287,20 @@ defmodule RouteStore.EarlyAnswerTest do
     raw = RawClient.until_closed!(sock)
     :ssl.close(sock)
     raw
+  end
+
+  # The receipt of the request with this answer.
+  defp events!(g, raw) do
+    {:ok, %{headers: headers}} = RawClient.parse(raw)
+    {_, id} = List.keyfind(headers, "x-telelem-rid", 0)
+    sock = RawClient.connect!(g.port, [g.ca])
+    auth = [{"authorization", "Bearer " <> @token}, {"connection", "close"}]
+    RawClient.send!(sock, RawClient.request("GET", "/v1/receipts/" <> id, auth))
+    {:ok, %{status: 200, body: body}} = sock |> RawClient.until_closed!() |> RawClient.parse()
+    :ssl.close(sock)
+
+    for e <- JSON.decode!(body)["events"],
+        do: {e["kind"], e["attempt"], e["deployment_id"], e["exposure"]}
   end
 
   defp body(n), do: String.pad_trailing("marker-#{System.unique_integer([:positive])}", n, "x")
