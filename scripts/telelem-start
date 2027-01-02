@@ -500,7 +500,8 @@ def client(found, mounts, *command, **kw):
 
 
 def request(found):
-    """The report of telelem_wire.peer: one request with the OpenAI SDK, and both scripted upstreams for it."""
+    """The report of telelem_wire.peer: one request with the OpenAI SDK, and both scripted upstreams for it. Its error output could
+    quote the key, so that is neither shown nor kept."""
     wire = ROOT / "fixtures/wire"
     python, site = wire / ".venv/bin/python", wire / ".venv/lib/python3.13/site-packages"
     if not python.is_file() or not (site / "openai").is_dir():
@@ -512,12 +513,14 @@ def request(found):
                  "PYTHONPYCACHEPREFIX=/nonexistent", "/py/bin/python3.13", "-B", "-s", "-P", "-m", "telelem_wire.peer", "--any-lane",
                  "--trust-dir", "/peer", "--port", "a=18443", "--port", "b=18444",
                  "--base-url", f"https://127.0.0.1:{found['port']}/v1", "--token-file", "/client-token")
-    try:
-        return json.loads(got.stdout)
-    except ValueError:
-        last = "\n".join(got.stderr.splitlines()[-5:])
-        raise Fail("client_failed", f"The test client gave no result (exit {got.returncode}).\n{last}", "If upstream lanes of your own run in "
-                   "the gateway's network (docs/sandbox.md, step 3), stop them. Then run the same command again.", log=found["log"], status=1) from None
+    report = None
+    with contextlib.suppress(ValueError):
+        report = json.loads(got.stdout)
+    if not isinstance(report, dict) or got.returncode != (0 if report.get("ok") is True else 1):
+        raise Fail("client_failed", f"The test client did not end as it should (exit {got.returncode}), so what it says does not count.",
+                   "If upstream lanes of your own run in the gateway's network (docs/sandbox.md, step 3), stop them, then run the same command "
+                   "again. That step also has the same request by hand, which shows the client's error output.", log=found["log"], status=1)
+    return report
 
 
 def receipt(found, rid):
@@ -529,8 +532,9 @@ def receipt(found, rid):
                      "--max-time", "30", "--cacert", "/ca.pem", "--capath", "/dev/null", "--resolve", f"localhost:{found['port']}:127.0.0.1",
                      "--header", "@-", f"https://localhost:{found['port']}/v1/receipts/{rid}", input=header)
         answer = {}
-        with contextlib.suppress(ValueError):
-            answer = json.loads(got.stdout)
+        if not got.returncode:  # else it may be a part, or not from the gateway
+            with contextlib.suppress(ValueError):
+                answer = json.loads(got.stdout)
         if answer.get("completeness") == "complete" or time.monotonic() > until:
             return answer
         time.sleep(0.2)
@@ -549,21 +553,21 @@ def try_once(*_):
         lane, sdk, checks = report["lane"], report["sdk"], report["checks"]
         rid = sdk["x_telelem_rid"][0] if checks["one_rid"] else None
         proof = receipt(found, rid) if rid else {}
-    sent = [x["deployment_id"] for x in proof.get("events", []) if x["kind"] == "dispatch"]
-    says = (f"{proof['observed_outcome']}, {proof['completeness']}; sent to {' and '.join(sent) or 'no deployment'}; request {rid}"
+    allowed = [x["deployment_id"] for x in proof.get("events", []) if x["kind"] == "dispatch"]  # permission to send, not proof
+    says = (f"{proof['observed_outcome']}, {proof['completeness']}; permission to send for {' and '.join(allowed) or 'no deployment'}; request {rid}"
             if "events" in proof else f"request {rid}, whose receipt could not be read" if rid else "none, as the answer has no request ID")
     if not report["ok"]:
         raise Fail("answer_incomplete", f"The client did not get one whole, right answer. Checks that failed: "
-                   f"{', '.join(k for k, ok in checks.items() if not ok)}. It got status {sdk['status']}, text {sdk['content']!r}"
-                   f"{', ' + sdk['exception']['type'] + ': ' + sdk['exception']['message'] if sdk['exception'] else ''}. Receipt: {says}.",
+                   f"{', '.join(k for k, ok in checks.items() if not ok)}. HTTP status {sdk['status']}"
+                   f"{', exception ' + sdk['exception']['type'] if sdk['exception'] else ''}. Receipt: {says}.",
                    "Read the log. docs/sandbox.md, step 3, has the same request by hand.", log=found["log"], status=1)
-    if [proof.get(k) for k in ("request_id", "completeness", "observed_outcome")] != [rid, "complete", "done"] or sent != [lane]:
+    if [proof.get(k) for k in ("request_id", "completeness", "observed_outcome")] != [rid, "complete", "done"] or allowed != [lane]:
         raise Fail("receipt_mismatch", f"The client got a whole answer from deployment {lane}, but the receipt does not say so: {says}.",
                    "Read the log. docs/sandbox.md, step 3, has the same receipt by hand.", log=found["log"], status=1)
     source = "scripted test upstream, no model"
     return ({"answer": sdk["content"], "answer_from": source, "deployment": lane, "request_id": rid, "receipt": proof, "log": found["log"],
              "next_command": None},
-            f"Answer:   {sdk['content']}     ({source})\nReceipt:  done, complete; sent once, to deployment {lane}; request {rid}\n"
+            f"Answer:   {sdk['content']}     ({source})\nReceipt:  done, complete; one permission to send, for deployment {lane}; request {rid}\n"
             "Next: docs/sandbox.md (break a deployment, change the route, use your own client)        Stop: scripts/telelem stop")
 
 

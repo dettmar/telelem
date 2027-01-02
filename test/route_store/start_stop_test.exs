@@ -70,11 +70,15 @@ defmodule RouteStore.StartStopTest do
       mkdir "$build/rt"
       echo "synthetic artifact $n" >"$build/rt/file" ;;
     telelem_wire.peer)
-      [[ ! -e $top/peer-stderr ]] || { cat "$top/peer-stderr" >&2; exit 1; }
-      cat "$top/peer" ;;
+      cat "$top/client-stderr" >&2 2>/dev/null
+      cat "$top/peer"
+      [[ ! -e $top/peer-status ]] || exit "$(<"$top/peer-status")"
+      [[ $(<"$top/peer") == *'"ok":true'* ]] ;;
     curl)
       cat >"$call/stdin"
       cat "$top/receipt"
+      cat "$top/client-stderr" >&2 2>/dev/null
+      [[ ! -e $top/curl-status ]] || exit "$(<"$top/curl-status")"
       [[ ! -e $top/receipt-next ]] || mv "$top/receipt-next" "$top/receipt" ;;
     provision)
       echo "synthetic record" >"$store/route.rec"
@@ -821,7 +825,9 @@ defmodule RouteStore.StartStopTest do
     answers(t, "b")
     {text, 0} = System.cmd(Path.join(t.checkout, "scripts/telelem"), ["try"], env: env(t))
     assert text =~ ~r/^Answer: +Hello from lane b\. +\(scripted test upstream, no model\)$/m
-    assert text =~ ~r/^Receipt: +done, complete; sent once, to deployment b; request rid-1$/m
+
+    assert text =~
+             ~r/^Receipt: +done, complete; one permission to send, for deployment b; request rid-1$/m
 
     assert {0, %{"already_stopped" => false}} = telelem(t, ["stop"])
     assert {2, %{"code" => "not_running"}} = telelem(t, ["try"])
@@ -829,13 +835,21 @@ defmodule RouteStore.StartStopTest do
 
   test "try is a failure without a whole answer, or if the receipt does not say the same", t do
     client_packages(t)
-    assert {0, _} = telelem(t, ["start"])
+    assert {0, %{"client_key_file" => key_file}} = telelem(t, ["start"])
+
+    # The client's report has no whole key, but could have a part of it, and its error output anything.
+    part = String.slice(File.read!(key_file), 0, 12)
+    touch(t, "client-stderr", "error: #{File.read!(key_file)}\n")
+
+    hidden = fn shown ->
+      assert String.contains?(shown <> File.read!("#{t.top}/stderr"), part) == false
+    end
 
     sdk = %{
       "status" => [502],
-      "content" => "",
+      "content" => "Hello #{part}",
       "x_telelem_rid" => ["rid-1"],
-      "exception" => %{"type" => "openai.InternalServerError", "message" => "upstream_error"}
+      "exception" => %{"type" => "openai.InternalServerError", "message" => "not valid: #{part}"}
     }
 
     checks = %{"one_rid" => true, "status_200" => false, "no_stderr" => true}
@@ -843,10 +857,10 @@ defmodule RouteStore.StartStopTest do
     answers(t, "a", %{"ok" => false, "checks" => checks, "sdk" => sdk}, failed)
     assert {1, %{"code" => "answer_incomplete", "message" => message}} = telelem(t, ["try"])
 
-    assert message =~ "status_200" and message =~ "upstream_error" and
-             message =~ "failed, complete"
-
-    refute message =~ "no_stderr"
+    assert message =~ "status_200" and message =~ "[502]" and message =~ "InternalServerError"
+    assert message =~ "failed, complete; permission to send for a; request rid-1"
+    refute message =~ "no_stderr" or message =~ "sent to"
+    hidden.(message)
 
     # Without a request ID there is no receipt to read.
     before = length(containers(t))
@@ -855,13 +869,13 @@ defmodule RouteStore.StartStopTest do
     assert {1, %{"code" => "answer_incomplete"}} = telelem(t, ["try"])
     assert length(containers(t)) == before + 1
 
-    sent = &%{"kind" => "dispatch", "deployment_id" => &1}
+    permission = &%{"kind" => "dispatch", "deployment_id" => &1}
 
     for wrong <- [
           failed,
           %{"request_id" => "rid-2"},
-          %{"events" => [sent.("b")]},
-          %{"events" => [sent.("a"), sent.("a")]}
+          %{"events" => [permission.("b")]},
+          %{"events" => [permission.("a"), permission.("a")]}
         ] do
       answers(t, "a", %{}, wrong)
       assert {1, %{"code" => "receipt_mismatch"}} = telelem(t, ["try"])
@@ -876,9 +890,33 @@ defmodule RouteStore.StartStopTest do
     assert {out, 1} = python(t, at_once, [])
     assert out =~ "receipt_mismatch" and out =~ "could not be read"
 
-    touch(t, "peer-stderr", "OSError: [Errno 98] Address already in use\n")
-    assert {1, %{"code" => "client_failed", "message" => message}} = telelem(t, ["try"])
-    assert message =~ "Address already in use"
+    # JSON that looks right is not enough: both clients must have ended right too.
+    answers(t, "a")
+    touch(t, "curl-status", "18")
+    assert {out, 1} = python(t, at_once, [])
+    assert out =~ "receipt_mismatch" and out =~ "could not be read"
+    hidden.(out)
+    clear(t, "curl-status")
+    assert {0, answer} = telelem(t, ["try"])
+    hidden.(JSON.encode!(answer))
+
+    failed_client = fn status ->
+      touch(t, "peer-status", status)
+      before = length(containers(t))
+      assert {1, %{"code" => "client_failed"} = answer} = telelem(t, ["try"])
+      assert answer["message"] =~ "exit #{status}"
+      assert length(containers(t)) == before + 1
+      hidden.(JSON.encode!(answer))
+    end
+
+    for status <- ~w(137 1), do: failed_client.(status)
+    answers(t, "a", %{"ok" => false})
+    failed_client.("0")
+
+    for text <- ["", "[]"] do
+      touch(t, "peer", text)
+      failed_client.("1")
+    end
   end
 
   test "--help with --json is one JSON object too", t do
