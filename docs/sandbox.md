@@ -2,16 +2,41 @@
 
 `scripts/telelem up --sandbox` starts the built gateway on this machine for a synthetic rehearsal. It keeps one route and two throwaway keys between runs.
 
-**Scope.** Use throwaway credentials and synthetic data only. The gateway listens on the loopback of its own container. That container has no other network and publishes no port, so clients must join its network, as shown below. `up` checks neither the data nor whether you may run it: each run needs its own authorization. A native crash may hand the gateway's memory to this host's crash handler, and trusted host users could observe the process.
+**Scope.** Use throwaway credentials and synthetic data only. The gateway listens on the loopback of its own container. That container has no other network and publishes no port, so clients must join its network, as shown below. `up` checks neither the data nor whether you may run it: each run needs its own authorization. Running `scripts/telelem start` is that authorization for the run that it starts, within these limits only. A native crash may hand the gateway's memory to this host's crash handler, and trusted host users could observe the process.
 
 **Status: tested in parts.** No automated test follows this guide from start to finish.
 
 - `integration/sdk/run` builds the gateway, starts it with `up`, sends requests and reads receipts with the OpenAI SDK, and stops it. CI runs it. The refusals of `up` are tested only with a stand-in for Docker.
-- The operator key, the route operations, the MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
+- The same run reads, plans and applies route changes in the built gateway with the operator key, over `/v1/ops`. The MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
 - No test uses an MCP client. The `mcp` helper below is plain `curl`.
 - No test runs the web page's script or the browser command below.
 
 You need Linux with a local Docker daemon, `git`, `jq` and [`uv`](https://docs.astral.sh/uv/). The web page also needs `openssl` and a container image with Chromium. Run every command in one Bash shell, from a clean checkout.
+
+## Steps 1 and 2 in one command
+
+After `scripts/setup` and the `uv sync` of step 1, from a clean checkout:
+
+```sh
+scripts/telelem start
+scripts/telelem stop
+```
+
+`start` builds the last commit if that is not done yet, starts the gateway with `up` and returns when it is ready. Every check of `up` stays. The artifact identity is the one that the build printed: it is kept in the name of the artifact's folder, so nobody copies it, and a changed artifact is refused. `start` never rebuilds a refused one by itself; `start --rebuild` makes a new one and puts the old one aside. It takes the options of `up` below except `--sandbox`, `--dir`, `--out` and `--artifact-sha256`. If the gateway runs already, `start` says so and changes nothing. If `start` is cut off, run it again: finished steps are kept.
+
+`stop` succeeds only if the gateway says that it closed its store. Otherwise it says what a person has to check, and does none of it.
+
+Everything is kept in a private folder for each checkout, `~/.local/state/telelem/checkout-KEY`. Nothing in it is removed, and every commit that you start adds an artifact.
+
+With `--json`, both print exactly one JSON object on standard output, also after a failure. It then has a `code`, a `message`, a `fix`, and a `next_command` if there is one that is safe to run as it is. To go on with step 3, in place of the variables of steps 1 and 2:
+
+```sh
+WORK=$HOME/telelem-sandbox; (umask 077; mkdir -p "$WORK")
+S=$(scripts/telelem start --json); get() { jq -r ".$1" <<<"$S"; }
+DIR=$(get sandbox_dir) RUN=$(get run_dir) ID=$(get container_id) PORT=$(get port) IMG=$(get image_id) LOG=$(get log)
+```
+
+The exit status is 0, 1 if it ran but failed, 2 if it was refused before the gateway started, and 75 if the store is busy. Others are those of `up` (step 5). Tests cover both commands with a stand-in for Docker; no automated test uses them with the built gateway yet.
 
 ## 1. Build once
 
