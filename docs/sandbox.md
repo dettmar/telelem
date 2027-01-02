@@ -7,7 +7,7 @@
 **Status: tested in parts.** No automated test follows this guide from start to finish.
 
 - `integration/sdk/run` builds the gateway, starts it with `up`, sends requests and reads receipts with the OpenAI SDK, and stops it. CI runs it. The refusals of `up` are tested only with a stand-in for Docker.
-- The operator key, the route operations, the MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
+- The same run reads, plans and applies route changes in the built gateway with the operator key, over `/v1/ops`. The MCP tools and the delivery of the web page are tested over TLS in an ordinary test VM, not in the built gateway. `scripts/telelem-ops` is tested only with a stand-in for `curl`.
 - No test uses an MCP client. The `mcp` helper below is plain `curl`.
 - No test runs the web page's script or the browser command below.
 
