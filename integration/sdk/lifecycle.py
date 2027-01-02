@@ -35,6 +35,7 @@ ROUTE = ["--tenant", "local", "--route", "chat"]
 CARD = ["--deployments", "a,b", "--preferred", "a", "--fallback-on-refusal", "true", "--deadline-ms", "5000", "--max-attempts", "2"]
 ROLES = {"bootstrap": "bootstrap.json", "fixture_ca": "fixture-ca.pem", "downstream_cert": "downstream-cert.pem",
          "downstream_key": "downstream-key.pem"}
+SYSCTLS = {"tcp_slow_start_after_idle": "0", "tcp_rmem": "4096 131072 6291456"}  # of the container's network, under net.ipv4
 BUSY = "with-route-store-lock: busy: another writer holds the lock on /sbx/store; command not run\n"
 BIND = "bind-recursive=disabled,bind-propagation=private"
 
@@ -346,8 +347,11 @@ telelem: stop it with SIGTERM to this process ({g.client.pid}); exit 75 means th
     def settings(self, g):
         c = g.inspect
         h, conf = c["HostConfig"], c["Config"]
-        check("container: network, log, root filesystem, capabilities, privileges, ports", ["none", "none", True, ["ALL"], ["no-new-privileges"], {}, True],
-              [h["NetworkMode"], h["LogConfig"]["Type"], h["ReadonlyRootfs"], h["CapDrop"], h["SecurityOpt"], h["PortBindings"] or {}, h["AutoRemove"]])
+        check("container: network and its settings, log, root filesystem, capabilities, privileges, ports",
+              ["none", {f"net.ipv4.{k}": v for k, v in SYSCTLS.items()}, "none", True, ["ALL"], ["no-new-privileges"], {}, True],
+              [h["NetworkMode"], h["Sysctls"], h["LogConfig"]["Type"], h["ReadonlyRootfs"], h["CapDrop"], h["SecurityOpt"], h["PortBindings"] or {}, h["AutoRemove"]])
+        check("container: its network really has these settings", SYSCTLS,
+              {k: " ".join(self.docker("exec", c["Id"], "/bin/cat", f"/proc/sys/net/ipv4/{k}").stdout.split()) for k in SYSCTLS})
         ro = {"/opt/artifact/rt": self.out / "rt", "/opt/artifact/PROVENANCE": self.out / "PROVENANCE",
               "/opt/artifact/MANIFEST.sha256": self.out / "MANIFEST.sha256", "/opt/lock/with-route-store-lock": ROOT / "scripts/with-route-store-lock",
               "/sbx/boot": g.boot} | {f"/opt/route-store/{f}": ROOT / "scripts/route-store" / f for f in ("artifact_entry.sh", "boot_mounts.sh", "inetrc")}

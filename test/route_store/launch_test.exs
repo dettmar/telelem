@@ -227,6 +227,8 @@ defmodule RouteStore.LaunchTest do
           "--network none",
           "--cap-drop ALL",
           "--security-opt no-new-privileges",
+          "--sysctl net.ipv4.tcp_slow_start_after_idle=0",
+          ~s|--sysctl "net.ipv4.tcp_rmem=4096 131072 6291456"|,
           ~s|--memory "$memory" --memory-swap "$memory" ${cpus:+--cpus "$cpus"}|,
           "--workdir /",
           "--entrypoint /usr/bin/env"
