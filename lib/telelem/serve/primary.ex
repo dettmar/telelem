@@ -272,8 +272,8 @@ defmodule Telelem.Serve.Primary do
 
   If any step after 2 fails, the verdict `:none` is reported for the prepared
   request's `Telelem.Serve.Switch` ticket: a failed start says nothing about a
-  deployment. A handle passes the ticket on. (A failure in step 2 is Ingress's to
-  report.)
+  deployment. A handle passes the ticket on. (After a failure in step 2
+  there is no ticket.)
 
   No body, authentication input, principal or target is part of the
   coordinator options, the guard's child spec (OwnerGuard sends the payload
