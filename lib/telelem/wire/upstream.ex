@@ -362,7 +362,9 @@ defmodule Telelem.Wire.Upstream do
       empty, so for up to that long after the last byte has left it still counts as queued.
 
   Not seen: an answer that nobody asked for on a new connection, if a reset follows and the
-  write fails before the TLS process has read it. Nothing of the request has left then.
+  write fails before the TLS process has read it. Nothing of the request has left then. Nor is
+  one that comes with the end of the connection before the connect is done, TLS and socket options
+  included. That is a failed connect, and the attempt never had the permission to send.
 
   **No output reached the client, but the upstream may have written and billed some.** Only a
   whole `:semantic` event is known to be output, and it rules out a second send, whether or not
