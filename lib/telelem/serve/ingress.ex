@@ -161,12 +161,8 @@ defmodule Telelem.Serve.Ingress do
       forms are always refused.
    6. Eligibility = the revision's deployments that `Telelem.Sandbox.resolve/3`
       binds for this principal. Then an announced length above the route's bound (step 7)
-      is `:body_too_large`. With a `:switch`, a revision that allows a
-      backup and is not a long route (`Revision.long?/1`), and both lanes bound, `Telelem.Serve.Switch.choose/3` is asked once.
-      If it says `:backup`, only that lane stays eligible: the request goes
-      straight to it, with no second deployment behind it. Else nothing changes.
-      `Telelem.Route.Selector.select/3` runs once, with `t0`. The primary target, and the backup target if the plan has a
-      backup, are resolved again (they must verify) and pinned together. An
+      is `:body_too_large`. `Telelem.Route.Selector.select/3` runs once, with `t0`. The
+      primary target, and the backup target if the plan has a backup, are resolved again (they must verify) and pinned together. An
       accepted two-attempt revision with only one bound lane gives a plan with
       no backup: one attempt, no fallback.
    7. The bounded body reader runs once with `(max_bytes, remaining_ms)`:
@@ -174,10 +170,14 @@ defmodule Telelem.Serve.Ingress do
       the time left to the deadline, but at most `body_ms` (60 s). No slot is held
       yet, so a slow client must not keep its body here for a long route's deadline.
    8. The gateway ID is generated.
-   9. The pinned deadline is checked once more; only then is `Prepared`
-      returned, with the switch's ticket. If anything after the switch's answer
-      fails, the verdict `:none` is reported for that ticket here: a body that
-      never arrives says nothing about a deployment.
+   9. The pinned deadline is checked once more.
+  10. With a `:switch`, a plan that has a backup, and a route that is not a long one
+      (`Revision.long?/1`), `Telelem.Serve.Switch.choose/3` is asked once. If it says
+      `:backup`, the plan is narrowed to that lane: the request goes straight to it, with
+      no second deployment behind it. Else nothing changes. Then `Prepared` is
+      returned, with the switch's ticket. Nothing can fail after the switch's answer. It
+      is asked this late because a body that is slow, or never arrives, says nothing
+      about a deployment: it must not use up a trial or count against the backup.
 
   The deadline is rechecked after steps 2, 4, 6, 7 and 8, against the clock.
   Crossing it gives `{:error, {:deadline_exceeded, stage}}` with `stage` in
@@ -305,8 +305,8 @@ defmodule Telelem.Serve.Ingress do
 
   @typedoc """
   A reader, or one with the length that its body was announced to have. A length above the
-  route's bound is `:body_too_large` in step 6, before the switch is asked and without a
-  call of the reader. It is no promise: the reader's own bound still holds.
+  route's bound is `:body_too_large` in step 6, without a call of the reader. It is no
+  promise: the reader's own bound still holds.
   """
   @type body_reader :: reader() | {non_neg_integer(), reader()}
 
@@ -447,28 +447,19 @@ defmodule Telelem.Serve.Ingress do
          :ok <- in_time(cfg, ceiling_deadline, :route),
          :ok <- attempt_policy(cfg, revision),
          {:ok, eligible} <- eligible(cfg, principal, revision),
-         {:ok, reader} <- announced(cfg, revision, body_reader) do
-      route_deadline = min(ceiling_deadline, t0 + revision.deadline_ms)
-      {eligible, ticket} = switched(cfg, revision, eligible, route_deadline)
-      pinned = {principal, revision, eligible}
-
-      with {:error, _} = error <- prepared(cfg, pinned, ticket, reader, t0) do
-        Switch.report(ticket, :none)
-        error
-      end
-    end
-  end
-
-  defp prepared(cfg, {principal, revision, eligible}, ticket, body_reader, t0) do
-    ceiling_deadline = t0 + cfg.deadline_ceiling_ms
-
-    with {:ok, plan, target, backup_target} <- select(cfg, principal, revision, eligible, t0),
+         {:ok, reader} <- announced(cfg, revision, body_reader),
+         {:ok, plan, target, backup_target} <- select(cfg, principal, revision, eligible, t0),
          deadline = min(ceiling_deadline, plan.absolute_deadline_ms),
          :ok <- in_time(cfg, deadline, :select),
-         {:ok, body, share} <- read_body(cfg, revision, body_reader, deadline),
+         {:ok, body, share} <- read_body(cfg, revision, reader, deadline),
          :ok <- in_time(cfg, deadline, :body),
          {:ok, gateway_id} <- gateway_id(cfg),
          :ok <- in_time(cfg, deadline, :gateway_id) do
+      # Last, and nothing after it can fail: so no ticket is lost here, and a request that
+      # is not ready to be sent has no influence on the switch.
+      {{plan, target, backup_target}, ticket} =
+        switched(cfg, revision, {plan, target, backup_target}, deadline)
+
       {:ok,
        %Prepared{
          gateway_id: gateway_id,
@@ -584,23 +575,27 @@ defmodule Telelem.Serve.Ingress do
     end
   end
 
-  # The lanes this request may use, and its ticket. The switch is asked only if it
-  # has a choice, and never on a long route: its rule was not simulated with answers
-  # that take minutes (D-062).
-  defp switched(%Config{switch: table}, %Revision{max_attempts: 2} = r, eligible, deadline)
-       when table != nil do
-    with false <- Revision.long?(r),
-         [other] <- r.deployments -- [r.preferred],
-         true <- Enum.all?(r.deployments, &MapSet.member?(eligible, &1)),
-         {:backup, ticket} <- Switch.choose(table, r.rev, deadline) do
-      {MapSet.new([other]), ticket}
+  # The plan with its targets as this request will use it, and its ticket. The switch is
+  # asked only if it has a choice, and never on a long route: its rule was not simulated
+  # with answers that take minutes (D-062). If it says `:backup`, that lane is all that is
+  # left of the plan, as if only it had been eligible.
+  defp switched(%Config{switch: table}, revision, {plan, _, backup_target} = selected, deadline)
+       when table != nil and plan.backup != :none do
+    if Revision.long?(revision) do
+      {selected, nil}
     else
-      {:preferred, ticket} -> {eligible, ticket}
-      _ -> {eligible, nil}
+      case Switch.choose(table, revision.rev, deadline) do
+        {:preferred, ticket} ->
+          {selected, ticket}
+
+        {:backup, ticket} ->
+          only = %{plan | primary: plan.backup, backup: :none, max_attempts: 1}
+          {{only, backup_target, nil}, ticket}
+      end
     end
   end
 
-  defp switched(_cfg, _revision, eligible, _deadline), do: {eligible, nil}
+  defp switched(_cfg, _revision, selected, _deadline), do: {selected, nil}
 
   defp select(cfg, principal, revision, eligible, t0) do
     with {:ok, %Plan{} = plan} <- selected(Selector.select(revision, eligible, t0)),
@@ -640,8 +635,6 @@ defmodule Telelem.Serve.Ingress do
     end)
   end
 
-  # Before the switch: a request that is refused for its size must not use up a trial, nor
-  # count as one that the backup left without an answer.
   defp announced(cfg, revision, {n, reader}) do
     if n <= max_body(cfg, revision), do: {:ok, reader}, else: {:error, :body_too_large}
   end
