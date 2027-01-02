@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""`scripts/telelem start`, `try` and `stop`: the sandbox gateway without copied values.
+
+start joins steps that exist already and changes none of them: scripts/runtime/build for the last commit, if there is no artifact
+of it yet, and then `scripts/telelem up --sandbox`, which makes every check that it always makes. It returns when the gateway's
+own "ready" event is there. try sends one request through it with the client of docs/sandbox.md, which also reads and checks its receipt. No model
+answers: the same client plays both upstreams, from a script. stop sends SIGTERM to that `up`, and succeeds only with its "stopped" event.
+
+Running start is the authorization for that one run, only within the sandbox's limits: this machine, throwaway keys, synthetic
+data, loopback of the container. Anything beyond needs its own.
+
+The artifact identity is the one that the build printed. It is kept as the last part of the artifact's folder name, and is never
+worked out again from the content: a changed artifact would then confirm itself. A refused artifact is never rebuilt unasked.
+
+Files, in ~/.local/state/telelem/checkout-KEY/, one private folder for each checkout. Nothing in it is ever removed here:
+  artifacts/COMMIT-IMAGE-IDENTITY/   a finished build
+  artifacts/building-*  a build that did not finish; never used. replaced-*: put aside by --rebuild
+  sandbox-N/            the --dir of `up`: route and keys. A new N only if the first run of the last one never finished
+  logs/                 the output of every build and of every `up`
+  run.json              the last `up`: its logs and what it was started with. That process holds a lock on it while it lives
+
+The kernel keeps what must not be wrong, and frees it with the process: the folder itself is locked while start, try or stop runs, and
+run.json while its `up` lives. So no process is on record that could be another one later. Only this user (and root) can write in
+the folder, and whoever can do that can change this script too. The checks there are against accidents, not against them.
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = "integration/m2a/route-store/boot_fixture.exs"  # with scripts/ and lib/, what `up` compares with the commit
+IMAGE = "telelem-mix:elixir-1.20.5-otp-28.5.0.8-hex-2.7.0"  # as in scripts/mix; TELELEM_IMAGE names another, as for scripts/setup
+READY_S, STOP_S = 180, 30
+CLIENT_S = 60  # the most that the client container of try may take
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STEPS = {"check": "machine and checkout", "build": "build", "start": "check and start", "ready": "ready"}
+PATTERNS = {  # as in scripts/telelem, but before a build
+    "--memory": (r"[1-9][0-9]{0,6}[mg]", "whole MiB or GiB, as 512m or 4g"),
+    "--cpus": (r"[1-9][0-9]{0,3}(\.[0-9]{1,2})?|0\.[1-9][0-9]?|0\.0[1-9]", "a number above 0 with at most two decimals, as 1 or 0.5"),
+    "--max-streams": (r"[1-9][0-9]{0,4}", "a whole number from 1 to 99999"),
+    "--deadline-ms": (r"[1-9][0-9]{0,6}", "a whole number from 1 to 3900000"),
+}
+# The keys of run.json.
+RECORD = {"checkout", "commit", "image_id", "artifact_sha256", "sandbox_dir", "options", "log", "messages"}
+FIRST_ONLY = ("--deadline-ms", "--retry-failures")  # of `up`: they stay with the route for good
+USAGE = """usage: telelem start [--json] [--rebuild] [--memory SIZE] [--cpus N] [--max-streams N]
+                     [--deadline-ms N] [--retry-failures]
+       telelem try [--json]
+       telelem stop [--json]
+
+start  builds the last commit if that is not done yet, starts the sandbox gateway and returns when it is ready. If it runs
+       already, it says so. It needs scripts/setup once before. The other options are those of `telelem up`.
+try    sends one request through that gateway, and shows the answer and the receipt. The answer is scripted: no model runs.
+stop   stops that gateway in order.
+
+  --json     exactly one JSON object on standard output, also after a failure
+  --rebuild  make a new artifact of the commit, and put the old one aside
+
+Running start authorizes that one run, only within these limits: this machine, throwaway keys, synthetic data, loopback.
+Exit status: 0 done, 1 ran but failed, 2 refused before the gateway started or the request was sent, 75 the store is busy.
+Others are those of `up`."""
+
+HELP = "See scripts/telelem start --help."
+
+
+class Fail(Exception):
+    """What went wrong, what to do next, and the one command that is safe to run without judging it, if there is one."""
+
+    def __init__(self, code, message, fix, next_command=None, log=None, status=2):
+        super().__init__(message)
+        self.fields = {"code": code, "message": message, "fix": fix, "next_command": next_command, "log": log and str(log)}
+        self.status = status
+
+
+class Progress:
+    """The steps on standard error. `step` is the one that a failure belongs to."""
+    step = "arguments"
+
+    def begin(self, step):
+        self.step = step
+
+    def done(self, note=""):
+        number = list(STEPS).index(self.step) + 1
+        say(f"[{number}/{len(STEPS)}] {STEPS[self.step]:<22} ok   {note}".rstrip())
+
+
+progress = Progress()
+
+
+def say(text):
+    with contextlib.suppress(OSError):
+        print(text, file=sys.stderr, flush=True)
+
+
+def tail(path, lines=15):
+    return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
+
+
+# ── arguments ──
+
+def arguments(argv):
+    """(whether --rebuild, the options for `up`). No argument is ever echoed: one may be a key."""
+    def wrong(text):
+        return Fail("usage", text, HELP)
+    command, rest = argv[0], argv[1:]
+    flags, options = set(), {}
+    while rest:
+        flag = rest.pop(0)
+        if flag in flags or flag in options:
+            raise wrong(f"{flag} given twice")
+        if flag == "--json" or command == "start" and flag == "--rebuild":
+            flags.add(flag)
+        elif command == "start" and flag == "--retry-failures":
+            options[flag] = None
+        elif command == "start" and flag in PATTERNS:
+            pattern, what = PATTERNS[flag]
+            value = rest.pop(0) if rest else ""
+            if not re.fullmatch(pattern, value) or flag == "--deadline-ms" and int(value) > 3900000:
+                raise wrong(f"{flag} must be {what}")
+            options[flag] = value
+        else:
+            raise wrong("unknown argument")
+    return "--rebuild" in flags, options
+
+
+# ── the machine and the checkout ──
+
+def environment():
+    """Provider settings never reach a child, and `up` and the build refuse TELELEM_IMAGE: they take a full image ID."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "ANTHROPIC_", "AZURE_OPENAI", "TELELEM_"))}
+
+
+def run(*cmd, **kw):
+    return subprocess.run([str(x) for x in cmd], env=environment(), stdin=None if "input" in kw else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **kw)
+
+
+def machine():
+    """Docker answers and is this machine's own: the run is authorized for nothing else."""
+    def first(p):
+        return (p.stderr.strip() or p.stdout.strip() or f"exit {p.returncode}").splitlines()[0]
+    if not sys.platform.startswith("linux"):
+        raise Fail("not_linux", "The sandbox runs on Linux only.", "Use a Linux machine with a local Docker daemon.")
+    path = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    missing = [x for x in ("docker", "git") if not any(os.access(os.path.join(d, x), os.X_OK) for d in path)]
+    if missing:
+        pages = {"docker": "https://docs.docker.com/engine/install/", "git": "https://git-scm.com/download/linux"}
+        raise Fail("tool_missing", f"Not found: {', '.join(missing)}.", "Install " + ", ".join(f"{x} ({pages[x]})" for x in missing) + ".")
+    host = run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if host.returncode or not host.stdout.startswith("unix://"):
+        raise Fail("docker_not_local", "Docker is not set to a daemon on this machine.", "Unset DOCKER_HOST and DOCKER_CONTEXT, or choose a "
+                   "local one with `docker context use`. The sandbox is for this machine only.")
+    server = run("docker", "version", "--format", "{{.Server.Version}}")
+    if server.returncode and "permission denied" in server.stderr.lower():
+        raise Fail("docker_no_permission", "Docker runs, but this user may not use it.",
+                   "Allow this user to use Docker, then run the same command again.")
+    if server.returncode:
+        raise Fail("docker_not_running", f"Docker does not answer: {first(server)}", "Start Docker, then run the same command again.")
+
+
+def last_commit():
+    """The last commit, if scripts/, lib/ and the boot fixture are as in it, by content: `up` checks the same again."""
+    git = ("git", "-C", ROOT)
+    head = run(*git, "rev-parse", "--verify", "HEAD^{commit}")
+    tree = run(*git, "ls-tree", "-r", "-z", "HEAD", "--", "scripts", "lib", FIXTURE)
+    if head.returncode or tree.returncode or not tree.stdout:
+        raise Fail("checkout_unusable", "git cannot read the last commit of this checkout.", "Use a `git clone` of the repository that belongs "
+                   "to this user.")
+    entries = [x.split("\t", 1) for x in tree.stdout.split("\0")[:-1]]
+    want = {path: info.split()[2] for info, path in entries}
+    there = [p for p in want if (ROOT / p).is_file() and not (ROOT / p).is_symlink()]
+    got = run(*git, "hash-object", "--no-filters", "--stdin-paths", input="".join(f"{p}\n" for p in there)).stdout.split()
+    same = {p for p, h in zip(there, got) if h == want[p]} if len(got) == len(there) else set()
+    changed = [p for p in want if p not in same]
+    if changed:
+        more = f" and {len(changed) - 10} more" if len(changed) > 10 else ""
+        raise Fail("checkout_changed", f"Not as in the last commit: {', '.join(changed[:10])}{more}.",
+                   "Commit or undo the changes, then run the same command again: the build takes the last commit.")
+    return head.stdout.strip()
+
+
+def runner_image():
+    got = run("docker", "image", "inspect", "--format", "{{.Id}}", os.environ.get("TELELEM_IMAGE") or IMAGE)
+    image = got.stdout.strip()
+    if got.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", image) or not (ROOT / ".cache/hex/packages/hexpm").is_dir():
+        raise Fail("not_prepared", "The runner image or the Hex packages are not there yet.",
+                   "Run scripts/setup once (it uses the network), then the same command again.")
+    return image
+
+
+# ── this checkout's folder ──
+
+def unusable(what):
+    return Fail("state_unusable", f"{what}. Nothing was signalled.",
+                "Find out who changed it. If it is of no use any more, move it away, then run the same command again.")
+
+
+def private(folder):
+    """That folder, made if it is not there. A symlink, or one that others can use, is refused."""
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir(mode=0o700)
+    found = folder.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+        raise unusable(f"{folder} must be a folder of yours that is closed to others (mode 700), and no symlink")
+    return folder
+
+
+@contextlib.contextmanager
+def state_folder():
+    """This checkout's folder, for one start, try or stop at a time. What is in it is looked at only under the lock."""
+    parent = Path(os.path.expanduser("~")).resolve() / ".local/state"
+    parent.mkdir(parents=True, exist_ok=True)
+    state = private(private(parent.resolve() / "telelem") / f"checkout-{hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]}")
+    lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("another start, try or stop runs for this checkout: waiting for it")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        for name in ("artifacts", "logs"):
+            private(state / name)
+        yield state
+    finally:
+        os.close(lock)
+
+
+def artifact(state, commit, image, rebuild):
+    """(folder, identity, whether built now) of the commit's artifact with this image."""
+    folder, prefix = state / "artifacts", f"{commit}-{image.partition(':')[2]}-"
+    found = [x for x in folder.iterdir() if re.fullmatch(re.escape(prefix) + "[0-9a-f]{64}", x.name)]
+    if len(found) > 1 and not rebuild:
+        raise Fail("state_unusable", f"More than one artifact of this commit is in {folder}.",
+                   "Find out why. Then make a new one with: scripts/telelem start --rebuild")
+    if found and not rebuild:
+        return found[0], found[0].name[len(prefix):], False
+    say(f"building {commit[:7]}, offline; this can take a minute")
+    nonce = os.urandom(6).hex()
+    new, log = folder / f"building-{nonce}", state / f"logs/build-{nonce}.log"
+    with open(log, "xb") as o:
+        built = subprocess.run([ROOT / "scripts/runtime/build", "--image-id", image, "--commit", commit, "--out", new],
+                               env=environment(), stdin=subprocess.DEVNULL, stdout=o, stderr=o)
+    # The line that a person would copy, and only as the build's last one.
+    last = re.fullmatch(r"rt-build: artifact identity \(sha256 of MANIFEST\.sha256\) ([0-9a-f]{64})", tail(log, 1))
+    if built.returncode or not last:
+        raise Fail("build_failed", f"The build failed (exit {built.returncode}). Its last lines:\n{tail(log)}",
+                   "Read the log. If packages are missing, run scripts/setup. Then run the same command again.", log=log)
+    for old in found:
+        old.rename(folder / f"replaced-{os.urandom(6).hex()}-{old.name}")
+    return new.rename(folder / f"{prefix}{last[1]}"), last[1], True
+
+
+def sandbox(state, options):
+    """The --dir for `up`. A new one only if the last one's first run was cut off: then it has no mark and was never started from,
+    and `up` refuses it."""
+    numbers = [int(x.name[8:]) for x in state.glob("sandbox-*") if re.fullmatch(r"sandbox-[1-9][0-9]*", x.name)]
+    folder = state / f"sandbox-{max(numbers, default=1)}"
+    if not os.path.lexists(folder):
+        return folder
+    private(folder)
+    if not os.path.lexists(folder / "complete") and not any((folder / "runs").glob("*")):
+        return state / f"sandbox-{max(numbers) + 1}"
+    if given := [x for x in FIRST_ONLY if x in options]:
+        raise Fail("first_start_only", f"{given[0]} is for the first start only: this checkout's route exists already, and keeps what it has.",
+                   "Start without it. For another route, use `scripts/telelem up` with a new --dir (docs/sandbox.md).")
+    return folder
+
+
+# ── the gateway's process ──
+
+def unfollowed(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW)
+
+
+def gateway(state):
+    """The PID of the `up` that run.json is about, or None if it has ended. Asked of the kernel: launch() has that process lock the
+    file. The lock outlasts every exec, up to the docker client, is not passed on to children, and goes when the process does."""
+    form = "hhqqi4x"  # struct flock, 64 bits
+    with open(state / "run.json", opener=unfollowed) as f:
+        kind, *_, pid = struct.unpack(form, fcntl.fcntl(f, fcntl.F_GETLK, struct.pack(form, fcntl.F_WRLCK, 0, 0, 0, 0)))
+    if kind != fcntl.F_UNLCK and not pid:
+        raise Fail("gateway_not_visible", "The gateway runs, but its process cannot be seen from here. Nothing was signalled.",
+                   "Run the same command where start ran: outside this container or sandbox.")
+    return None if kind == fcntl.F_UNLCK else pid
+
+
+def launch(state, last, command):
+    """`up`, as a process that the next start or stop knows, whenever this one ends. Until it has its own lock it shares the one on
+    the folder, so the next command waits for that. Signals wait until wait() can deal with them."""
+    new = state / "run.json.new"
+    new.unlink(missing_ok=True)
+    with open(new, "x") as record, open(last["log"], "xb") as o, open(last["messages"], "xb") as e:
+        json.dump(last, record)
+        record.flush()
+        new.replace(state / "run.json")
+
+        def known():
+            fcntl.lockf(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        # A session of its own: neither Ctrl-C nor a closed terminal may end a gateway that is ready.
+        return subprocess.Popen(command, cwd=ROOT, env=environment(), stdin=subprocess.DEVNULL, stdout=o, stderr=e,
+                                start_new_session=True, pass_fds=[record.fileno()], preexec_fn=known)
+
+
+def terminate(state):
+    """SIGTERM to the recorded `up`, if it lives. True once it has ended."""
+    if pid := gateway(state):
+        with contextlib.suppress(ProcessLookupError):  # it has just ended
+            fd = os.pidfd_open(pid)
+            try:
+                if gateway(state) == pid:  # then fd is that process, and no later one with its number
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+            finally:
+                os.close(fd)
+    until = time.monotonic() + STOP_S
+    while gateway(state):
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def event(last, name):
+    """The event of that name among the complete JSON lines of the log, or None."""
+    for line in Path(last["log"]).read_bytes().split(b"\n")[:-1]:
+        if line.startswith(b"{") and (x := json.loads(line)).get("event") == name:
+            return x
+    return None
+
+
+def in_order(last):
+    return (event(last, "stopped") or {}).get("store") == "closed"
+
+
+def recorded(state):
+    """run.json, or None if there is none. Nothing in it decides what is signalled or written."""
+    path = state / "run.json"
+    try:
+        with open(path, opener=unfollowed) as f:
+            last = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        last = None
+    if not isinstance(last, dict) or last.keys() != RECORD:
+        raise unusable(f"{path} is not as start wrote it")
+    return last
+
+
+def holders(folder):
+    """The full IDs of the containers that have this sandbox's store, or None if Docker does not say."""
+    try:
+        got = run("docker", "ps", "--all", "--no-trunc", "--filter", f"volume={folder}/store", "--format", "{{.ID}}")
+    except OSError:
+        return None
+    return None if got.returncode else got.stdout.split()
+
+
+def recovery(ids):
+    return (f"A person must decide. First confirm that `docker container inspect {ids[0]}` shows this checkout's gateway; then "
+            f"`docker stop --signal TERM {ids[0]}`. Read \"manual recovery\" in scripts/route-store/launch before that." if ids else
+            "Read \"manual recovery\" in scripts/route-store/launch.")
+
+
+def busy(ids, log=None):
+    who = f"container {ids[0]}" if ids else "another process"
+    return Fail("store_busy", f"The route store is held by {who}, which this command did not start or has lost.",
+                f"If it is an `up` of yours, stop that. Otherwise: {recovery(ids)}", log=log, status=75)
+
+
+# ── start ──
+
+def start(rebuild, options):
+    say("telelem sandbox: synthetic data and throwaway keys only, no model")
+    progress.begin("check")
+    machine()
+    commit, image = last_commit(), runner_image()
+    with state_folder() as state:
+        last = recorded(state)
+        if last and gateway(state):
+            return running(state, last, commit, rebuild, options)
+        folder = sandbox(state, options)
+        if ids := holders(folder):
+            raise busy(ids)
+        progress.done()
+
+        progress.begin("build")
+        out, identity, new = artifact(state, commit, image, rebuild)
+        progress.done(f"{commit[:7]}, {'offline' if new else 'done before'}")
+
+        progress.begin("start")
+        stem = state / f"logs/up-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(3).hex()}"
+        last = {"checkout": str(ROOT), "commit": commit, "image_id": image, "artifact_sha256": identity, "sandbox_dir": str(folder),
+                "options": options, "log": f"{stem}.jsonl", "messages": f"{stem}.err"}
+        flags = [x for pair in options.items() for x in pair if x is not None]
+        up = launch(state, last, [ROOT / "scripts/telelem", "up", "--sandbox", "--dir", folder, "--out", out,
+                                  "--artifact-sha256", identity, *flags])
+        return wait(state, last, up)
+
+
+def running(state, last, commit, rebuild, options):
+    """What start says about a gateway that runs already, or still starts because an earlier start was cut off."""
+    if last["commit"] != commit:
+        raise Fail("other_commit_running", f"The gateway of commit {last['commit'][:7]} runs; the last commit is {commit[:7]}.",
+                   "Stop it, then start again.", "scripts/telelem stop", last["log"])
+    if rebuild or options and options != last["options"]:
+        raise Fail("other_options_running", "The gateway runs already, and these options are only for a new start.",
+                   "Stop it, then start again with them.", "scripts/telelem stop", last["log"])
+    progress.done()
+    if event(last, "ready"):
+        return result(last, True)
+    say("an earlier start was cut off: waiting for its gateway")
+    progress.begin("start")
+    return wait(state, last, None)
+
+
+def wait(state, last, up):
+    """The result once the gateway is ready. Whatever else ends this wait, a signal too, the gateway is told to stop."""
+    until = time.monotonic() + READY_S
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        while not event(last, "ready"):
+            if not gateway(state):
+                if not event(last, "ready"):  # it may have come just before the end
+                    raise refused(last, up.wait(STOP_S) if up else None)
+            if time.monotonic() > until:
+                gone = terminate(state)
+                raise Fail("not_ready", f"The gateway was not ready after {READY_S} s and was told to stop. It has "
+                           f"{'ended' if gone else 'not ended'}.\n{tail(Path(last['messages']))}",
+                           "Read the log, then start again." if gone else recovery(holders(Path(last["sandbox_dir"]))), log=last["log"], status=1)
+            time.sleep(0.1)
+        progress.done(f"artifact {last['artifact_sha256'][:12]}")
+        progress.begin("ready")
+        found = result(last, False)
+        progress.done()
+        return found
+    except BaseException:
+        terminate(state)
+        raise
+
+
+def refused(last, code):
+    """Why `up` ended before the gateway was ready. Its exit status is kept."""
+    log, text = last["log"], Path(last["messages"]).read_text(errors="replace")
+    status = code if code and code > 0 else 1
+    if code == 75:
+        return busy(holders(Path(last["sandbox_dir"])), log)
+    if found := re.search(r"^rt-identity: FAIL identity: (.*)$", text, re.M):
+        return Fail("artifact_changed", f"The artifact is not the one that was built: {found[1]}.", "If you did not change it, find out why "
+                    "first. Then make a new one with: scripts/telelem start --rebuild", log=last["messages"], status=status)
+    error = event(last, "error") or {}
+    if error.get("reason") == "memory_too_small":
+        return Fail("memory_too_small", f"The gateway needs at least {error.get('needs_mib')} MiB of memory.",
+                    f"Start with --memory {error.get('needs_mib')}m or more, or without it. The machine must have that much available.",
+                    log=log, status=status)
+    why = f"reason {error['reason']}" if "reason" in error else f"exit {code}" if code is not None else "no exit status"
+    return Fail("not_ready", f"The gateway ended before it was ready ({why}).\n{tail(Path(last['messages']))}",
+                "Read the log and \"If it does not start\" in docs/sandbox.md.", log=log, status=status)
+
+
+def result(last, before):
+    """The answer about a gateway that is ready: what a client needs, as paths. No key is read."""
+    folder, messages = last["sandbox_dir"], Path(last["messages"]).read_text(errors="replace")
+    place = re.search(r"^telelem: this run: +(/.+)$", messages, re.M)[1]
+    name = re.search(r"^telelem: container name: +(\S+)$", messages, re.M)[1]
+    got = run("docker", "container", "inspect", "--format", "{{.Id}} {{.Image}}", name)
+    ident, _, image = got.stdout.strip().partition(" ")
+    if got.returncode or image != last["image_id"]:
+        raise Fail("not_ready", "The gateway was ready, but its container cannot be found.", "Stop it, then start again.",
+                   "scripts/telelem stop", last["log"], 1)
+    found = {"already_running": before, **{k: last[k] for k in ("commit", "artifact_sha256", "image_id")}, "container_id": ident,
+             "port": event(last, "ready")["listener_port"], "ca_file": f"{place}/boot/fixture-ca.pem",
+             "client_key_file": f"{folder}/keys/client-token", "sandbox_dir": folder, "run_dir": place, "log": last["log"],
+             "next_command": "scripts/telelem try"}
+    text = (f"{'Runs already' if before else 'Ready'}: port {found['port']}, only inside the network of container {ident[:12]}\n"
+            f"Log:  {last['log']}\nNext: scripts/telelem try        Stop: scripts/telelem stop")
+    return found, text
+
+
+# ── try ──
+
+def request(found):
+    """One request with telelem_wire.peer: the OpenAI SDK, both scripted upstreams for it, and then its receipt. It runs in a container in
+    the gateway's network, with the flags of `join` in docs/sandbox.md, and ends by itself. That client is the only judge: exit 0 is its
+    word that every check passed, and nothing here judges again. Its error output could quote the key, so that is neither shown nor kept."""
+    wire = ROOT / "fixtures/wire"
+    python, site = wire / ".venv/bin/python", wire / ".venv/lib/python3.13/site-packages"
+    if not python.is_file() or not (site / "openai").is_dir():
+        raise Fail("not_prepared", "The Python packages of the test client are not there yet.",
+                   "Run (cd fixtures/wire && uv sync --locked) once (it uses the network), then the same command again.")
+    mounts = {python.resolve().parents[1]: "/py", site: "/site", wire / "src": "/src", f"{found['run_dir']}/peer": "/peer",
+              found["client_key_file"]: "/client-token"}
+    binds = [x for source, target in mounts.items() for x in ("--mount", f"type=bind,source={source},target={target},readonly")]
+    got = run("docker", "run", "--rm", "-i", "--pull", "never", "--log-driver", "none", "--network", f"container:{found['container_id']}",
+              "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f"{os.geteuid()}:{os.getegid()}",
+              "--workdir", "/", "--no-healthcheck", *binds, "--entrypoint", "/usr/bin/timeout", found["image_id"], "-s", "KILL", CLIENT_S,
+              "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8", "PYTHONPATH=/src:/site",
+              "PYTHONPYCACHEPREFIX=/nonexistent", "/py/bin/python3.13", "-B", "-s", "-P", "-m", "telelem_wire.peer", "--any-lane",
+              "--trust-dir", "/peer", "--port", "a=18443", "--port", "b=18444",
+              "--base-url", f"https://127.0.0.1:{found['port']}/v1", "--token-file", "/client-token")
+    report = None
+    with contextlib.suppress(ValueError):
+        report = json.loads(got.stdout)
+    if got.returncode not in (0, 1) or not report:
+        raise Fail("client_failed", f"The test client did not end as it should (exit {got.returncode}), so what it says does not count.",
+                   "If upstream lanes of your own run in the gateway's network (docs/sandbox.md, step 3), stop them, then run the same command "
+                   "again. That step also has the same request by hand, which shows the client's error output.", log=found["log"], status=1)
+    return got.returncode == 0, report
+
+
+def try_once(*_):
+    progress.begin("try")
+    machine()
+    with state_folder() as state:
+        last = recorded(state)
+        if not last or not gateway(state) or not event(last, "ready"):
+            raise Fail("not_running", "No gateway of this checkout is ready. Nothing was sent.", "Start it, then run the same command again.",
+                       "scripts/telelem start", last and last["log"])
+        found, _ = result(last, True)
+        passed, report = request(found)
+    receipt = report["receipt"]
+    allowed = [x["deployment_id"] for x in receipt.get("events", []) if x["kind"] == "dispatch"]  # permission to send, not proof
+    says = (f"{receipt['observed_outcome']}, {receipt['completeness']}; permission to send for {' and '.join(allowed) or 'no deployment'}; "
+            f"request {receipt['request_id']}" if receipt else "none could be read")
+    if not passed:
+        failed = [k for k, ok in report["checks"].items() if ok is not True]
+        raise Fail("receipt_mismatch" if failed == ["receipt"] else "answer_incomplete", f"Not every check of the client passed. Failed: "
+                   f"{', '.join(failed)}. HTTP status {report['sdk']['status']}. Receipt: {says}.",
+                   "Read the log. docs/sandbox.md, step 3, has the same request and receipt by hand.", log=found["log"], status=1)
+    answer, source = report["sdk"]["content"], "scripted test upstream, no model"
+    return ({"answer": answer, "answer_from": source, "deployment": report["lane"], "request_id": receipt["request_id"], "receipt": receipt,
+             "log": found["log"], "next_command": None},
+            f"Answer:   {answer}     ({source})\nReceipt:  {says}\n"
+            "Next: docs/sandbox.md (break a deployment, change the route, use your own client)        Stop: scripts/telelem stop")
+
+
+# ── stop ──
+
+def stop(*_):
+    progress.begin("stop")
+    with state_folder() as state:
+        last = recorded(state)
+        before = not last or not gateway(state)
+        if not last or before and in_order(last):
+            return {"already_stopped": True, "log": last and last["log"], "next_command": None}, "No gateway of this checkout runs."
+        folder = Path(last["sandbox_dir"])
+        if not before and not terminate(state):
+            raise Fail("stop_unconfirmed", f"The gateway was told to stop and has not ended after {STOP_S} s.", recovery(holders(folder)),
+                       log=last["log"], status=1)
+        if in_order(last):
+            return {"already_stopped": False, "log": last["log"], "next_command": None}, "Stopped in order. The route and the keys are kept."
+        ids = holders(folder)
+        if before and ids == []:
+            raise Fail("not_running", "The gateway had ended before, and not in order.", "Read the log. You can start again.",
+                       "scripts/telelem start", last["log"], 1)
+        left = {None: "Docker does not say whether its container is gone.", True: "Its container is still there."}.get(
+            ids if ids is None else bool(ids), "Its container is gone.")
+        raise Fail("stop_unconfirmed", f"The gateway's process ended without the word that the store was closed. {left}",
+                   "Read the log. You can start again." if ids == [] else recovery(ids), log=last["log"], status=1)
+
+
+COMMANDS = {"start": start, "try": try_once, "stop": stop}
+
+
+def main(argv):
+    os.umask(0o077)
+    as_json, command = "--json" in argv, argv[0] if argv and argv[0] in COMMANDS else None
+
+    def interrupted(number, _):
+        raise Fail("interrupted", f"Interrupted by {signal.Signals(number).name}.", "Run the same command again: finished steps are kept.",
+                   f"scripts/telelem {command}", status=1)
+    for number in SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:  # as under nohup
+            signal.signal(number, interrupted)
+    status = 0
+    try:
+        if not command:
+            raise Fail("usage", "The commands are: start, try, stop.", HELP)
+        if set(argv[1:]) & {"--help", "-h"}:
+            fields, text = {"usage": USAGE, "next_command": None}, USAGE
+        else:
+            fields, text = COMMANDS[command](*arguments(argv))
+        fields = {"ok": True, **fields}
+    except Fail as e:
+        fields, status = {"ok": False, "step": progress.step, **e.fields}, e.status
+    except Exception as e:  # not foreseen; still one answer, and no stack trace
+        fields = {"ok": False, "step": progress.step, "code": "internal", "message": f"{type(e).__name__}: {e}",
+                  "fix": "This is a fault in scripts/telelem-start: please report it.", "next_command": None, "log": None}
+        status = 1
+    if as_json:
+        print(json.dumps({"schema": "telelem-cli/1", "command": command, **fields}))
+    elif status == 0:
+        print(text)
+    else:
+        say(f"telelem: {fields['message']}\nWhat to do: {fields['fix']}" + (f"\nLog: {fields['log']}" if fields["log"] else ""))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -66,7 +66,7 @@ defmodule Telelem.Serve.IngressTest do
 
   alias Telelem.Instance.ManualClock
   alias Telelem.Ops.{Context, FileStore, MemoryStore, Route}
-  alias Telelem.Route.{Plan, Revision}
+  alias Telelem.Route.{Plan, Revision, Selector}
   alias Telelem.Sandbox.{Bootstrap, Id, Principal, VerifiedTarget}
   alias Telelem.Serve.{Ingress, Switch}
   alias Telelem.Serve.Ingress.Prepared
@@ -671,21 +671,47 @@ defmodule Telelem.Serve.IngressTest do
           do: assert(Ingress.prepare(cfg(t), :c, bad) == {:error, :invalid_config})
     end
 
-    test "whatever fails after its answer is one verdict of none, which ends a trial", t do
+    test "a request that fails at its body or its ID never asks it: a trial stays due, and the backup stays in use",
+         t do
       for {why, over, body} <- [
             {:body_too_large, [], fn _, _ -> {:ok, :binary.copy("x", @max_body + 1)} end},
             {:body_too_large, [], fn _, _ -> {:error, :too_large} end},
+            {:body_no_room, [], fn _, _ -> {:error, :no_room} end},
             {:body_timeout, [], fn _, _ -> {:error, :timeout} end},
             {:body_unavailable, [], fn _, _ -> exit(:closed) end},
             {:gateway_id_unavailable, [new_gateway_id: fn -> raise "x" end], reader(t, "x")}
           ] do
         c = cfg(t, t.opts ++ over)
         :ok = Log.put(t.switch, 1, &(&1 |> Log.away() |> Log.trial_due()))
-        due = Log.health(t.switch).due
-        assert Ingress.prepare(c, :c, body) == {:error, why}
-        assert [{:choose, {:trial, _} = trial}, {trial, :none}] = Log.take(t.log)
-        # Over, with no effect on the time of the next one.
-        assert %{trial: nil, due: ^due, on: :backup} = Log.health(t.switch)
+        before = Log.health(t.switch)
+        # One more than the ten that would end the stay on the backup.
+        for _ <- 1..11, do: assert(Ingress.prepare(c, :c, body) == {:error, why})
+        assert {why, Log.take(t.log)} == {why, []}
+        assert Log.health(t.switch) == before
+
+        # The trial goes to the next request that is ready to be sent.
+        assert {:ok, p} = Ingress.prepare(cfg(t, t.opts), :c, reader(t, "x"))
+        assert {p.plan.primary, p.plan.backup} == {"a", "b"}
+        assert [{:choose, {:trial, _}}] = Log.take(t.log)
+      end
+    end
+
+    test "it is asked when the body is there: what it learned during the read counts", t do
+      c = cfg(t, t.opts)
+      rev = rev1(max_attempts: 2, fallback_on_refusal: true)
+
+      for {at_first, by_then, lanes} <- [
+            {&Log.home/1, &Log.away/1, ["b"]},
+            {&Log.away/1, &Log.home/1, ["a", "b"]}
+          ] do
+        :ok = Log.put(t.switch, 1, at_first)
+        body = reader(t, "x", fn -> :ok = Log.put(t.switch, 1, by_then) end)
+        assert {:ok, p} = Ingress.prepare(c, :c, body)
+        # The same plan as from a selection among only these.
+        assert {:ok, p.plan} == Selector.select(rev, lanes, p.accepted_at_ms)
+        assert p.max_attempts == length(lanes)
+        assert p.target.deployment_id == hd(lanes)
+        assert (p.backup_target && p.backup_target.deployment_id) == Enum.at(lanes, 1)
       end
     end
 

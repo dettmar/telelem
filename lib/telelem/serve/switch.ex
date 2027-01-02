@@ -8,9 +8,9 @@ defmodule Telelem.Serve.Switch do
       choose(table, rev, deadline_ms) -> {:preferred | :backup, ticket | nil}
       report(ticket, :output | :complete | :failed | :none) -> :ok
 
-  `Telelem.Serve.Ingress` asks once per request, before anything is sent, and
-  only if the route's revision allows a backup and both deployments are bound.
-  `rev` is the number of the revision pinned for that request.
+  `Telelem.Serve.Ingress` asks once per request, when its body has been read and before
+  anything is sent, and only if the route's revision allows a backup and both deployments
+  are bound. `rev` is the number of the revision pinned for that request.
 
   ## No process in a request's way
 
@@ -38,9 +38,8 @@ defmodule Telelem.Serve.Switch do
   ## Reports
 
   Whoever ends the request reports for its ticket: `:output` at the first
-  output, then exactly one verdict. `Telelem.Serve.Ingress` and
-  `Telelem.Serve.Primary` report `:none` if the request does not get as far as a
-  running attempt, else `Telelem.Serve.Requester` reports. After a refusal by
+  output, then exactly one verdict. `Telelem.Serve.Primary` reports `:none` if the
+  request does not get as far as a running attempt, else `Telelem.Serve.Requester` reports. After a refusal by
   the preferred deployment that opened the backup, the verdict is `:failed` at once, and
   nothing about the backup follows. If the requesting process dies there is no report; then the
   request's deadline ends the trial or the group of ten that it was in.
