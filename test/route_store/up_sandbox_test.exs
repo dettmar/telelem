@@ -483,8 +483,8 @@ defmodule RouteStore.UpSandboxTest do
     inside = Path.join(t.checkout, "sandbox")
 
     for {args, text} <- [
-          {[], "the only command is: up"},
-          {["down" | tl(good)], "the only command is: up"},
+          {[], "the commands are: start, stop, up"},
+          {["down" | tl(good)], "the commands are: start, stop, up"},
           {good -- ["--sandbox"], "--sandbox is required"},
           {good ++ ["--sandbox"], "--sandbox given twice"},
           {good ++ ["--dir", "/x"], "--dir given twice"},

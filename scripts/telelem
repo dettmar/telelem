@@ -4,6 +4,9 @@
 # integration/m2a/route-store/boot_fixture.exs and scripts/route-store/boot-artifact.
 # docs/sandbox.md is the run guide; `help` below has the usage and the exit statuses.
 #
+# That command is `up`, and this file is about it alone. `start` and `stop`, in
+# scripts/telelem-start, build the artifact, keep its identity and run `up`.
+#
 # DIR, all of it private to the caller:
 #   store/        the route store; provisioned once, on the first run
 #   keys/         client-token and operator-token; made once, on the first run
@@ -24,7 +27,8 @@ ME=telelem
 say() { printf '%s: %s\n' "$ME" "$*" >&2; }
 die() { say "$*"; exit 2; }
 
-help='usage: telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
+help='usage: telelem start | stop      (the sandbox without copied values; --help shows more)
+       telelem up --sandbox --dir DIR --out OUT --artifact-sha256 HEX64
                   [--memory SIZE] [--cpus N] [--max-streams N]
                   [--deadline-ms N] [--retry-failures]
 
@@ -75,7 +79,11 @@ ROOT="$(cd "$HERE/.." && pwd -P)"
 FIXTURE=integration/m2a/route-store/boot_fixture.exs
 MARK=telelem.sandbox.v1
 
-[[ ${1-} == up ]] || usage "the only command is: up"
+if [[ ${1-} == start || ${1-} == stop ]]; then
+  command -v python3 >/dev/null 2>&1 || die "python3 not found"
+  exec python3 -I -B "$HERE/telelem-start" "$@"
+fi
+[[ ${1-} == up ]] || usage "the commands are: start, stop, up"
 shift
 sandbox='' dir='' out='' asha='' deadline='' retry='' memory='' cpus='' max_streams=''
 while (($#)); do
