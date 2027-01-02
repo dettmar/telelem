@@ -25,7 +25,7 @@ scripts/telelem stop
 
 `start` builds the last commit if that is not done yet, starts the gateway with `up` and returns when it is ready. Every check of `up` stays. The artifact identity is the one that the build printed: it is kept in the name of the artifact's folder, so nobody copies it, and a changed artifact is refused. `start` never rebuilds a refused one by itself; `start --rebuild` makes a new one and puts the old one aside. It takes the options of `up` below except `--sandbox`, `--dir`, `--out` and `--artifact-sha256`. If the gateway runs already, `start` says so and changes nothing. If `start` is cut off, run it again: finished steps are kept.
 
-`try` sends one request through that gateway with the OpenAI SDK, and shows the answer and its receipt. **No model answers:** the same client plays both upstreams, from a script, and the output says so. It also works after a route change. It succeeds only if the client got the whole answer and a complete receipt has one permission to send, for the deployment that answered. The receipt alone does not prove that a request arrived there: the upstreams in the client counted that. It uses the two containers of step 3 and their ports, so stop upstream lanes of your own first.
+`try` sends one request through that gateway with the OpenAI SDK, and shows the answer and its receipt. **No model answers:** the same client plays both upstreams, from a script, and the output says so. It also works after a route change. It succeeds only if the client got the whole answer and a complete receipt has one permission to send, for the deployment that answered. The client alone decides that, and its exit status says it. The receipt alone does not prove that a request arrived there: the upstreams in the client counted that. It uses the client container of step 3 and its ports, so stop upstream lanes of your own first.
 
 `stop` succeeds only if the gateway says that it closed its store. Otherwise it says what a person has to check, and does none of it.
 
@@ -146,7 +146,7 @@ wire -m telelem_wire.peer --trust-dir /peer --port a=18443 --port b=18444 \
 jq . "$WORK/peer.json"
 ```
 
-This starts both lanes, sends one streamed request with the OpenAI SDK, and stops the lanes. Exit 0 with `"ok": true` means that lane `a` answered. While `b` is preferred, add `--any-lane`: without it the command exits 1, since its checks are for `a`, and `lanes` shows one request on `b`.
+This starts both lanes, sends one streamed request with the OpenAI SDK, reads its receipt, and stops the lanes. Exit 0 with `"ok": true` means that lane `a` gave the whole answer and that the complete receipt says the same. While `b` is preferred, add `--any-lane`: without it the command exits 1, since its checks are for `a`, and `lanes` shows one request on `b`.
 
 To script a fault such as a refused lane `a`, or to use another client, keep the lanes up in the background instead (`fixtures/wire/README.md` lists the faults):
 

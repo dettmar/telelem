@@ -3,7 +3,7 @@ defmodule RouteStore.StartStopTest do
   # real: a throwaway git checkout holds copies of this checkout's scripts/ and lib/, so the
   # real build, identity, provenance, `up`, provision and boot-artifact scripts run. The fake
   # makes one file in place of the compiled artifact, and plays the gateway: it says "ready"
-  # and, after SIGTERM, "stopped". For `try` it plays both clients too. No container, image, listener or store lock exists here.
+  # and, after SIGTERM, "stopped". For `try` it plays the client too. No container, image, listener or store lock exists here.
   use ExUnit.Case, async: true
 
   @moduletag timeout: 180_000
@@ -60,7 +60,7 @@ defmodule RouteStore.StartStopTest do
       type=bind,*,target=/out/peer) peer=$source ;;
       type=bind,*,target=/opt/boot_fixture.exs,readonly) fixture=$source ;;
       provision | /tools/build.sh | /opt/boot_fixture.exs | /opt/route-store/artifact_entry.sh) kind=$a ;;
-      telelem_wire.peer | curl) kind=$a ;;
+      telelem_wire.peer) kind=$a ;;
     esac
   done
 
@@ -72,14 +72,7 @@ defmodule RouteStore.StartStopTest do
     telelem_wire.peer)
       cat "$top/client-stderr" >&2 2>/dev/null
       cat "$top/peer"
-      [[ ! -e $top/peer-status ]] || exit "$(<"$top/peer-status")"
-      [[ $(<"$top/peer") == *'"ok":true'* ]] ;;
-    curl)
-      cat >"$call/stdin"
-      cat "$top/receipt"
-      cat "$top/client-stderr" >&2 2>/dev/null
-      [[ ! -e $top/curl-status ]] || exit "$(<"$top/curl-status")"
-      [[ ! -e $top/receipt-next ]] || mv "$top/receipt-next" "$top/receipt" ;;
+      exit "$(<"$top/peer-status")" ;;
     provision)
       echo "synthetic record" >"$store/route.rec"
       echo '{"event":"provisioned"}' ;;
@@ -216,7 +209,6 @@ defmodule RouteStore.StartStopTest do
         "/opt/boot_fixture.exs" in argv -> :inputs
         "/opt/route-store/artifact_entry.sh" in argv -> :gateway
         "telelem_wire.peer" in argv -> :request
-        "curl" in argv -> :receipt
       end
     end
   end
@@ -746,29 +738,27 @@ defmodule RouteStore.StartStopTest do
     assert {0, _} = telelem(t, ["stop"])
   end
 
-  # What telelem_wire.peer and the gateway say about one request that lane `lane` answered.
-  defp answers(t, lane, report \\ %{}, receipt \\ %{}) do
-    sdk = %{
-      "status" => [200],
-      "content" => "Hello from lane #{lane}.",
-      "exception" => nil,
-      "x_telelem_rid" => ["rid-1"]
-    }
-
-    checks = %{"one_rid" => true, "lane_#{lane}_text" => true}
-    report = Map.merge(%{"ok" => true, "checks" => checks, "lane" => lane, "sdk" => sdk}, report)
-
+  # What telelem_wire.peer says about one request that lane `lane` answered, and its exit status.
+  defp answers(t, lane, status \\ 0, report \\ %{}) do
     events =
       for {kind, to} <- [{"ingress", nil}, {"dispatch", lane}, {"terminal", lane}],
           do: %{"kind" => kind, "deployment_id" => to}
 
-    receipt =
-      %{"request_id" => "rid-1", "completeness" => "complete", "observed_outcome" => "done"}
-      |> Map.merge(%{"events" => events})
-      |> Map.merge(receipt)
+    right = %{
+      "ok" => true,
+      "checks" => %{"status_200" => true, "receipt" => true},
+      "lane" => lane,
+      "sdk" => %{"status" => [200], "content" => "Hello from lane #{lane}."},
+      "receipt" => %{
+        "request_id" => "rid-1",
+        "completeness" => "complete",
+        "observed_outcome" => "done",
+        "events" => events
+      }
+    }
 
-    touch(t, "peer", JSON.encode!(report) <> "\n")
-    touch(t, "receipt", JSON.encode!(receipt))
+    touch(t, "peer", JSON.encode!(Map.merge(right, report)) <> "\n")
+    touch(t, "peer-status", "#{status}")
   end
 
   defp client_packages(t) do
@@ -790,17 +780,14 @@ defmodule RouteStore.StartStopTest do
     started = length(containers(t))
     client_packages(t)
 
-    # The receipt is read again until it is complete.
     answers(t, "a")
-    File.rename!("#{t.top}/receipt", "#{t.top}/receipt-next")
-    touch(t, "receipt", ~s({"completeness":"incomplete"}))
     assert {0, answer} = telelem(t, ["try"])
     assert %{"answer" => "Hello from lane a.", "deployment" => "a"} = answer
     assert answer["answer_from"] == "scripted test upstream, no model"
     assert %{"request_id" => "rid-1", "receipt" => %{"completeness" => "complete"}} = answer
-    assert Enum.drop(kinds(t), started) == [:request, :receipt, :receipt]
+    assert Enum.drop(kinds(t), started) == [:request]
 
-    # Closed clients in the gateway's network, and the key only in a file and on standard input.
+    # A closed client in the gateway's network, and the key only in a file.
     key = File.read!(first["client_key_file"])
 
     for %{argv: argv, env: env} <- Enum.drop(containers(t), started) do
@@ -815,9 +802,6 @@ defmodule RouteStore.StartStopTest do
       assert String.contains?(Enum.join(argv, " ") <> env, key) == false
     end
 
-    for stdin <- Path.wildcard("#{t.top}/calls/*/stdin"),
-        do: assert(File.read!(stdin) == "Authorization: Bearer #{key}\n" == true)
-
     shown = JSON.encode!(answer) <> File.read!("#{t.top}/stderr")
     assert String.contains?(shown, key) == false
 
@@ -827,13 +811,14 @@ defmodule RouteStore.StartStopTest do
     assert text =~ ~r/^Answer: +Hello from lane b\. +\(scripted test upstream, no model\)$/m
 
     assert text =~
-             ~r/^Receipt: +done, complete; one permission to send, for deployment b; request rid-1$/m
+             ~r/^Receipt: +done, complete; permission to send for b; request rid-1$/m
 
     assert {0, %{"already_stopped" => false}} = telelem(t, ["stop"])
     assert {2, %{"code" => "not_running"}} = telelem(t, ["try"])
   end
 
-  test "try is a failure without a whole answer, or if the receipt does not say the same", t do
+  test "try succeeds only if its client exits 0 with a report, and quotes nothing that could hold a key",
+       t do
     client_packages(t)
     assert {0, %{"client_key_file" => key_file}} = telelem(t, ["start"])
 
@@ -841,81 +826,55 @@ defmodule RouteStore.StartStopTest do
     part = String.slice(File.read!(key_file), 0, 12)
     touch(t, "client-stderr", "error: #{File.read!(key_file)}\n")
 
-    hidden = fn shown ->
-      assert String.contains?(shown <> File.read!("#{t.top}/stderr"), part) == false
+    fails = fn code ->
+      before = length(containers(t))
+      assert {1, %{"code" => ^code, "message" => message} = answer} = telelem(t, ["try"])
+      assert length(containers(t)) == before + 1
+      shown = JSON.encode!(answer) <> File.read!("#{t.top}/stderr")
+      assert String.contains?(shown, part) == false
+      message
     end
 
     sdk = %{
       "status" => [502],
       "content" => "Hello #{part}",
-      "x_telelem_rid" => ["rid-1"],
       "exception" => %{"type" => "openai.InternalServerError", "message" => "not valid: #{part}"}
     }
 
-    checks = %{"one_rid" => true, "status_200" => false, "no_stderr" => true}
-    failed = %{"observed_outcome" => "failed"}
-    answers(t, "a", %{"ok" => false, "checks" => checks, "sdk" => sdk}, failed)
-    assert {1, %{"code" => "answer_incomplete", "message" => message}} = telelem(t, ["try"])
-
-    assert message =~ "status_200" and message =~ "[502]" and message =~ "InternalServerError"
-    assert message =~ "failed, complete; permission to send for a; request rid-1"
-    refute message =~ "no_stderr" or message =~ "sent to"
-    hidden.(message)
-
-    # Without a request ID there is no receipt to read.
-    before = length(containers(t))
-    sdk = %{sdk | "x_telelem_rid" => []}
-    answers(t, "a", %{"ok" => false, "checks" => %{"one_rid" => false}, "sdk" => sdk})
-    assert {1, %{"code" => "answer_incomplete"}} = telelem(t, ["try"])
-    assert length(containers(t)) == before + 1
-
     permission = &%{"kind" => "dispatch", "deployment_id" => &1}
 
-    for wrong <- [
-          failed,
-          %{"request_id" => "rid-2"},
-          %{"events" => [permission.("b")]},
-          %{"events" => [permission.("a"), permission.("a")]}
-        ] do
-      answers(t, "a", %{}, wrong)
-      assert {1, %{"code" => "receipt_mismatch"}} = telelem(t, ["try"])
+    receipt = %{
+      "request_id" => "rid-1",
+      "completeness" => "complete",
+      "observed_outcome" => "failed",
+      "events" => [permission.("a"), permission.("b")]
+    }
+
+    checks = %{"receipt" => false, "status_200" => false, "no_stderr" => true}
+    answers(t, "a", 1, %{"checks" => checks, "sdk" => sdk, "receipt" => receipt})
+    message = fails.("answer_incomplete")
+    assert message =~ "Failed: receipt, status_200. HTTP status [502]."
+    assert message =~ "Receipt: failed, complete; permission to send for a and b; request rid-1."
+
+    answers(t, "a", 1, %{"checks" => %{checks | "status_200" => true}, "receipt" => %{}})
+    assert fails.("receipt_mismatch") =~ "Failed: receipt. HTTP status [200]. Receipt: none"
+
+    # Exit 1 is its "no", however the report is worded. After any other exit but 0 the report does not count.
+    for ok <- ["false", true] do
+      answers(t, "a", 1, %{"ok" => ok})
+      fails.("answer_incomplete")
     end
 
-    answers(t, "a", %{}, %{"completeness" => "incomplete"})
-    at_once = ~S|m["RECEIPT_S"] = 0; sys.exit(m["main"](["try", "--json"]))|
-    assert {out, 1} = python(t, at_once, [])
-    assert out =~ "receipt_mismatch" and out =~ "done, incomplete"
-
-    touch(t, "receipt", "not JSON")
-    assert {out, 1} = python(t, at_once, [])
-    assert out =~ "receipt_mismatch" and out =~ "could not be read"
-
-    # JSON that looks right is not enough: both clients must have ended right too.
-    answers(t, "a")
-    touch(t, "curl-status", "18")
-    assert {out, 1} = python(t, at_once, [])
-    assert out =~ "receipt_mismatch" and out =~ "could not be read"
-    hidden.(out)
-    clear(t, "curl-status")
-    assert {0, answer} = telelem(t, ["try"])
-    hidden.(JSON.encode!(answer))
-
-    failed_client = fn status ->
-      touch(t, "peer-status", status)
-      before = length(containers(t))
-      assert {1, %{"code" => "client_failed"} = answer} = telelem(t, ["try"])
-      assert answer["message"] =~ "exit #{status}"
-      assert length(containers(t)) == before + 1
-      hidden.(JSON.encode!(answer))
+    for status <- [2, 125, 137] do
+      answers(t, "a", status)
+      assert fails.("client_failed") =~ "exit #{status}"
     end
 
-    for status <- ~w(137 1), do: failed_client.(status)
-    answers(t, "a", %{"ok" => false})
-    failed_client.("0")
-
-    for text <- ["", "[]"] do
+    # And without a report there is nothing to show, whatever the exit.
+    for text <- ["", "[]", ~s({"ok":true)], status <- ["0", "1"] do
       touch(t, "peer", text)
-      failed_client.("1")
+      touch(t, "peer-status", status)
+      fails.("client_failed")
     end
   end
 

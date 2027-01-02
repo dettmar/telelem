@@ -1,10 +1,11 @@
-"""SDK peer: both upstream lanes plus one stock-SDK stream through a gateway, in one process.
+"""SDK peer: both upstream lanes plus one stock-SDK stream through a gateway and its receipt, in one process.
 
     python -m telelem_wire.peer --trust-dir DIR --port a=18443 --port b=18444 \\
         --base-url https://127.0.0.1:PORT/v1 --token-file FILE
 
 Prints one JSON line. Exit 0: every check passed. 1: a check failed (see "checks"), or the
 peer could not start (no JSON line). 2: bad arguments or token file, nothing was started.
+Callers go by the exit status alone: `scripts/telelem try` judges nothing again.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 import warnings
 from typing import Any
@@ -25,6 +27,7 @@ from .client import run_stream, sdk_client
 from .server import WireFixture
 
 LANES = ("a", "b")
+RECEIPT_S = 10  # how long to wait for a complete receipt
 # token68 (RFC 9110), at least 128 bits of base64: the gateway refuses anything shorter.
 _TOKEN = re.compile(rb"([A-Za-z0-9._~+/-]{22,1000}=*)\n?")
 _RID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -59,8 +62,20 @@ class _Lanes(WireFixture):
         return body
 
 
+def _receipt(client: Any, rid: str) -> Any:
+    """The receipt once it is complete, or what there is of it after RECEIPT_S: {} if it cannot be read."""
+    until = time.monotonic() + RECEIPT_S
+    while True:
+        receipt: Any = {}
+        with contextlib.suppress(Exception):
+            receipt = client.get(f"/receipts/{rid}", cast_to=object)
+        if receipt.get("completeness") == "complete" or time.monotonic() > until:
+            return receipt
+        time.sleep(0.2)
+
+
 def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int], any_lane: bool = False) -> dict[str, Any]:
-    """One request, never retried or redirected. It connects to the host in ``base_url`` with SNI
+    """One request, never retried or redirected, and then its receipt. It connects to the host in ``base_url`` with SNI
     ``localhost``; the gateway's certificate must be valid for ``localhost`` and chain to
     ``trust_dir``'s ca.pem. Lane a must answer it, or with ``any_lane`` either one: then the same
     checks are about the lane that got it, and the other one must be untouched."""
@@ -80,27 +95,33 @@ def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int], a
           _Lanes(lanes=LANES, ports=ports, trust_dir=trust_dir) as fx):
         with sdk_client(base_url, fx.ca_file, api_key=token, event_hooks=hooks, follow_redirects=False) as client:
             seen = run_stream(client)
+            sent = len(sends)
+            seen["status"] = [r.status_code for r in responses]
+            seen["x_telelem_rid"] = [v for r in responses for v in r.headers.get_list("x-telelem-rid")]
+            rid = seen["x_telelem_rid"][0] if [bool(_RID.fullmatch(v)) for v in seen["x_telelem_rid"]] == [True] else None
+            receipt = _receipt(client, rid) if rid else {}
         settled = fx.wait_settled()
         records = {name: fx.requests(name) for name in LANES}
         lanes = {name: {**fx.counts(name),
                         "authorization_headers": sum("authorization" in r["headers"] for r in records[name])}
                  for name in LANES}
         raw = b"\n".join(fx.raw).decode("latin-1")
-    seen["status"] = [r.status_code for r in responses]
-    seen["x_telelem_rid"] = [v for r in responses for v in r.headers.get_list("x-telelem-rid")]
 
     lane, other = ("b", "a") if any_lane and not lanes["a"]["tcp_accepts"] and lanes["b"]["tcp_accepts"] else LANES
 
     # Where the gateway could have put the credential, reported or not. The parsed records are here
     # as well as the bytes because JSON may escape a "/".
-    evidence = json.dumps([seen, lanes, records, [r.headers.multi_items() for r in responses]]) + raw + err.getvalue()
+    evidence = json.dumps([seen, receipt, lanes, records, [r.headers.multi_items() for r in responses]]) + raw + err.getvalue()
     checks = {
-        "one_send": len(sends) == 1,
+        "one_send": sent == 1,
         "status_200": seen["status"] == [200],
         "no_exception": seen["exception"] is None,
         "finish_reason_stop": seen["finish_reason"] == "stop",
         f"lane_{lane}_text": seen["content"] == f"Hello from lane {lane}.",
-        "one_rid": [bool(_RID.fullmatch(v)) for v in seen["x_telelem_rid"]] == [True],
+        "one_rid": rid is not None,
+        # A dispatch is the permission to send, one for each attempt.
+        "receipt": [receipt.get(k) for k in ("request_id", "completeness", "observed_outcome")]
+        + [e["deployment_id"] for e in receipt.get("events", []) if e["kind"] == "dispatch"] == [rid, "complete", "done", lane],
         "token_not_echoed": token not in evidence,
         "no_stderr": err.getvalue() == "",
         "settled": settled,
@@ -109,7 +130,8 @@ def run_peer(base_url: str, token: str, trust_dir: str, ports: dict[str, int], a
         f"lane_{other}_untouched": lanes[other]["tcp_accepts"] == 0,
         "no_authorization_upstream": all(ln["authorization_headers"] == 0 for ln in lanes.values()),
     }
-    report = {"ok": all(checks.values()), "checks": checks, "lane": lane, "sends": len(sends), "sdk": seen, "lanes": lanes}
+    report = {"ok": all(checks.values()), "checks": checks, "lane": lane, "sends": sent, "sdk": seen, "receipt": receipt,
+              "lanes": lanes}
     return json.loads(json.dumps(report).replace(token, "<token>"))  # all of it: by_path holds upstream paths
 
 

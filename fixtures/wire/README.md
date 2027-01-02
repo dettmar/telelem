@@ -172,9 +172,9 @@ python -m telelem_wire.peer --trust-dir DIR --port a=18443 --port b=18444 \
 ```
 
 One process serves both lanes with the supplied trust, makes one streaming request to the gateway with the
-stock SDK (no retries, no redirects), waits for the fixture to settle and prints one JSON line: `ok`, `checks`,
-`lane`, `sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`) and `lanes` (the counters, plus how many
-requests carried an `authorization` header). Exit 0 means every check passed, 1 a failed check or a failed start
+stock SDK (no retries, no redirects), reads its receipt, waits for the fixture to settle and prints one JSON line: `ok`,
+`checks`, `lane`, `sends`, `sdk` (as `run_stream`, plus `status` and every `x-telelem-rid`), `receipt` and `lanes` (the
+counters, plus how many requests carried an `authorization` header). Exit 0 means every check passed, 1 a failed check or a failed start
 (no JSON line), 2 bad arguments. `--base-url` takes only the address `127.0.0.1`, so no name is resolved. The
 TLS name is always `localhost`: the peer sends it as SNI, because the telelem listener serves no other name and
 refuses a handshake without SNI, and the gateway's certificate must list `localhost` (the address is not enough) and
@@ -182,7 +182,7 @@ chain to `DIR/ca.pem`. The `Host` header keeps the address. The peer ignores pro
 `OPENAI_*`. `tests/test_peer.py` runs it against a stand-in, not telelem; the stand-in also refuses absent or other SNI.
 
 * The token is read from the file and is never an argument. The run fails (`token_not_echoed`) if a verbatim copy is
-  in what the SDK surfaced, in any response header, or in the head or body of any request a lane received. The whole
+  in what the SDK surfaced, in the receipt, in any response header, or in the head or body of any request a lane received. The whole
   report is printed with `<token>` in its place. A transformed copy is not recognised, and response content the SDK
   drops, chunk extensions and trailers are not searched.
 * Python-level stderr output during the run (warnings, logging, thread errors) may quote the gateway, even a shortened
@@ -191,6 +191,8 @@ chain to `DIR/ca.pem`. The `Host` header keeps the address. The peer ignores pro
 * Lane `a` must answer. With `--any-lane` the answer may come from `b` instead, as after a route change. The checks stay as
   strict: they are then named for the lane that got the request (`lane`), and the other one must be untouched.
 * `one_rid` means exactly one `x-telelem-rid`, matching `[A-Za-z0-9_-]{1,64}`.
+* `receipt` means that the receipt for that ID (`GET BASE_URL/receipts/ID`, read again for up to 10 s until it is complete) says
+  `complete` and `done`, and has one dispatch, for the lane that answered. `receipt` is `{}` if there is no valid ID or it cannot be read.
 * The SDK and the lane counters share a process, so this is not an independent observation of the upstream.
 * The SDK stops at `[DONE]`, and a clean end without `[DONE]` looks the same to it. A pass therefore says nothing
   about `[DONE]` or the final `0`-chunk.
